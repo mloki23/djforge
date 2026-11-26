@@ -66,10 +66,11 @@ pub mod decks;
 pub mod dj_strip;
 mod live;
 mod live_in;
+pub mod live_log;
 mod warp;
 pub use decks::{
-    BeatGrid, DeckCmd, DeckId, DeckState, DeckTrack, Decks, DecksState, HEADPHONE_DB, HEADPHONE_DEFAULT_DB, HOT_CUES, HotCueAction, JogMode,
-    LoopAction, PITCH_RANGES, PreparedDeck, Section, headphone_gains,
+    BLOCK_JUMPS, BeatGrid, DeckBlock, DeckCmd, DeckId, DeckJump, DeckState, DeckTrack, Decks, DecksBlock, DecksState, HEADPHONE_DB,
+    HEADPHONE_DEFAULT_DB, HOT_CUES, HotCueAction, JogMode, LoopAction, PITCH_RANGES, PreparedDeck, Section, headphone_gains,
 };
 pub use dj_strip::{EqBand, FaderCurve, XfadeCurve, XfadeSide};
 pub use live::{
@@ -581,6 +582,11 @@ impl MixEngine {
     /// decks.
     pub fn headphones(&self) -> &[Vec<f32>] {
         self.decks.as_ref().map_or(&[][..], |d| d.phones())
+    }
+
+    /// What the decks did over the last block rendered ([`Decks::block`]); `None` without decks.
+    pub fn decks_block(&self) -> Option<&DecksBlock> {
+        self.decks.as_ref().map(|d| d.block())
     }
 
     /// True while a deck plays.

@@ -833,6 +833,75 @@ pub struct DecksState {
     pub cue_level: [f32; 2],
 }
 
+/// Jumps a [`DeckBlock`] holds; more in one block are counted in [`DeckBlock::lost_jumps`].
+pub const BLOCK_JUMPS: usize = 4;
+
+/// A playhead discontinuity a deck made while playing: a crossfaded jump (a seek, cue, hot cue,
+/// beat jump, a loop's seam, a sync snap) whose crossfade ([`XFADE_S`]) started `at` frames into
+/// the block, from source position `from` (the playing head's) to `to` (the spare's start).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DeckJump {
+    pub at: u32,
+    pub from: f64,
+    pub to: f64,
+}
+
+/// What one deck did over one rendered block, for recording the performance
+/// ([`Decks::block`]). Fixed-size and `Copy`: the audio thread hands it on without allocating.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DeckBlock {
+    /// The load on the deck ([`PreparedDeck::load`]), 0 for none.
+    pub load: u64,
+    /// Playing (or previewing) as the block started (commands applied) and as it ended.
+    pub playing: bool,
+    pub playing_end: bool,
+    pub previewing: bool,
+    /// The playhead (source samples) as the block started and as it ended.
+    pub start: f64,
+    pub end: f64,
+    /// The block's playback rate and tempo (the grid's at the playhead times the rate; 0 without
+    /// a grid).
+    pub rate: f64,
+    pub bpm: f64,
+    pub key_lock: bool,
+    pub synced: bool,
+    pub master: bool,
+    pub loop_on: bool,
+    pub loop_in: Option<f64>,
+    pub loop_out: Option<f64>,
+    /// Jumps since the last block (those fired before it rendered at offset 0), in order.
+    pub jumps: [DeckJump; BLOCK_JUMPS],
+    pub n_jumps: u8,
+    pub lost_jumps: u8,
+    /// The channel: trim and EQ (dB), filter (−1..1), the fader's gain (its curve applied) and
+    /// the crossfader's gain for the deck's side.
+    pub trim_db: f32,
+    pub eq_db: [f32; 3],
+    pub filter: f32,
+    pub fader_gain: f32,
+    pub xfade_gain: f32,
+}
+
+impl DeckBlock {
+    /// The jumps it holds.
+    pub fn jumps(&self) -> &[DeckJump] {
+        self.jumps.get(..usize::from(self.n_jumps).min(BLOCK_JUMPS)).unwrap_or(&[])
+    }
+}
+
+/// What the decks did over one rendered block ([`Decks::block`]).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DecksBlock {
+    /// Frames the block rendered.
+    pub frames: u32,
+    pub decks: [DeckBlock; DECKS],
+    /// The master volume's gain.
+    pub master_gain: f32,
+    /// How far the decks' master output lags what they render (frames): their limiters'
+    /// lookahead plus the master track's inserts'.
+    pub latency: u32,
+}
+
 /// Words per deck in a [`DecksState`]'s encoding.
 const DECK_WORDS: usize = 28;
 /// Words in a [`DecksState`]'s encoding (for lock-free publishing).
@@ -1059,6 +1128,12 @@ pub(crate) struct Deck {
     correction: f64,
     phase_err: Option<f64>,
     master: bool,
+    /// Jumps fired since the last block was taken ([`DeckBlock::jumps`]), and the frame of the
+    /// block rendering is at (0 between blocks: a command's jump starts the next block).
+    jumps: [DeckJump; BLOCK_JUMPS],
+    n_jumps: u8,
+    lost_jumps: u8,
+    at: usize,
 }
 
 impl Deck {
@@ -1097,6 +1172,10 @@ impl Deck {
             correction: 0.0,
             phase_err: None,
             master: false,
+            jumps: [DeckJump::default(); BLOCK_JUMPS],
+            n_jumps: 0,
+            lost_jumps: 0,
+            at: 0,
         }
     }
 
@@ -1299,6 +1378,7 @@ impl Deck {
         let (p, rate, keylock) = (self.pos(), self.rate_now(), self.keylock);
         let spare = 1 - self.active.min(1);
         let target = p + delta;
+        self.note_jump(p, target);
         let lp = self.in_loop(xf).filter(|l| target < l.end());
         let shadowed = std::mem::take(&mut self.shadowing);
         let Some(ld) = self.loaded.as_deref_mut() else { return };
@@ -1314,6 +1394,18 @@ impl Deck {
         }
         self.fin = Some((xf, xf));
         self.active = spare;
+    }
+
+    /// Notes a jump for the block (see [`DeckBlock::jumps`]); no allocation.
+    fn note_jump(&mut self, from: f64, to: f64) {
+        let at = u32::try_from(self.at).unwrap_or(u32::MAX);
+        match self.jumps.get_mut(usize::from(self.n_jumps)) {
+            Some(j) => {
+                *j = DeckJump { at, from, to };
+                self.n_jumps += 1;
+            }
+            None => self.lost_jumps = self.lost_jumps.saturating_add(1),
+        }
     }
 
     /// The next jump due at a known position: (at, delta, one-shot).
@@ -1400,6 +1492,7 @@ impl Deck {
             if guard > 64 + n {
                 break;
             }
+            self.at = i;
             if self.playing
                 && !self.busy()
                 && let Some(t) = self.now.take()
@@ -1472,6 +1565,7 @@ impl Deck {
             }
             i += seg;
         }
+        self.at = n;
         if self.playing && self.pos() >= self.frames() {
             self.pause(xf);
             self.playhead = self.frames();
@@ -1763,6 +1857,8 @@ pub struct Decks {
     /// Frames of silence the headphone output has run on (past its limiter's delay it rests).
     phones_idle: usize,
     cue_level: [f32; 2],
+    /// What the decks did over the last block rendered ([`Decks::block`]).
+    block: DecksBlock,
 }
 
 /// The headphone mix's gains (cue, master) for mix `mix` (0 cue only .. 1 master only, equal
@@ -1889,6 +1985,7 @@ impl Decks {
             g_phones: headphone_gains(0.0, HEADPHONE_DEFAULT_DB),
             phones_idle: usize::MAX,
             cue_level: [0.0; 2],
+            block: DecksBlock::default(),
         }
     }
 
@@ -2310,9 +2407,12 @@ impl Decks {
             // Nothing to hear, but the rates still follow the faders and sync, so a stopped deck
             // shows the tempo it will play at.
             self.update(n);
+            self.block_start();
+            self.block_end(n);
             return;
         }
         self.update(n);
+        self.block_start();
         let xf = self.xf;
         let gains = self.xcurve.gains(self.xfader);
         let gm = db_to_gain(self.master_db);
@@ -2355,6 +2455,7 @@ impl Decks {
         } else {
             add_into(main, &self.mix, n);
         }
+        self.block_end(n);
         if self.decks.iter().any(Deck::sounding) {
             self.quiet = (QUIET_S * self.sr) as usize;
         } else {
@@ -2369,6 +2470,54 @@ impl Decks {
                 self.master_level = [0.0; 2];
             }
         }
+    }
+
+    /// Notes where each deck stands as a block starts rendering (commands and sync applied).
+    fn block_start(&mut self) {
+        for (b, d) in self.block.decks.iter_mut().zip(self.decks.iter()) {
+            b.playing = d.playing;
+            b.previewing = d.previewing;
+            b.start = d.pos();
+        }
+    }
+
+    /// Completes the block's record ([`Decks::block`]) once it rendered `n` frames: where each
+    /// deck ended, its jumps (taken off it), its channel and the crossfader. No allocation.
+    fn block_end(&mut self, n: usize) {
+        let gains = self.xcurve.gains(self.xfader);
+        let sr = self.sr;
+        self.block.frames = u32::try_from(n).unwrap_or(u32::MAX);
+        self.block.master_gain = db_to_gain(self.master_db);
+        self.block.latency = u32::try_from(self.cue_delay.delay).unwrap_or(u32::MAX);
+        for ((b, d), s) in self.block.decks.iter_mut().zip(self.decks.iter_mut()).zip(self.strips.iter()) {
+            let st = d.state(sr);
+            b.load = st.load;
+            b.playing_end = d.playing;
+            b.end = st.position;
+            b.rate = st.rate;
+            b.bpm = st.bpm;
+            b.key_lock = st.key_lock;
+            b.synced = st.synced;
+            b.master = st.master;
+            b.loop_on = st.loop_on;
+            b.loop_in = st.loop_in;
+            b.loop_out = st.loop_out;
+            b.jumps = d.jumps;
+            b.n_jumps = d.n_jumps;
+            b.lost_jumps = d.lost_jumps;
+            (d.n_jumps, d.lost_jumps, d.at) = (0, 0, 0);
+            b.trim_db = s.trim_db;
+            b.eq_db = s.eq_db;
+            b.filter = s.filter;
+            b.fader_gain = s.fader_gain();
+            b.xfade_gain = s.side.pick(gains);
+        }
+    }
+
+    /// What the decks did over the last block rendered (or settled): for recording the
+    /// performance. Every block's, the silent ones included.
+    pub fn block(&self) -> &DecksBlock {
+        &self.block
     }
 
     /// The output stage: while the decks sound with the arrangement stopped, the main output
@@ -3463,6 +3612,48 @@ mod tests {
         assert!((level(&mut d) / full - 1.0).abs() < 0.02);
         d.apply(DeckCmd::Fader { deck: DeckId::A, value: 0.0, curve: None });
         assert!(level(&mut d) < 1e-4);
+    }
+
+    #[test]
+    fn each_block_records_where_the_decks_played_and_their_jumps() {
+        // `Copy`: the audio thread hands a block on with no allocation.
+        fn copy<T: Copy + Send + 'static>() {}
+        copy::<DecksBlock>();
+        let ta = track(2.0, 120.0, 0.0, |_| 0.25);
+        let mut d = decks();
+        load(&mut d, DeckId::A, &ta);
+        let mut main = vec![vec![0.0f32; BLOCK]; 2];
+        d.render(&mut main, BLOCK);
+        let b = d.block().decks[0];
+        assert!(!b.playing && b.load != 0 && b.n_jumps == 0, "{b:?}");
+        assert_eq!(d.block().frames, BLOCK as u32);
+        d.apply(DeckCmd::Play(DeckId::A));
+        d.render(&mut main, BLOCK);
+        let b = d.block().decks[0];
+        assert!(b.playing && b.playing_end);
+        assert_eq!((b.start, b.end, b.rate), (0.0, BLOCK as f64, 1.0));
+        // A seek between blocks (on the beat phase, as quantise keeps it): a jump at the block's
+        // start, from where it played to the target.
+        d.apply(DeckCmd::Seek { deck: DeckId::A, at: 48_512.0 });
+        d.render(&mut main, BLOCK);
+        let b = d.block().decks[0];
+        assert_eq!(b.jumps(), &[DeckJump { at: 0, from: BLOCK as f64, to: 48_512.0 }]);
+        assert_eq!(b.end, 48_512.0 + BLOCK as f64);
+        // Taken with the block: the next has none.
+        d.render(&mut main, BLOCK);
+        assert!(d.block().decks[0].jumps().is_empty());
+        // The track ends inside a block: it stops there.
+        d.apply(DeckCmd::Seek { deck: DeckId::A, at: 96_000.0 - 1000.0 });
+        for _ in 0..4 {
+            d.render(&mut main, BLOCK);
+        }
+        let b = d.block().decks[0];
+        assert!(!b.playing && !b.playing_end && b.end == 96_000.0, "{b:?}");
+        d.apply(DeckCmd::Fader { deck: DeckId::A, value: 0.5, curve: Some(FaderCurve::Smooth) });
+        d.apply(DeckCmd::Master { db: -6.0 });
+        d.render(&mut main, BLOCK);
+        let (b, m) = (d.block().decks[0], d.block().master_gain);
+        assert!((b.fader_gain - 0.25).abs() < 1e-6 && (m - db_to_gain(-6.0)).abs() < 1e-6, "{b:?}");
     }
 
     #[test]
