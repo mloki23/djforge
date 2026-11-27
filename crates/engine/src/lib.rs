@@ -79,6 +79,8 @@ pub enum TransportRequest {
     Live(LiveRequest),
     /// A live deck or DJ mixer command (see `deck.*`), for the host's audio engine as it is.
     Deck(DeckRequest),
+    /// Start or stop recording the live mix (see `decks.record`).
+    LiveRecord(cmd::deck_record::LiveRecordRequest),
 }
 
 /// A live deck command for the host's audio engine ([`soundcraft_mix::DeckCmd`]). Serialised as
@@ -254,6 +256,8 @@ pub struct Engine {
     pub(crate) hotcue_edits: Vec<cmd::hotcues::PendingCue>,
     /// The last hot cue edit's number.
     pub(crate) hotcue_seq: u64,
+    /// Recording the live mix (`decks.record`).
+    pub live_rec: cmd::deck_record::LiveRec,
 }
 
 impl Default for Engine {
@@ -309,6 +313,7 @@ impl Engine {
             deck_files: [None, None],
             hotcue_edits: Vec::new(),
             hotcue_seq: 0,
+            live_rec: Default::default(),
         }
     }
 

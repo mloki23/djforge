@@ -2114,6 +2114,50 @@ fn replace_atomically(path: &Path, bytes: &[u8], hint: &str) -> Result<()> {
     })
 }
 
+/// A new live-mix recording's files in `dir`: `<base>.wav` and `<base>.<log_ext>`, else
+/// `<base> (2)`, `<base> (3)`…: the first name whose WAV and log are both free, so no file is ever
+/// written over. Both must be writable.
+pub(crate) fn live_mix_paths(dir: &Path, base: &str, log_ext: &str) -> Result<(PathBuf, PathBuf)> {
+    let base = sanitize_name(base);
+    for n in 1..10_000u32 {
+        let stem = if n == 1 { base.clone() } else { format!("{base} ({n})") };
+        let (wav, log) = (dir.join(format!("{stem}.wav")), dir.join(format!("{stem}.{log_ext}")));
+        if !path_exists(&wav) && !path_exists(&log) {
+            crate::file_access::check_write(&wav).map_err(EngineError::Io)?;
+            crate::file_access::check_write(&log).map_err(EngineError::Io)?;
+            return Ok((wav, log));
+        }
+    }
+    Err(EngineError::Io(format!("{}: no free name for {base}", dir.display())))
+}
+
+/// Appends `text` to the existing file at `path` (never creating one).
+pub(crate) fn append_text(path: &Path, text: &str) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let fail = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let mut f = std::fs::OpenOptions::new().append(true).open(path).map_err(fail)?;
+    std::io::Write::write_all(&mut f, text.as_bytes()).and_then(|()| f.sync_all()).map_err(fail)
+}
+
+/// Puts the header of a 32-bit float WAV of `channels` at `rate` right from the file's length
+/// (a recording cut short writes its header only now and then): returns its frames. The audio
+/// itself is neither moved nor shortened.
+pub(crate) fn repair_float_wav(path: &Path, channels: usize, rate: u32) -> Result<u64> {
+    use std::io::{Seek, SeekFrom, Write};
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let fail = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", path.display()));
+    let header_len = soundcraft_audio_io::wav_float_header(channels, rate, 0).map_err(|e| fail(&e))?.len() as u64;
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| fail(&e))?;
+    let len = f.metadata().map_err(|e| fail(&e))?.len();
+    if len < header_len {
+        return Err(fail(&"too short to be a recording"));
+    }
+    let frames = (len - header_len) / (4 * channels.max(1)) as u64;
+    let h = soundcraft_audio_io::wav_float_header(channels, rate, frames).map_err(|e| fail(&e))?;
+    f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(&h)).and_then(|()| f.sync_all()).map_err(|e| fail(&e))?;
+    Ok(frames)
+}
+
 /// Whether anything (a file, a folder, a link, even a broken one) is at `path`, whatever the
 /// automation roots allow: used to refuse writing over it, not to read it.
 pub(crate) fn path_exists(path: impl AsRef<Path>) -> bool {

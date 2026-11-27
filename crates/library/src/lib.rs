@@ -278,6 +278,13 @@ pub fn mik_songs(db: &Path) -> Result<Read<Vec<MikSong>>, LibraryError> {
     read_copy(db, BUSY_TIMEOUT, false, &query).map_err(|why| LibraryError::Unreadable { path: shown, why })
 }
 
+/// The local date and time now, `YYYY-MM-DD HH:MM:SS`, as the system's time zone has it (read
+/// through SQLite's own clock, so no time-zone code of ours); `None` if it can't be had.
+pub fn local_now() -> Option<String> {
+    let c = Connection::open_in_memory().ok()?;
+    c.query_row("SELECT strftime('%Y-%m-%d %H:%M:%S', 'now', 'localtime')", [], |r| r.get::<_, String>(0)).ok()
+}
+
 /// Where mixforge keeps its library: `DJFORGE_MIXFORGE_HOME`, else mixforge's own
 /// `MIXFORGE_HOME`, else `%APPDATA%\mixforge` (`~/mixforge` without `APPDATA`, as mixforge has
 /// it), then `library.db`. Only the app's entry points call this.

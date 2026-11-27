@@ -121,9 +121,44 @@ impl Rig {
 
     /// One callback, then the clock moves on a callback.
     pub fn callback(&mut self) {
+        self.callback_out();
+    }
+
+    /// One callback, returning what it played (interleaved stereo).
+    pub fn callback_out(&mut self) -> Vec<f32> {
         let mut out = vec![0.0f32; CALLBACK * 2];
         self.st.fill_at(&mut out, 2, self.now);
         self.now += CALLBACK_NS;
+        out
+    }
+
+    /// A live deck command, applied at the next callback.
+    pub fn deck(&mut self, cmd: soundcraft_mix::DeckCmd) {
+        let _ = self.tx.send(Cmd::Deck(cmd));
+    }
+
+    /// A prepared track for deck `id`, loaded at the next callback.
+    pub fn deck_load(&mut self, id: soundcraft_mix::DeckId, deck: Box<soundcraft_mix::PreparedDeck>) {
+        let _ = self.tx.send(Cmd::DeckLoad(id, deck));
+    }
+
+    /// What the decks played in the last callback.
+    pub fn decks_state(&self) -> soundcraft_mix::DecksState {
+        self.st.mix.decks_state()
+    }
+
+    /// Starts recording the live mix (as [`crate::Player::start_live_recording`]), from the next
+    /// callback.
+    pub fn start_live(&mut self, plan: crate::LivePlan) -> Result<crate::LiveRecording, String> {
+        let rate = self.st.session.sample_rate.hz();
+        let xfade = (soundcraft_mix::decks::XFADE_S * f64::from(rate)).round() as u32;
+        let (mut rec, tap) = crate::live_rec::LiveRecording::start(plan, rate, xfade)?;
+        let tx = self.tx.clone();
+        rec.on_stop(Box::new(move || {
+            let _ = tx.send(Cmd::LiveRec(None));
+        }));
+        let _ = self.tx.send(Cmd::LiveRec(Some(tap)));
+        Ok(rec)
     }
 
     /// Callbacks until the next block starts at `at` or later.

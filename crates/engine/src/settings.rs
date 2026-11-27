@@ -97,9 +97,14 @@ pub fn set_up_library(engine: &mut Engine) {
     }
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let music = var("USERPROFILE").or_else(|| var("HOME")).map(|h| h.join("Music"));
+    // Live mixes of a session never saved are recorded into `Music\djforge recordings`.
+    if let Some(m) = &music {
+        engine.set_live_recordings_dir(m.join("djforge recordings"));
+    }
     engine.set_library_folders(music, config_dir().map(|d| d.join("library-folders.json")));
-    // The hot cues set on the decks, kept per track.
+    // The hot cues set on the decks, kept per track; the live-mix recordings under way.
     if let Some(dir) = config_dir() {
         engine.set_hotcue_store(dir.join("hotcues.json"));
+        engine.set_live_registry(dir.join("live-recordings.json"));
     }
 }

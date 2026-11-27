@@ -34,11 +34,13 @@ pub mod devices;
 #[cfg(feature = "harness")]
 #[doc(hidden)]
 pub mod harness;
+pub mod live_rec;
 pub mod midi_in;
 pub mod record;
 
 pub use capture::{CAPTURE_CAPACITY, CaptureEvent, Captured, MidiCapture, TakePass, passes as take_passes};
 pub use devices::{AudioConfig, HeadphoneRoute};
+pub use live_rec::{LivePlan, LiveRecording, LiveResult};
 pub use midi_in::{CONTROL_PORTS, Control as MidiControl, KEYBOARD_SOURCE, MIDI_SLACK_NS, MidiControls, PENDING as MIDI_PENDING};
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
@@ -120,6 +122,8 @@ enum Cmd {
     /// A track for a deck, prepared off the audio thread; the one it replaces comes back to be
     /// dropped on the UI thread.
     DeckLoad(DeckId, Box<PreparedDeck>),
+    /// Start recording the live mix into this tap, or (`None`) stop (see [`live_rec`]).
+    LiveRec(Option<live_rec::LiveTap>),
 }
 
 /// Live MIDI figures the audio thread publishes, and what the player last sent it.
@@ -426,6 +430,8 @@ struct AudioState {
     capture_backlog: Option<rtrb::Producer<Captured>>,
     /// A replaced deck the full `decks` channel refused, sent again on the next callback.
     deck_backlog: Option<Box<PreparedDeck>>,
+    /// The live mix being recorded: each block rendered goes to it (see [`live_rec`]).
+    live_rec: Option<live_rec::LiveTap>,
     /// Where the decks' headphone output plays on the device (fitted to its channels).
     phones_route: HeadphoneRoute,
     /// The headphone output rendered with `pending` (L, R; planar).
@@ -582,6 +588,7 @@ impl AudioState {
             capture_pass: 0,
             capture_backlog: None,
             deck_backlog: None,
+            live_rec: None,
             phones_route: HeadphoneRoute::None,
             pending_phones: vec![vec![0.0; BLOCK]; 2],
         }
@@ -714,6 +721,9 @@ impl AudioState {
                     }
                     self.mix.deck(cmd);
                 }
+                // The tap let go of is only an end of the rings: the writer still holds the other
+                // (it waits for this before it lets go), so nothing is freed here.
+                Cmd::LiveRec(tap) => self.live_rec = tap,
                 Cmd::DeckLoad(id, deck) => {
                     if let Some(old) = self.mix.deck_load(id, deck) {
                         self.return_deck(old);
@@ -958,6 +968,9 @@ impl AudioState {
                 c.iter_mut().for_each(|x| *x = 0.0);
             }
             self.pending_len = BLOCK;
+            if let Some(tap) = self.live_rec.as_mut() {
+                tap.push(&self.pending, BLOCK, None);
+            }
             return;
         }
         if let Some(ring) = &self.input {
@@ -976,6 +989,9 @@ impl AudioState {
         }
         self.capture_live(n);
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
+        if let Some(tap) = self.live_rec.as_mut() {
+            tap.push(&self.pending, n, self.mix.decks_block());
+        }
         if self.phones_route != HeadphoneRoute::None {
             let phones = self.mix.headphones();
             for (c, dst) in self.pending_phones.iter_mut().enumerate() {
@@ -1041,7 +1057,9 @@ impl AudioState {
         let channels = channels.max(1);
         // Live MIDI keeps the engine rendering while stopped only while there is something to
         // play or ring out, not merely because a target exists.
-        let live = self.mix.live_awake() || (self.mix.live_target().is_some() && self.midi.waiting()) || self.mix.decks_awake();
+        // A live-mix recording keeps it rendering: silence between plays is recorded too.
+        let live =
+            self.mix.live_awake() || (self.mix.live_target().is_some() && self.midi.waiting()) || self.mix.decks_awake() || self.live_rec.is_some();
         let monitoring = (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm)) || live;
         if !self.playing && !monitoring {
             // With no target nothing plays live MIDI: what arrived is dropped rather than kept for
@@ -1604,6 +1622,19 @@ impl Player {
     /// stopped at its first downbeat; the deck it replaces is dropped here, later.
     pub fn deck_load(&self, id: DeckId, deck: Box<PreparedDeck>) {
         let _ = self.tx.send(Cmd::DeckLoad(id, deck));
+    }
+
+    /// Starts recording the live mix as `plan` says (both files made new, never over existing
+    /// ones), from the next block. The master is recorded at the session's rate `rate`.
+    pub fn start_live_recording(&self, plan: LivePlan, rate: u32) -> Result<LiveRecording, String> {
+        let xfade = (soundcraft_mix::decks::XFADE_S * f64::from(rate)).round() as u32;
+        let (mut rec, tap) = LiveRecording::start(plan, rate, xfade)?;
+        let tx = self.tx.clone();
+        rec.on_stop(Box::new(move || {
+            let _ = tx.send(Cmd::LiveRec(None));
+        }));
+        let _ = self.tx.send(Cmd::LiveRec(Some(tap)));
+        Ok(rec)
     }
 
     /// What the decks play, as the audio thread last published it.

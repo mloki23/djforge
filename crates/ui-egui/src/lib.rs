@@ -24,6 +24,7 @@ pub mod icons;
 pub mod knob;
 pub mod layouts;
 pub mod library_browser;
+pub mod live_mix;
 mod live_transport;
 pub mod menus;
 pub mod midi_devices;
@@ -410,6 +411,8 @@ pub struct SoundApp {
     /// When the recent sessions were last checked for existence, which list, and the result.
     recent_checked: Option<(f64, Vec<String>, Vec<bool>)>,
     pub player: Option<Player>,
+    /// Recording the live mix (`decks.record`).
+    pub live_mix: live_mix::LiveMix,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
@@ -567,6 +570,7 @@ impl SoundApp {
             recent_checked: None,
             engine,
             player,
+            live_mix: live_mix::LiveMix::default(),
             recorder: None,
             record_start: 0,
             punch: None,
@@ -756,7 +760,9 @@ impl SoundApp {
     }
 
     fn run_command(&mut self, id: &str, params: Value) -> Result<Value, RunError> {
-        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
+        if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "decks.build_arrangement")
+            && bounce::refuses_session_switch(self)
+        {
             return Err(RunError::App(self.ui.status.clone()));
         }
         if prep::refuses_command(self, id) {
@@ -782,7 +788,7 @@ impl SoundApp {
             // Third-party plugins keep state the session can't see: store it first.
             self.capture_plugin_states();
         }
-        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "decks.build_arrangement");
         let before = self.engine.path.clone();
         match self.engine.execute(id, &params) {
             Ok(v) => {
@@ -1540,9 +1546,11 @@ impl SoundApp {
                 }
                 TransportRequest::Live(req) => self.live_request(req, &mut live_frame),
                 TransportRequest::Deck(req) => self.deck_request(req),
+                TransportRequest::LiveRecord(req) => self.live_record_request(req),
             }
         }
         self.sync_decks();
+        self.sync_live_mix();
         self.sync_live_status();
         // Read back the position.
         if let Some(p) = &self.player {
