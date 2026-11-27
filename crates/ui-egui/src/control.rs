@@ -331,12 +331,23 @@ pub fn base64(data: &[u8]) -> String {
 /// Why an agent may not run `id` now: a `deck.*` command acting on a deck that is heard (playing
 /// or previewing), unless DJ › Let Agents Change Playing Decks is on. One naming no deck (the
 /// crossfader, master volume, quantise) is refused while either deck is heard. A playing deck is
-/// the DJ's.
+/// the DJ's, and so is recording the live mix: `decks.record` is refused while either deck is
+/// heard, on the same leave.
 pub fn deck_guard(app: &SoundApp, id: &str, params: &Value) -> Option<String> {
+    let heard = |d: soundcraft_mix::DeckId| app.engine.deck_status.decks.get(d.index()).is_some_and(|s| s.playing || s.previewing);
+    // Recording the live mix is the DJ's too: an agent starts or stops it only while no deck
+    // plays, or with the DJ's leave.
+    if id == "decks.record" && !app.ui.agents_play_decks {
+        return soundcraft_mix::DeckId::ALL.into_iter().find(|d| heard(*d)).map(|d| {
+            format!(
+                "Deck {} is playing: agents may not start or stop recording the live mix during a set (the DJ can allow it: DJ > Let Agents Change Playing Decks)",
+                d.id().to_uppercase()
+            )
+        });
+    }
     if app.ui.agents_play_decks || !id.starts_with("deck.") {
         return None;
     }
-    let heard = |d: soundcraft_mix::DeckId| app.engine.deck_status.decks.get(d.index()).is_some_and(|s| s.playing || s.previewing);
     let named = params.get("deck").and_then(Value::as_str).and_then(soundcraft_mix::DeckId::parse);
     let busy = match named {
         Some(d) => heard(d).then_some(d),

@@ -347,6 +347,8 @@ enum DeckTarget {
     Continuous(DeckId, Continuous),
     Jog(DeckId),
     MasterCue,
+    /// REC (`decks.record`): toggles.
+    Record,
     Browse,
     /// The library's previous (−1) or next row.
     Step(isize),
@@ -387,9 +389,10 @@ impl Target {
                 Kind::Jog => DeckTarget::Jog(*deck),
                 Kind::Jump(on) => DeckTarget::Jump(*deck, on),
             },
-            Target::Mixer { control } => match control.continuous() {
-                Some(c) => DeckTarget::Continuous(DeckId::A, c),
-                None => DeckTarget::MasterCue,
+            Target::Mixer { control } => match (control.continuous(), control) {
+                (Some(c), _) => DeckTarget::Continuous(DeckId::A, c),
+                (None, MixerControl::Record) => DeckTarget::Record,
+                (None, _) => DeckTarget::MasterCue,
             },
             Target::Library { control } => match control {
                 LibraryControl::Browse => DeckTarget::Browse,
@@ -1186,6 +1189,11 @@ fn deck_input(app: &mut SoundApp, m: &Mapping, rt: &mut Runtime, input: Input, l
         DeckTarget::MasterCue => {
             if edge(m, rt, input) == Some(true) {
                 out.push(crate::deck_controls::master_cue());
+            }
+        }
+        DeckTarget::Record => {
+            if edge(m, rt, input) == Some(true) {
+                out.push(Action::Run("decks.record", serde_json::json!({})));
             }
         }
         DeckTarget::Step(n) => {

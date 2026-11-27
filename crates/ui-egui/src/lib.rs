@@ -1768,6 +1768,7 @@ impl SoundApp {
         session_view::show(self, &ctx);
         produce::show(self, &ctx);
         recovery::show(self, &ctx);
+        live_mix::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, &ctx);
         midi_learn::show(self, &ctx);

@@ -633,6 +633,8 @@ pub enum MixerControl {
     HeadphoneMix,
     HeadphoneLevel,
     MasterCue,
+    /// REC: records the live mix (`decks.record`), on and off.
+    Record,
 }
 
 impl MixerControl {
@@ -643,7 +645,7 @@ impl MixerControl {
             MixerControl::MasterVolume => Some(Continuous::MasterVolume),
             MixerControl::HeadphoneMix => Some(Continuous::HeadphoneMix),
             MixerControl::HeadphoneLevel => Some(Continuous::HeadphoneLevel),
-            MixerControl::MasterCue => None,
+            MixerControl::MasterCue | MixerControl::Record => None,
         }
     }
 
@@ -654,6 +656,7 @@ impl MixerControl {
             MixerControl::HeadphoneMix => "Headphone Mix",
             MixerControl::HeadphoneLevel => "Headphone Level",
             MixerControl::MasterCue => "Master Cue",
+            MixerControl::Record => "Record Live Mix",
         }
     }
 }

@@ -12,6 +12,89 @@ pub struct LiveMix {
     pub rec: Option<soundcraft_playback::LiveRecording>,
     /// A recording just stopped, waiting for the DJ's choice: (wav, log).
     pub prompt: Option<(String, String)>,
+    /// The recordings an earlier run left unfinished were offered (once a run).
+    pub offered: bool,
+}
+
+/// The windows: what to do with a recording just stopped, and the offer to recover one an
+/// earlier run left unfinished (a crash).
+pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    if let Some((wav, log)) = app.live_mix.prompt.clone() {
+        let mut choice = None;
+        let mut open = true;
+        crate::windows::floating(ctx, "Live Mix Recorded")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -80.0))
+            .show(ctx, |ui| {
+                ui.label(format!("The live mix is in {wav} (and what the decks did, in its .djlive.jsonl)."));
+                ui.label("Build it into an arrangement now? It opens as a new session; the open one is asked to be saved first.");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Build Arrangement Now").clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Keep Recording Files Only").clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+        if !open || choice.is_some() {
+            app.live_mix.prompt = None;
+        }
+        if choice == Some(true) {
+            app.build_live_mix(&log);
+        }
+        return;
+    }
+    if app.live_mix.offered {
+        return;
+    }
+    let Some((wav, log)) = app.engine.live_unfinished().into_iter().next() else {
+        app.live_mix.offered = true;
+        return;
+    };
+    let mut choice = None;
+    let mut open = true;
+    crate::windows::floating(ctx, "Recover Live Recording")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, -40.0))
+        .show(ctx, |ui| {
+            ui.label(format!("A live mix recording from an earlier run was not finished: {wav}."));
+            ui.label("Recover it: its files are completed (nothing is deleted), then it can be built into an arrangement.");
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Recover and Build Arrangement").clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Recover Files Only").clicked() {
+                    choice = Some(false);
+                }
+                if ui.button("Later").clicked() {
+                    app.live_mix.offered = true;
+                }
+            });
+        });
+    if !open {
+        app.live_mix.offered = true;
+    }
+    if let Some(build) = choice {
+        match app.run("decks.recover_recording", serde_json::json!({"log": log})) {
+            Ok(_) => {
+                app.ui.status = format!("Live recording recovered: {wav}");
+                if build {
+                    app.build_live_mix(&log);
+                }
+            }
+            Err(e) => {
+                app.ui.status = format!("Could not recover the live recording: {e}");
+                app.live_mix.offered = true;
+            }
+        }
+    }
 }
 
 impl SoundApp {

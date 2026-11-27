@@ -1307,6 +1307,8 @@ fn mixer(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     }
     // Centre: master volume and meter, the fader curve.
     let c = Rect::from_min_size(pos2(r.min.x + ch_w, body.min.y), vec2(centre_w, body.height()));
+    rec_button(app, ui, Rect::from_min_size(pos2(c.min.x + 4.0, c.min.y), vec2(centre_w - 8.0, 18.0)));
+    let c = Rect::from_min_max(pos2(c.min.x, c.min.y + REC_H), c.max);
     ui.painter().text(pos2(c.center().x, c.min.y + 2.0), Align2::CENTER_TOP, "MASTER", bold(10.0), t.text_dim);
     let id = Id::new("decks_master");
     let reported = if st.master_db.is_finite() { (st.master_db / 40.0 + 1.0).clamp(0.0, 1.0) } else { 1.0 };
@@ -1320,7 +1322,7 @@ fn mixer(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     if resp.changed() {
         run(app, "deck.master_volume", json!({"db": (db * 10.0).round() / 10.0}));
     }
-    let mr = Rect::from_min_size(pos2(c.center().x - 9.0, c.min.y + 66.0), vec2(18.0, (body.height() - 156.0 - PHONES_H).max(30.0)));
+    let mr = Rect::from_min_size(pos2(c.center().x - 9.0, c.min.y + 66.0), vec2(18.0, (body.height() - REC_H - 156.0 - PHONES_H).max(30.0)));
     let [l, rgt] = app.decks_view.meters[2];
     meter(ui, Rect::from_min_size(mr.min, vec2(8.0, mr.height())), l, l, l >= 1.0);
     meter(ui, Rect::from_min_size(pos2(mr.min.x + 10.0, mr.min.y), vec2(8.0, mr.height())), rgt, rgt, rgt >= 1.0);
@@ -1398,6 +1400,34 @@ fn mixer(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
 
 /// The headphones section's height, in the mixer's centre.
 const PHONES_H: f32 = 84.0;
+/// The REC row's height, atop the mixer's centre.
+const REC_H: f32 = 20.0;
+
+/// "REC 12:34" (`decks.record`): a blinking dot and the time recorded while it records. MIDI
+/// learnable (right-click), as the mixer's Record.
+fn rec_button(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
+    let st = &app.engine.live_rec.status;
+    let on = st.recording;
+    let text = if on { format!("   {}", crate::live_mix::clock(st.seconds)) } else { "REC".to_string() };
+    let resp = button(ui, r, &text, on, Color32::from_rgb(200, 40, 40), "Record Live Mix", 9.0);
+    if on {
+        // The dot blinks once a second.
+        let lit = (ui.input(|i| i.time) * 2.0) as i64 % 2 == 0;
+        let dot = pos2(r.min.x + 10.0, r.center().y);
+        ui.painter().circle_filled(dot, 4.0, if lit { Color32::WHITE } else { Color32::from_rgb(120, 20, 20) });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    } else {
+        ui.painter().circle_filled(pos2(r.min.x + 10.0, r.center().y), 3.5, Color32::from_rgb(200, 40, 40));
+    }
+    learnable(app, ui, &resp, &[(Target::Mixer { control: MixerControl::Record }, "")]);
+    let tip = match (&app.engine.live_rec.status.wav, on) {
+        (Some(w), true) => format!("Recording the live mix to {w}. Click to stop"),
+        _ => "Record the live mix (the master and what the decks do), to build it into an arrangement afterwards".to_string(),
+    };
+    if resp.on_hover_text(tip).clicked() {
+        run(app, "decks.record", json!({}));
+    }
+}
 
 /// "Headphones: outputs 3-4", or why there are none.
 pub fn headphone_status(app: &SoundApp) -> String {
