@@ -63,7 +63,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 pub mod decks;
-pub mod dj_strip;
+pub use soundcraft_dsp::dj_strip;
 mod live;
 mod live_in;
 pub mod live_log;

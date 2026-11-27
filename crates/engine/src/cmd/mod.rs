@@ -29,6 +29,7 @@ mod instrument;
 pub(crate) mod jobs;
 pub(crate) mod library;
 mod live;
+mod live_build;
 mod midi;
 mod midi_take;
 mod mix;
@@ -182,6 +183,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(prod::specs());
         v.extend(decks::specs());
         v.extend(deck_record::specs());
+        v.extend(live_build::specs());
         v.extend(library::specs());
         v.extend(jobs::specs());
         v.extend(agent::specs());

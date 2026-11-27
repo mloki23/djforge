@@ -104,3 +104,22 @@ fn a_recording_a_crash_cut_short_is_listed_and_recovered() {
     assert!(next.live_unfinished().is_empty(), "no longer listed");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn building_never_replaces_unsaved_work_unasked() {
+    let dir = folder("dirty");
+    let log = dir.join("Live mix 2026-11-27 1530.djlive.jsonl");
+    let head =
+        "{\"type\":\"header\",\"version\":1,\"rate\":48000,\"channels\":2,\"xfade\":96,\"wav\":\"Live mix 2026-11-27 1530.wav\",\"started\":\"x\"}";
+    std::fs::write(&log, format!("{head}\n{{\"type\":\"end\",\"t\":0,\"lost_audio\":0,\"lost_blocks\":0}}\n")).unwrap();
+    let mut e = engine(&dir);
+    e.execute("track.new", &json!({"kind": "audio", "name": "Marty's work"})).unwrap();
+    assert!(e.is_dirty());
+    let err = e.execute("decks.build_arrangement", &json!({"log": log})).unwrap_err();
+    assert!(matches!(err, soundcraft_engine::EngineError::WouldReplace { .. }), "{err}");
+    assert!(e.session().track_by_name("Marty's work").is_some(), "untouched");
+    let v = e.execute("decks.build_arrangement", &json!({"log": log, "replace": true})).unwrap();
+    assert_eq!(e.session().name, "Live mix 2026-11-27 1530");
+    assert!(e.session().track_by_name("Deck A").is_some() && !e.is_dirty(), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,648 @@
+//! `decks.build_arrangement`: builds a live-mix recording (`decks.record`) into a new session,
+//! "Live mix YYYY-MM-DD HHMM", in place of the open one (which is never touched: a session with
+//! unsaved changes is replaced only with `replace`, which the app asks for first).
+//!
+//! - **Tracks:** Deck A and Deck B, which play the set, and "Live mix (recorded)", the master WAV,
+//!   muted: a reference that lines up with the decks (unmute it to hear the night itself).
+//! - **Clips:** each stretch a deck played without a jump (between a play, a jump and a stop)
+//!   is a clip of its track's file. A track with a beat grid is beat-locked: its warp map is the
+//!   playhead's path as played, one entry a session beat, so the clip plays exactly what the deck
+//!   did (sync trims and nudges included) and follows the tempo map if it is edited later. A loop
+//!   is one clip per pass. Without a grid a clip plays its file as it is, from where it played.
+//! - **Tempo map:** the master deck's tempo (the deck sync follows; else the one playing), one
+//!   change at most a beat where it moved more than 0.02 bpm (a ramp becomes steps a beat
+//!   apart). Everything starts a bar plus the master's beat phase in, so the bars fall on the
+//!   master track's bars.
+//! - **Automation:** each deck track's DJ Channel insert (slot b: trim, the isolator EQ, the
+//!   filter, the fader's gain and the crossfader's times the master volume), from the log's mixer
+//!   moves, thinned.
+//! - **Transitions:** each stretch both decks were heard is a transition (`Session.dj.transitions`)
+//!   from the deck that played first: its entry bar, the hit bar where the incoming deck's low EQ
+//!   came up past the outgoing one's (else halfway), and its end; marked edited, so a recipe
+//!   never writes over what was played.
+//!
+//! The decks played by varispeed (or key lock); beat-locked clips play through the stretcher at
+//! their pitch, so a deck far off its own tempo sounds a little different (its pitch held).
+
+use super::deck_record::{finish_files, log_head};
+use super::*;
+use crate::cmd;
+use serde_json::json;
+use soundcraft_model::{AutoParam, ChannelFormat, Insert, NudgeSource, TrackKind, Transition, TransitionStyle, WarpMap};
+use soundcraft_time::{SampleRate, TICKS_PER_QUARTER, TempoMap};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+const CMD: &str = "decks.build_arrangement";
+/// The insert slot (b) of the DJ Channel on each deck track: slot a stays free for a recipe's EQ.
+pub const DJ_SLOT: u8 = 1;
+const DJ_PLUGIN: &str = "dj_channel";
+const MAXIMIZER: &str = "maximizer";
+/// A tempo change smaller than this (bpm) is not one.
+const TEMPO_STEP: f64 = 0.02;
+/// Heard: a channel's gain above this (−30 dB).
+const HEARD: f64 = 0.032;
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![cmd!(
+        noundo "decks.build_arrangement",
+        "Build Arrangement from Live Mix",
+        [],
+        None,
+        "{log?: path of a .djlive.jsonl (default: the last recording), replace?: bool (the open session has unsaved changes: replace it anyway; the app asks to save first)} — builds the live mix into a new session, \"Live mix YYYY-MM-DD HHMM\", in place of the open one: Deck A and Deck B tracks whose clips are what each deck played (beat-locked to the played path where the track has a grid; one clip per loop pass), a tempo map from the master deck, DJ Channel automation (trim, EQ, filter, fader, crossfader) on each deck, a transition for each handover, and the recorded master as a muted reference track that lines up with them. A recording cut short by a crash is finished first (as decks.recover_recording). Refuses a session with unsaved changes unless `replace`. Returns {name, tracks, clips, tempo, lanes, transitions, lead_seconds, warnings}",
+        always,
+        build
+    )]
+}
+
+/// The mixer moves of a deck at a time.
+#[derive(Debug, Clone, Copy, Default)]
+struct Mix {
+    t: i64,
+    trim: f64,
+    eq: [f64; 3],
+    filter: f64,
+    fader: f64,
+    xfade: f64,
+}
+
+/// A deck line: (t, bpm, master).
+type DeckLine = (i64, f64, bool);
+
+/// A stretch a deck played without a jump: its load and its path (t, source position).
+#[derive(Debug, Clone)]
+struct Segment {
+    load: u64,
+    knots: Vec<(i64, f64)>,
+    rate: f64,
+    /// Frames it fades out over at its end (a pause), 0 for a cut.
+    fade: i64,
+}
+
+impl Segment {
+    fn t0(&self) -> i64 {
+        self.knots.first().map_or(0, |k| k.0)
+    }
+
+    fn t1(&self) -> i64 {
+        self.knots.last().map_or(0, |k| k.0)
+    }
+
+    /// The source position at `t` (linear between knots, at its rate past them).
+    fn pos(&self, t: f64) -> f64 {
+        let (Some(first), Some(last)) = (self.knots.first(), self.knots.last()) else { return 0.0 };
+        if t <= first.0 as f64 {
+            return first.1 + (t - first.0 as f64) * self.rate;
+        }
+        if t >= last.0 as f64 {
+            return last.1 + (t - last.0 as f64) * self.rate;
+        }
+        let i = self.knots.partition_point(|k| (k.0 as f64) <= t).max(1);
+        let (Some(a), Some(b)) = (self.knots.get(i - 1), self.knots.get(i)) else { return last.1 };
+        if b.0 == a.0 {
+            return b.1;
+        }
+        a.1 + (b.1 - a.1) * (t - a.0 as f64) / (b.0 - a.0) as f64
+    }
+}
+
+/// A track a deck held.
+#[derive(Debug, Clone, Default)]
+struct TrackLine {
+    path: String,
+    title: String,
+    beats: Vec<f64>,
+}
+
+/// A live-mix log read.
+#[derive(Debug, Default)]
+struct Log {
+    rate: u32,
+    xfade: i64,
+    latency: i64,
+    end: i64,
+    wav: PathBuf,
+    started: String,
+    tracks: HashMap<u64, TrackLine>,
+    segments: [Vec<Segment>; 2],
+    mix: [Vec<Mix>; 2],
+    decks: [Vec<DeckLine>; 2],
+}
+
+fn deck_of(v: &Value) -> Option<usize> {
+    match v.get("deck")?.as_str()? {
+        "a" => Some(0),
+        "b" => Some(1),
+        _ => None,
+    }
+}
+
+fn f(v: &Value, k: &str) -> Option<f64> {
+    v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite())
+}
+
+fn t_of(v: &Value) -> Option<i64> {
+    v.get("t").and_then(Value::as_u64).and_then(|t| i64::try_from(t).ok())
+}
+
+/// Reads a live-mix log (lines that don't read, a crash's last one, are skipped).
+fn parse(text: &str, log_path: &Path) -> std::result::Result<Log, String> {
+    let (rate, _, wav, _) = log_head(text).ok_or("not a live-mix log (no header)")?;
+    let mut log = Log { rate, wav: log_path.with_file_name(wav), ..Log::default() };
+    let mut open: [Option<Segment>; 2] = [None, None];
+    let mut last_t = 0i64;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(t) = t_of(&v) {
+            last_t = last_t.max(t);
+        }
+        match ty {
+            "header" => {
+                log.xfade = v.get("xfade").and_then(Value::as_i64).unwrap_or(0).max(0);
+                log.started = v.get("started").and_then(Value::as_str).unwrap_or("").to_string();
+            }
+            "track" => {
+                let Some(load) = v.get("load").and_then(Value::as_u64) else { continue };
+                let beats = v.get("beats").and_then(Value::as_array).map(|b| b.iter().filter_map(Value::as_f64).collect()).unwrap_or_default();
+                let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                log.tracks.insert(load, TrackLine { path: s("path"), title: s("title"), beats });
+            }
+            "latency" => {
+                if log.latency == 0 {
+                    log.latency = v.get("frames").and_then(Value::as_i64).unwrap_or(0).max(0);
+                }
+            }
+            "end" => log.end = t_of(&v).unwrap_or(last_t),
+            _ => {}
+        }
+        let (Some(d), Some(t)) = (deck_of(&v), t_of(&v)) else { continue };
+        let (Some(seg), Some(done)) = (open.get_mut(d), log.segments.get_mut(d)) else { continue };
+        let half = log.xfade / 2;
+        match ty {
+            "play" => {
+                if let Some(s) = seg.take() {
+                    done.push(s);
+                }
+                let (load, pos, rate) =
+                    (v.get("load").and_then(Value::as_u64).unwrap_or(0), f(&v, "pos").unwrap_or(0.0), f(&v, "rate").unwrap_or(1.0));
+                *seg = Some(Segment { load, knots: vec![(t, pos)], rate, fade: 0 });
+            }
+            "pos" => {
+                if let Some(s) = seg.as_mut() {
+                    s.knots.push((t, f(&v, "pos").unwrap_or(0.0)));
+                    s.rate = f(&v, "rate").unwrap_or(s.rate);
+                }
+            }
+            "jump" => {
+                if let Some(mut s) = seg.take() {
+                    // Cut halfway through the crossfade.
+                    let rate = f(&v, "rate").unwrap_or(s.rate);
+                    let (from, to) = (f(&v, "from").unwrap_or(0.0), f(&v, "to").unwrap_or(0.0));
+                    let cut = t + half;
+                    s.knots.push((cut, from + rate * half as f64));
+                    let load = s.load;
+                    done.push(s);
+                    *seg = Some(Segment { load, knots: vec![(cut, to + rate * half as f64)], rate, fade: 0 });
+                }
+            }
+            "stop" => {
+                if let Some(mut s) = seg.take() {
+                    let fade = v.get("fade").and_then(Value::as_i64).unwrap_or(0).max(0);
+                    let pos = f(&v, "pos").unwrap_or_else(|| s.pos(t as f64));
+                    s.knots.push((t, pos));
+                    if fade > 0 {
+                        s.knots.push((t + fade, pos + s.rate * fade as f64));
+                    }
+                    s.fade = fade;
+                    done.push(s);
+                }
+            }
+            "mix" => {
+                let eq = v
+                    .get("eq")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                if let Some(m) = log.mix.get_mut(d) {
+                    m.push(Mix {
+                        t,
+                        trim: f(&v, "trim").unwrap_or(0.0),
+                        eq: [0, 1, 2].map(|i| eq.get(i).copied().unwrap_or(0.0)),
+                        filter: f(&v, "filter").unwrap_or(0.0),
+                        fader: f(&v, "fader").unwrap_or(1.0),
+                        xfade: f(&v, "xfade").unwrap_or(1.0),
+                    });
+                }
+            }
+            "deck" => {
+                if let Some(l) = log.decks.get_mut(d) {
+                    l.push((t, f(&v, "bpm").unwrap_or(0.0), v.get("master").and_then(Value::as_bool).unwrap_or(false)));
+                }
+            }
+            _ => {}
+        }
+    }
+    if log.end == 0 {
+        log.end = last_t;
+    }
+    let end = log.end;
+    for (seg, done) in open.iter_mut().zip(log.segments.iter_mut()) {
+        if let Some(mut s) = seg.take() {
+            if s.t1() < end {
+                let p = s.pos(end as f64);
+                s.knots.push((end, p));
+            }
+            done.push(s);
+        }
+    }
+    for done in log.segments.iter_mut() {
+        done.retain(|s| s.t1() > s.t0());
+    }
+    Ok(log)
+}
+
+/// The last of `lines` at or before `t`.
+fn at<T: Copy>(lines: &[T], t: i64, time: impl Fn(&T) -> i64) -> Option<T> {
+    let i = lines.partition_point(|l| time(l) <= t);
+    i.checked_sub(1).and_then(|i| lines.get(i)).copied()
+}
+
+/// Whether deck `d` plays at `t`, and since when.
+fn playing_since(log: &Log, d: usize, t: i64) -> Option<i64> {
+    log.segments.get(d)?.iter().find(|s| s.t0() <= t && t < s.t1()).map(Segment::t0)
+}
+
+/// The tempo the arrangement follows at `t`: the master deck's (sync's), else the one playing
+/// longest.
+fn master_bpm(log: &Log, t: i64) -> Option<f64> {
+    let line = |d: usize| log.decks.get(d).and_then(|l| at(l, t, |x| x.0));
+    let playing: Vec<usize> = (0..2).filter(|d| playing_since(log, *d, t).is_some()).collect();
+    let master = playing.iter().copied().find(|d| line(*d).is_some_and(|l| l.2));
+    let d = master.or_else(|| playing.iter().copied().min_by_key(|d| playing_since(log, *d, t).unwrap_or(i64::MAX)))?;
+    line(d).map(|l| l.1).filter(|b| (20.0..=400.0).contains(b))
+}
+
+/// Fractional beat of `pos` (source samples) on `beats` (the first a downbeat).
+fn beat_of(beats: &[f64], pos: f64) -> Option<f64> {
+    WarpMap::new(beats.to_vec(), 0.0).map(|w| w.beat_at_source(pos))
+}
+
+/// The channel's gain at `t` (fader × crossfader), from its last move.
+fn gain(log: &Log, d: usize, t: i64) -> f64 {
+    log.mix.get(d).and_then(|m| at(m, t, |x| x.t)).map_or(1.0, |m| m.fader * m.xfade)
+}
+
+fn build(e: &mut Engine, p: &Value) -> Result<Value> {
+    let log_path = match str_param(p, "log") {
+        Some(l) => l.to_string(),
+        None => e.live_rec.last.as_ref().map(|l| l.log.clone()).ok_or_else(|| bad(CMD, "no live-mix recording yet: give its `log`"))?,
+    };
+    if e.live_rec.status.log.as_deref() == Some(log_path.as_str()) {
+        return Err(bad(CMD, "that recording is still going: stop it first (decks.record)"));
+    }
+    let replace = super::decks::bool_param(CMD, p, "replace", Some(false))?;
+    let path = Path::new(&log_path);
+    let text = crate::io::read_text(path)?;
+    if log_head(&text).is_some_and(|h| !h.3) {
+        // Cut short by a crash: its files are finished first.
+        finish_files(CMD, path)?;
+    }
+    let text = crate::io::read_text(path)?;
+    let log = parse(&text, path).map_err(|m| bad(CMD, format!("{log_path}: {m}")))?;
+    let mut missing: Vec<String> = Vec::new();
+    for seg in log.segments.iter().flatten() {
+        let Some(t) = log.tracks.get(&seg.load) else {
+            return Err(bad(CMD, format!("{log_path}: a deck played load {} the log doesn't name", seg.load)));
+        };
+        if !crate::io::file_found(&t.path) && !missing.contains(&t.path) {
+            missing.push(t.path.clone());
+        }
+    }
+    if !missing.is_empty() {
+        return Err(bad(CMD, format!("the tracks played aren't where they were: {}", missing.join(", "))));
+    }
+    if e.is_dirty() && !replace {
+        return Err(EngineError::WouldReplace {
+            cmd: CMD.into(),
+            msg: "the open session has unsaved changes: save it first, or build with replace: true to replace it".into(),
+        });
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map_or("Live mix", |n| n.trim_end_matches(&format!(".{}", super::deck_record::LOG_EXT)))
+        .to_string();
+    let sr = SampleRate::new(log.rate).map_err(|err| bad(CMD, err.to_string()))?;
+    let mut ne = Engine::new(soundcraft_model::Session::new(name.clone(), sr));
+    let report = arrange(&mut ne, &log, &name)?;
+    let mut s = ne.session().clone();
+    s.name = name;
+    e.replace_session(s);
+    e.path = None;
+    Ok(report)
+}
+
+/// Builds `log` into `e`'s (new, empty) session.
+fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
+    let sr = e.session().sample_rate;
+    let rate = sr.as_f64();
+    let tpq = TICKS_PER_QUARTER as f64;
+    let mut warnings: Vec<String> = Vec::new();
+    // The tempo at the first play, and the lead: a bar, plus the master's beat phase, so the
+    // master's bars fall on the session's.
+    let first = (0..2).filter_map(|d| log.segments.get(d)?.first().map(|s| (s.t0(), d, s.clone()))).min_by_key(|x| x.0);
+    let b0 = first.as_ref().and_then(|(t, _, _)| master_bpm(log, *t)).unwrap_or(120.0);
+    let spb0 = 60.0 * rate / b0;
+    let mut lead = 4.0 * spb0;
+    if let Some((t0, _, seg)) = &first
+        && let Some(beat) = log.tracks.get(&seg.load).and_then(|t| beat_of(&t.beats, seg.pos(*t0 as f64)))
+    {
+        lead += (beat.rem_euclid(4.0) * spb0 - *t0 as f64).rem_euclid(4.0 * spb0);
+    }
+    let lead = lead.round() as i64;
+    // The tempo map, a beat at a time.
+    let mut tempo = TempoMap::default();
+    let reset: Vec<i64> = tempo.tempos().iter().map(|t| t.tick).filter(|&t| t != 0).collect();
+    for t in reset {
+        tempo.remove_tempo(t);
+    }
+    tempo.set_tempo(0, b0).map_err(|err| bad(CMD, err.to_string()))?;
+    let (mut cur, mut at_sample, mut k) = (b0, 0.0f64, 0i64);
+    let end = (log.end + lead) as f64;
+    while at_sample < end && k < 2_000_000 {
+        at_sample += 60.0 * rate / cur;
+        k += 1;
+        if let Some(b) = master_bpm(log, at_sample.round() as i64 - lead)
+            && (b - cur).abs() > TEMPO_STEP
+        {
+            tempo.set_tempo(k * TICKS_PER_QUARTER, b).map_err(|err| bad(CMD, err.to_string()))?;
+            cur = b;
+        }
+    }
+    let changes = tempo.tempos().len();
+    e.session_mut().tempo = tempo;
+
+    // Tracks.
+    let s = e.session_mut();
+    let decks =
+        [s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Deck A")), s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Deck B"))];
+    let reference = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Live mix (recorded)"));
+    if let Some(t) = s.track_mut(reference) {
+        t.mixer.mute = true;
+    }
+    let master = match s.master().map(|m| m.id) {
+        Some(m) => m,
+        None => s.add_track(TrackKind::Master, ChannelFormat::Stereo, None),
+    };
+    if let Some(max) = super::clap::plugin_info(MAXIMIZER) {
+        let mut ins = Insert::new(max.id);
+        for pi in max.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
+        ins.params.insert("ceiling".to_string(), -1.0);
+        ins.params.insert("threshold".to_string(), 0.0);
+        ins.params.insert("true_peak".to_string(), 1.0);
+        if let Some(slot) = s.track_mut(master).and_then(|m| m.mixer.inserts.iter_mut().find(|i| i.is_none())) {
+            *slot = Some(ins);
+        }
+    }
+    let dj = super::clap::plugin_info(DJ_PLUGIN).ok_or_else(|| bad(CMD, "the DJ Channel plugin is missing"))?;
+    for d in decks {
+        let mut ins = Insert::new(dj.id);
+        for pi in dj.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
+        if let Some(slot) = s.track_mut(d).and_then(|t| t.mixer.inserts.get_mut(usize::from(DJ_SLOT))) {
+            *slot = Some(ins);
+        }
+    }
+
+    // Sources, one per file.
+    let mut sources: HashMap<String, soundcraft_model::SourceId> = HashMap::new();
+    for seg in log.segments.iter().flatten() {
+        let Some(t) = log.tracks.get(&seg.load) else { continue };
+        if sources.contains_key(&t.path) {
+            continue;
+        }
+        let bytes = crate::io::read_file(&t.path)?;
+        let file = Path::new(&t.path).file_name().and_then(|n| n.to_str()).unwrap_or("Audio").to_string();
+        let (src, _, _) = crate::io::import_source_bytes(e, &file, &bytes, Some(&t.path))?;
+        sources.insert(t.path.clone(), src);
+    }
+
+    // Clips.
+    let mut clips: [Vec<(i64, i64, soundcraft_model::ClipId)>; 2] = [Vec::new(), Vec::new()];
+    let mut plain = 0usize;
+    for (d, segs) in log.segments.iter().enumerate() {
+        let Some(&track) = decks.get(d) else { continue };
+        for seg in segs {
+            let (Some(t), Some(out)) = (log.tracks.get(&seg.load), clips.get_mut(d)) else { continue };
+            let Some(&src) = sources.get(&t.path) else { continue };
+            let (t0, t1) = (seg.t0(), seg.t1());
+            let (start, len) = (t0 + lead, t1 - t0);
+            let s = e.session_mut();
+            let id = s.new_clip_id();
+            let title = if t.title.is_empty() {
+                Path::new(&t.path).file_stem().and_then(|n| n.to_str()).unwrap_or("Audio").to_string()
+            } else {
+                t.title.clone()
+            };
+            let warp = if t.beats.len() >= 2 {
+                let (tm, sr) = (&s.tempo, s.sample_rate);
+                let beat = |x: i64| tm.samples_to_ticks_f(x, sr) / tpq;
+                let (b0, b1) = (beat(start), beat(start + len));
+                let i0 = b0.floor() as i64 - 1;
+                let i1 = b1.ceil() as i64 + 1;
+                let beats: Vec<f64> = (i0..=i1).map(|i| seg.pos((tm.tick_to_samples(i * TICKS_PER_QUARTER, sr) - lead) as f64)).collect();
+                WarpMap::new(beats, b0 - i0 as f64)
+            } else {
+                None
+            };
+            let offset = if warp.is_some() { 0 } else { seg.pos(t0 as f64).round().max(0.0) as i64 };
+            if warp.is_none() {
+                plain += 1;
+            }
+            let mut c = soundcraft_model::Clip::audio(id, title, src, offset, start, len);
+            c.warp = warp;
+            if seg.fade > 0 {
+                c.fade_out = soundcraft_model::Fade { len: seg.fade.min(len), shape: soundcraft_model::FadeShape::EqualPower, curvature: 0.0 };
+            }
+            crate::edit::place_clip(s, track, c);
+            out.push((t0, t1, id));
+        }
+    }
+    if plain > 0 {
+        warnings.push(format!("{plain} clip(s) of tracks without a beat grid play their files as they are (not beat-locked)"));
+    }
+
+    // The recorded master, muted: it lines up with the decks (its first `latency` frames are
+    // the limiters' lookahead).
+    let mut reference_clip = None;
+    match crate::io::read_file(&log.wav) {
+        Ok(bytes) => {
+            let file = log.wav.file_name().and_then(|n| n.to_str()).unwrap_or("Live mix.wav").to_string();
+            let path = log.wav.to_string_lossy().into_owned();
+            match crate::io::import_source_bytes(e, &file, &bytes, Some(&path)) {
+                Ok((src, frames, _)) => {
+                    let skip = (log.latency - lead).max(0);
+                    let at = (lead - log.latency).max(0);
+                    if frames > skip {
+                        let s = e.session_mut();
+                        let id = s.new_clip_id();
+                        crate::edit::place_clip(s, reference, soundcraft_model::Clip::audio(id, "Live mix (recorded)", src, skip, at, frames - skip));
+                        reference_clip = Some(id);
+                    }
+                }
+                Err(err) => warnings.push(format!("the recorded master was not added: {err}")),
+            }
+        }
+        Err(err) => warnings.push(format!("the recorded master was not added: {err}")),
+    }
+
+    // Automation of each deck's DJ Channel.
+    let params: [(&str, f32, fn(&Mix) -> f64); 7] = [
+        ("trim", 0.05, |m| m.trim),
+        ("eq_low", 0.1, |m| m.eq[0]),
+        ("eq_mid", 0.1, |m| m.eq[1]),
+        ("eq_high", 0.1, |m| m.eq[2]),
+        ("filter", 0.005, |m| m.filter),
+        ("fader", 0.002, |m| m.fader),
+        ("xfade", 0.002, |m| m.xfade),
+    ];
+    let mut lanes = Vec::new();
+    for (d, moves) in log.mix.iter().enumerate() {
+        let Some(&track) = decks.get(d) else { continue };
+        let s = e.session_mut();
+        let Some(t) = s.track_mut(track) else { continue };
+        for (param, tol, value) in params {
+            let lane = t.lane_mut(&AutoParam::Plugin { slot: DJ_SLOT, param: param.to_string() });
+            for m in moves {
+                let v = value(m);
+                let v = match param {
+                    "trim" => v.clamp(-24.0, 12.0),
+                    "eq_low" | "eq_mid" | "eq_high" => v.clamp(-80.0, 6.0),
+                    "filter" => v.clamp(-1.0, 1.0),
+                    _ => v.clamp(0.0, 1.0),
+                };
+                lane.set_point(m.t + lead, v as f32);
+            }
+            lane.thin(tol);
+            // A lane that never moves needs one point at most.
+            if lane.points.windows(2).all(|w| w.first().map(|a| a.value) == w.get(1).map(|b| b.value)) {
+                lane.points.truncate(1);
+            }
+            lanes.push(json!({"deck": if d == 0 { "a" } else { "b" }, "param": param, "points": lane.points.len()}));
+        }
+    }
+
+    // Transitions: each stretch both decks were heard.
+    let heard = |d: usize, t: i64| playing_since(log, d, t).is_some() && gain(log, d, t) > HEARD;
+    let step = (rate * 0.05) as i64;
+    let mut spans: Vec<(i64, i64)> = Vec::new();
+    let mut open: Option<i64> = None;
+    let mut t = 0;
+    while t <= log.end {
+        let both = heard(0, t) && heard(1, t);
+        match (both, open) {
+            (true, None) => open = Some(t),
+            (false, Some(a)) => {
+                spans.push((a, t));
+                open = None;
+            }
+            _ => {}
+        }
+        t += step.max(1);
+    }
+    if let Some(a) = open {
+        spans.push((a, log.end));
+    }
+    let mut transitions = Vec::new();
+    for (a, z) in spans {
+        let (Some(sa), Some(sb)) = (playing_since(log, 0, a), playing_since(log, 1, a)) else { continue };
+        let (out, inc) = if sa <= sb { (0usize, 1usize) } else { (1, 0) };
+        let low = |d: usize, t: i64| log.mix.get(d).and_then(|m| at(m, t, |x| x.t)).map_or(0.0, |m| m.eq[0]);
+        // The bass swap: where the incoming low comes up past the outgoing one.
+        let swap = log
+            .mix
+            .iter()
+            .flatten()
+            .map(|m| m.t)
+            .filter(|t| (a..z).contains(t))
+            .find(|t| low(inc, *t) > low(out, *t) && low(inc, a) <= low(out, a))
+            .unwrap_or((a + z) / 2);
+        let s = e.session();
+        let bar = |t: i64| s.tempo.bar_beat_at(t + lead, s.sample_rate).bar;
+        let (entry, hit0, gone0) = (bar(a), bar(swap), bar(z));
+        let hit = hit0.max(entry + 1);
+        let gone = gone0.max(hit + 1);
+        let clip_at = |d: usize, t: i64| clips.get(d).and_then(|c| c.iter().find(|x| x.0 <= t && t < x.1)).map(|x| x.2);
+        let (Some(out_clip), Some(in_clip)) = (clip_at(out, a), clip_at(inc, swap.max(a))) else { continue };
+        let (Some(&out_track), Some(&in_track)) = (decks.get(out), decks.get(inc)) else { continue };
+        let tr = Transition {
+            id: s.dj.next_id(),
+            out_clip,
+            in_clip,
+            out_track,
+            in_track,
+            entry_bar: entry.clamp(1, soundcraft_model::MAX_TRANSITION_BAR),
+            style: TransitionStyle::Blend,
+            build_bars: (hit - entry).clamp(soundcraft_model::MIN_TRANSITION_BARS, soundcraft_model::MAX_TRANSITION_BARS),
+            out_bars: (gone - hit).clamp(soundcraft_model::MIN_TRANSITION_BARS, soundcraft_model::MAX_TRANSITION_BARS),
+            nudge_beats: 0.0,
+            nudge_source: NudgeSource::None,
+            suggestion: None,
+            edited: true,
+            stale: false,
+            applied: None,
+        };
+        transitions.push(json!({"id": tr.id, "from": if out == 0 { "a" } else { "b" }, "entry_bar": tr.entry_bar, "hit_bar": tr.hit_bar(), "gone_bar": tr.gone_bar(),
+            "entry_seconds": (a + lead) as f64 / rate, "swap_seconds": (swap + lead) as f64 / rate}));
+        e.session_mut().dj.transitions.push(tr);
+    }
+    let clip_counts: Vec<usize> = clips.iter().map(Vec::len).collect();
+    Ok(json!({
+        "name": name,
+        "tracks": {"deck_a": decks.first(), "deck_b": decks.get(1), "reference": reference, "master": master},
+        "clips": {"a": clip_counts.first(), "b": clip_counts.get(1), "reference": reference_clip},
+        "tempo": {"start_bpm": b0, "changes": changes},
+        "lanes": lanes,
+        "transitions": transitions,
+        "lead_seconds": lead as f64 / rate,
+        "lead": lead,
+        "latency": log.latency,
+        "seconds": log.end as f64 / rate,
+        "started": log.started,
+        "warnings": warnings,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_segment_reads_between_its_knots_and_runs_on_at_its_rate() {
+        let s = Segment { load: 1, knots: vec![(0, 100.0), (100, 200.0), (200, 400.0)], rate: 2.0, fade: 0 };
+        assert_eq!((s.pos(50.0), s.pos(150.0), s.pos(300.0), s.pos(-10.0)), (150.0, 300.0, 600.0, 80.0));
+    }
+
+    #[test]
+    fn jumps_cut_halfway_through_their_crossfade_and_a_crash_cut_log_still_reads() {
+        let text = "{\"type\":\"header\",\"version\":1,\"rate\":48000,\"channels\":2,\"xfade\":96,\"wav\":\"m.wav\",\"started\":\"x\"}\n\
+{\"type\":\"play\",\"t\":0,\"deck\":\"a\",\"load\":1,\"pos\":0,\"rate\":1}\n\
+{\"type\":\"jump\",\"t\":1000,\"deck\":\"a\",\"from\":1000,\"to\":5000,\"rate\":1}\n\
+{\"type\":\"stop\",\"t\":3000,\"deck\":\"a\",\"pos\":7000,\"fade\":96}\n\
+{\"type\":\"play\",\"t\":4000,\"deck\":\"b\",\"load\":2,\"pos\":10,\"rate\":1}\n\
+{\"type\":\"pos\",\"t\":5000,\"deck\":\"b\",\"po";
+        let log = parse(text, Path::new("x/m.djlive.jsonl")).unwrap();
+        let a = &log.segments[0];
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].knots, vec![(0, 0.0), (1048, 1048.0)]);
+        assert_eq!(a[1].knots, vec![(1048, 5048.0), (3000, 7000.0), (3096, 7096.0)]);
+        assert_eq!(a[1].fade, 96);
+        // B's cut line is skipped: it was still open at the last time seen, so it played nothing.
+        assert!(log.segments[1].is_empty());
+        assert_eq!(log.wav, Path::new("x").join("m.wav"));
+    }
+}

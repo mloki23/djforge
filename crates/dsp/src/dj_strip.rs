@@ -1,4 +1,5 @@
-//! The DJ mixer's channel strip for a live deck ([`crate::decks`]): trim, a 3-band isolator EQ,
+//! The DJ mixer's channel strip for a live deck (`soundcraft_mix::decks`; in an arrangement, the
+//! DJ Channel insert): trim, a 3-band isolator EQ,
 //! a bipolar filter and the channel fader; plus the crossfader's curves.
 //!
 //! - **Isolator EQ.** The signal is split into three bands by Linkwitz-Riley 24 dB/oct crossovers
@@ -12,8 +13,8 @@
 //! - Gains ramp across each block and the filter is re-designed every [`FILTER_STEP`] frames, so
 //!   moving a control never clicks or zippers. Nothing here allocates once built.
 
-use soundcraft_dsp::biquad::{Biquad, FilterType};
-use soundcraft_dsp::db_to_gain;
+use crate::biquad::{Biquad, FilterType};
+use crate::db_to_gain;
 
 /// The low/mid crossover (Hz).
 pub const LOW_MID_HZ: f32 = 200.0;
@@ -181,7 +182,8 @@ impl XfadeSide {
         }
     }
 
-    pub(crate) fn code(self) -> u64 {
+    #[doc(hidden)]
+    pub fn code(self) -> u64 {
         match self {
             XfadeSide::A => 0,
             XfadeSide::B => 1,
@@ -189,7 +191,8 @@ impl XfadeSide {
         }
     }
 
-    pub(crate) fn from_code(c: u64) -> XfadeSide {
+    #[doc(hidden)]
+    pub fn from_code(c: u64) -> XfadeSide {
         match c {
             0 => XfadeSide::A,
             1 => XfadeSide::B,
