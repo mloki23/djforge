@@ -207,7 +207,14 @@ pub fn ask_to_save(app: &mut SoundApp, id: &str, params: &Value) -> bool {
     if !app.engine.is_dirty() {
         return false;
     }
-    app.dialogs.open = Some(Dialog::SaveChanges { then: (id.into(), params.clone()) });
+    // Asked here, so the build may replace the session whichever the answer (Don't Save too).
+    let mut params = params.clone();
+    if id == "decks.build_arrangement"
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("replace".into(), Value::Bool(true));
+    }
+    app.dialogs.open = Some(Dialog::SaveChanges { then: (id.into(), params) });
     true
 }
 

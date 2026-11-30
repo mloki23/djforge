@@ -95,6 +95,9 @@ impl eframe::App for App {
         self.0.midi_host = None;
         self.0.close_autosave();
         save_prefs(&self.0.ui);
+        // A live-mix recording under way is finished while the player still runs: its files
+        // complete, no longer listed as under way.
+        self.0.finish_live_recording();
         if let Some(logger) = self.1 {
             logger.report_audio_thread();
         }

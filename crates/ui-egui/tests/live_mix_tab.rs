@@ -64,10 +64,16 @@ fn click(h: &mut Harness<'_, SoundApp>, label: &str) {
     }
 }
 
-/// A click on a floating window's button (through AccessKit, as an assistive tool presses it).
+/// A pointer click on a floating window's button, once the window has settled where it opens
+/// (its first frames lay it out).
 fn window_click(h: &mut Harness<'_, SoundApp>, label: &str) {
-    h.get_by_label(label).click_accesskit();
-    h.run_steps(3);
+    for _ in 0..4 {
+        step(h);
+    }
+    h.get_by_label(label).click();
+    for _ in 0..3 {
+        step(h);
+    }
 }
 
 fn harness(dir: &Path) -> Harness<'static, SoundApp> {
@@ -116,6 +122,8 @@ fn rec_records_the_live_mix_and_stopping_asks_what_to_do_with_it() {
     let why = soundcraft_ui_egui::control::deck_guard(h.state(), "decks.record", &json!({"on": false})).expect("refused");
     assert!(why.contains("Deck A is playing"), "{why}");
     assert!(soundcraft_ui_egui::control::deck_guard(h.state(), "decks.recording", &json!({})).is_none(), "a query is fine");
+    let why = soundcraft_ui_egui::control::deck_guard(h.state(), "decks.build_arrangement", &json!({})).expect("refused");
+    assert!(why.contains("in place of the session"), "{why}");
 
     // REC again: it stops (the deck plays on) and asks.
     click(&mut h, "Record Live Mix");
@@ -140,4 +148,39 @@ fn rec_records_the_live_mix_and_stopping_asks_what_to_do_with_it() {
     let s = h.state().engine.session();
     assert!(s.track_by_name("Deck A").is_some_and(|t| !t.clips().is_empty()), "Deck A played");
     assert!(s.track_by_name("Live mix (recorded)").is_some_and(|t| t.mixer.mute));
+    assert!(h.state().engine.is_dirty(), "built, never saved: closing it asks to save it");
+}
+
+/// The registry's entries.
+fn listed(dir: &Path) -> usize {
+    let text = std::fs::read_to_string(dir.join("live-recordings.json")).unwrap_or_default();
+    serde_json::from_str::<Value>(&text).ok().and_then(|v| v["recordings"].as_array().map(Vec::len)).unwrap_or(0)
+}
+
+fn ended(log: &str) -> bool {
+    let text = std::fs::read_to_string(log).unwrap();
+    text.lines().last().is_some_and(|l| l.contains("\"type\":\"end\""))
+}
+
+#[test]
+fn quitting_while_recording_finishes_the_files_and_unlists_it() {
+    let dir = scratch("quit");
+    // The app's quit (on_exit) finishes it while the player runs.
+    let mut h = harness(&dir.0);
+    click(&mut h, "Record Live Mix");
+    until(&mut h, "it records", |h| recording(h)["seconds"].as_f64().unwrap() > 0.2);
+    let log = recording(&mut h)["log"].as_str().unwrap().to_string();
+    assert_eq!(listed(&dir.0), 1);
+    h.state_mut().finish_live_recording();
+    assert!(ended(&log), "its end line written");
+    assert_eq!(listed(&dir.0), 0, "no longer under way");
+    assert!(h.query_by_label("Keep Recording Files Only").is_none() && h.state().live_mix.prompt.is_none(), "no question at quit");
+    // Dropped while recording (a quit without on_exit): finished all the same.
+    click(&mut h, "Record Live Mix");
+    until(&mut h, "it records again", |h| recording(h)["seconds"].as_f64().unwrap() > 0.2);
+    let log = recording(&mut h)["log"].as_str().unwrap().to_string();
+    assert_eq!(listed(&dir.0), 1);
+    drop(h);
+    assert!(ended(&log), "its end line written");
+    assert_eq!(listed(&dir.0), 0, "no longer under way");
 }

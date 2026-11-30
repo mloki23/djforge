@@ -14,6 +14,8 @@ pub struct LiveMix {
     pub prompt: Option<(String, String)>,
     /// The recordings an earlier run left unfinished were offered (once a run).
     pub offered: bool,
+    /// Why recovering one failed: (its log, the error); it can then be dismissed.
+    pub failed: Option<(String, String)>,
 }
 
 /// The windows: what to do with a recording just stopped, and the offer to recover one an
@@ -56,7 +58,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     };
     let mut choice = None;
+    let mut dismiss = false;
     let mut open = true;
+    let failed = app.live_mix.failed.as_ref().filter(|f| f.0 == log).map(|f| f.1.clone());
     crate::windows::floating(ctx, "Recover Live Recording")
         .open(&mut open)
         .collapsible(false)
@@ -65,6 +69,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(format!("A live mix recording from an earlier run was not finished: {wav}."));
             ui.label("Recover it: its files are completed (nothing is deleted), then it can be built into an arrangement.");
+            if let Some(why) = &failed {
+                ui.label(format!("It could not be recovered: {why}. Dismiss forgets it (its files, if any, stay)."));
+            }
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Recover and Build Arrangement").clicked() {
@@ -73,6 +80,9 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 if ui.button("Recover Files Only").clicked() {
                     choice = Some(false);
                 }
+                if ui.button("Dismiss").on_hover_text("Forget it; any files stay as they are").clicked() {
+                    dismiss = true;
+                }
                 if ui.button("Later").clicked() {
                     app.live_mix.offered = true;
                 }
@@ -80,6 +90,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         });
     if !open {
         app.live_mix.offered = true;
+    }
+    if dismiss {
+        app.engine.live_dismiss(&log);
+        app.live_mix.failed = None;
+        return;
     }
     if let Some(build) = choice {
         match app.run("decks.recover_recording", serde_json::json!({"log": log})) {
@@ -91,7 +106,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
             Err(e) => {
                 app.ui.status = format!("Could not recover the live recording: {e}");
-                app.live_mix.offered = true;
+                app.live_mix.failed = Some((log, e));
             }
         }
     }
@@ -107,10 +122,20 @@ impl SoundApp {
                     return;
                 };
                 let tracks = self.engine.live_rec_tracks();
-                let plan =
-                    soundcraft_playback::LivePlan { wav: wav.into(), log: log.into(), started, tracks, flush: std::time::Duration::from_secs(1) };
+                let plan = soundcraft_playback::LivePlan {
+                    wav: (&wav).into(),
+                    log: (&log).into(),
+                    started,
+                    tracks,
+                    flush: std::time::Duration::from_secs(1),
+                };
                 match p.start_live_recording(plan, self.engine.session().sample_rate.hz()) {
                     Ok(rec) => {
+                        // A file of that name appeared meanwhile: it records under the next free name.
+                        let (w, l) = (rec.wav.to_string_lossy().into_owned(), rec.log.to_string_lossy().into_owned());
+                        if w != wav || l != log {
+                            self.engine.live_rec_moved(w, l);
+                        }
                         self.ui.status = format!("Recording the live mix to {}", rec.wav.display());
                         self.live_mix.rec = Some(rec);
                     }
@@ -122,6 +147,16 @@ impl SoundApp {
             }
             LiveRecordRequest::Stop { .. } => self.finish_live_mix(),
         }
+    }
+
+    /// Stops a live-mix recording under way and finishes its files (the app is quitting): no
+    /// question asked, the files are kept and it is no longer listed as under way.
+    pub fn finish_live_recording(&mut self) {
+        if let Some(rec) = &mut self.live_mix.rec {
+            rec.request_stop();
+        }
+        self.finish_live_mix();
+        self.live_mix.prompt = None;
     }
 
     /// Stops the recording (its files finished) and does what was asked with it.

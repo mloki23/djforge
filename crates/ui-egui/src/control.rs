@@ -337,11 +337,13 @@ pub fn deck_guard(app: &SoundApp, id: &str, params: &Value) -> Option<String> {
     let heard = |d: soundcraft_mix::DeckId| app.engine.deck_status.decks.get(d.index()).is_some_and(|s| s.playing || s.previewing);
     // Recording the live mix is the DJ's too: an agent starts or stops it only while no deck
     // plays, or with the DJ's leave.
-    if id == "decks.record" && !app.ui.agents_play_decks {
+    // So is replacing the session by building a live mix into it.
+    if matches!(id, "decks.record" | "decks.build_arrangement") && !app.ui.agents_play_decks {
         return soundcraft_mix::DeckId::ALL.into_iter().find(|d| heard(*d)).map(|d| {
             format!(
-                "Deck {} is playing: agents may not start or stop recording the live mix during a set (the DJ can allow it: DJ > Let Agents Change Playing Decks)",
-                d.id().to_uppercase()
+                "Deck {} is playing: agents may not {} during a set (the DJ can allow it: DJ > Let Agents Change Playing Decks)",
+                d.id().to_uppercase(),
+                if id == "decks.record" { "start or stop recording the live mix" } else { "build a live mix in place of the session" }
             )
         });
     }

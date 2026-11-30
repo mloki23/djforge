@@ -560,6 +560,14 @@ fn automation_step_due(pos: Samples, last: Samples, step: Samples) -> bool {
     last == i64::MIN || pos.saturating_sub(last) >= step || last.saturating_sub(pos) >= step
 }
 
+impl Drop for SoundApp {
+    /// A live-mix recording under way when the app goes is finished (its files complete, no
+    /// longer listed as under way), while the player still runs.
+    fn drop(&mut self) {
+        self.finish_live_recording();
+    }
+}
+
 impl SoundApp {
     pub fn new(mut engine: Engine, player: Option<Player>, services: Services) -> Self {
         // Session view launches run through the player's audio engine.
