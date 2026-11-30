@@ -98,8 +98,6 @@ fn the_wav_is_the_master_output_bit_for_bit_and_the_log_says_what_played() {
         beats: t.grid.as_ref().unwrap().beats().to_vec(),
     });
     let mut rec = r.start_live(p.clone()).unwrap();
-    // Neither file is made over one that exists.
-    assert!(r.start_live(p.clone()).is_err());
     let mut heard: Vec<f32> = Vec::new();
     for k in 0..400 {
         if k == 20 {
@@ -372,5 +370,27 @@ fn a_scripted_set_builds_into_an_arrangement_that_sounds_like_the_recording() {
         assert!(lag.abs() <= 3 && corr > 0.8, "{from} to {to} s: lag {lag} ms, correlation {corr:.3}");
     }
     eprintln!("render vs recording (from s, lag ms, envelope correlation): {lags:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_name_taken_meanwhile_records_under_the_next_free_one() {
+    let dir = folder("race");
+    let mut r = rig();
+    let p = plan(&dir, Duration::from_millis(200));
+    std::fs::write(&p.wav, b"someone else's").unwrap();
+    let mut rec = r.start_live(p.clone()).unwrap();
+    assert!(rec.wav.ends_with("Live mix 2026-11-27 1530 (2).wav"), "{}", rec.wav.display());
+    assert!(rec.log.ends_with("Live mix 2026-11-27 1530 (2).djlive.jsonl"), "{}", rec.log.display());
+    assert!(!p.log.exists(), "no log without its WAV");
+    for _ in 0..10 {
+        r.callback();
+    }
+    rec.request_stop();
+    r.callback();
+    let done = rec.finish();
+    assert_eq!((done.error, done.frames), (None, 10 * 256));
+    assert_eq!(std::fs::read(&p.wav).unwrap(), b"someone else's", "never written over");
+    assert_eq!(lines(&done.log)[0]["wav"], "Live mix 2026-11-27 1530 (2).wav");
     let _ = std::fs::remove_dir_all(&dir);
 }

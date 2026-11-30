@@ -21,6 +21,10 @@
 //!   came up past the outgoing one's (else halfway), and its end; marked edited, so a recipe
 //!   never writes over what was played.
 //!
+//! The recorded master lines up with the decks by the master path's latency the log gives first
+//! (its limiters' lookahead, plus the master track's inserts'); a latency that changes during the
+//! set (an insert added on the master) is not followed.
+//!
 //! The decks played by varispeed (or key lock); beat-locked clips play through the stretcher at
 //! their pitch, so a deck far off its own tempo sounds a little different (its pitch held).
 
@@ -118,6 +122,7 @@ struct TrackLine {
 #[derive(Debug, Default)]
 struct Log {
     rate: u32,
+    channels: usize,
     xfade: i64,
     latency: i64,
     end: i64,
@@ -147,8 +152,9 @@ fn t_of(v: &Value) -> Option<i64> {
 
 /// Reads a live-mix log (lines that don't read, a crash's last one, are skipped).
 fn parse(text: &str, log_path: &Path) -> std::result::Result<Log, String> {
-    let (rate, _, wav, _) = log_head(text).ok_or("not a live-mix log (no header)")?;
-    let mut log = Log { rate, wav: log_path.with_file_name(wav), ..Log::default() };
+    let (rate, channels, wav, _) = log_head(text).ok_or("not a live-mix log (no header)")?;
+    let wav = super::deck_record::wav_beside(CMD, log_path, &wav).map_err(|e| e.to_string())?;
+    let mut log = Log { rate, channels, wav, ..Log::default() };
     let mut open: [Option<Segment>; 2] = [None, None];
     let mut last_t = 0i64;
     for line in text.lines() {
@@ -288,6 +294,34 @@ fn beat_of(beats: &[f64], pos: f64) -> Option<f64> {
     WarpMap::new(beats.to_vec(), 0.0).map(|w| w.beat_at_source(pos))
 }
 
+/// Stretches both decks were heard, with dips shorter than a beat inside a crossfade joined and
+/// those shorter than two beats dropped (a blip is no transition). `beat` gives the frames of a
+/// beat at a time.
+fn join_spans(spans: Vec<(i64, i64)>, beat: impl Fn(i64) -> f64) -> Vec<(i64, i64)> {
+    let mut joined: Vec<(i64, i64)> = Vec::new();
+    for (a, z) in spans {
+        match joined.last_mut() {
+            Some(last) if ((a - last.1) as f64) < beat(last.1) => last.1 = z,
+            _ => joined.push((a, z)),
+        }
+    }
+    joined.retain(|(a, z)| (z - a) as f64 >= 2.0 * beat(*a));
+    joined
+}
+
+/// The bass swap of a transition from deck `out` into deck `inc` over `[a, z)`: the first of
+/// either deck's mixer moves, in time order, where the incoming low EQ has come up past the
+/// outgoing one (when it started below); else halfway.
+fn swap_time(log: &Log, out: usize, inc: usize, a: i64, z: i64) -> i64 {
+    let low = |d: usize, t: i64| log.mix.get(d).and_then(|m| at(m, t, |x| x.t)).map_or(0.0, |m| m.eq[0]);
+    if low(inc, a) > low(out, a) {
+        return (a + z) / 2;
+    }
+    let mut times: Vec<i64> = log.mix.iter().flatten().map(|m| m.t).filter(|t| (a..z).contains(t)).collect();
+    times.sort_unstable();
+    times.into_iter().find(|t| low(inc, *t) > low(out, *t)).unwrap_or((a + z) / 2)
+}
+
 /// The channel's gain at `t` (fader × crossfader), from its last move.
 fn gain(log: &Log, d: usize, t: i64) -> f64 {
     log.mix.get(d).and_then(|m| at(m, t, |x| x.t)).map_or(1.0, |m| m.fader * m.xfade)
@@ -305,8 +339,9 @@ fn build(e: &mut Engine, p: &Value) -> Result<Value> {
     let path = Path::new(&log_path);
     let text = crate::io::read_text(path)?;
     if log_head(&text).is_some_and(|h| !h.3) {
-        // Cut short by a crash: its files are finished first.
+        // Cut short by a crash: its files are finished first, and it is no longer unfinished.
         finish_files(CMD, path)?;
+        super::deck_record::unlist(e, &log_path);
     }
     let text = crate::io::read_text(path)?;
     let log = parse(&text, path).map_err(|m| bad(CMD, format!("{log_path}: {m}")))?;
@@ -340,6 +375,8 @@ fn build(e: &mut Engine, p: &Value) -> Result<Value> {
     s.name = name;
     e.replace_session(s);
     e.path = None;
+    // Never saved: closing it asks to save it.
+    e.mark_unsaved();
     Ok(report)
 }
 
@@ -479,24 +516,25 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
     // The recorded master, muted: it lines up with the decks (its first `latency` frames are
     // the limiters' lookahead).
     let mut reference_clip = None;
-    match crate::io::read_file(&log.wav) {
-        Ok(bytes) => {
-            let file = log.wav.file_name().and_then(|n| n.to_str()).unwrap_or("Live mix.wav").to_string();
-            let path = log.wav.to_string_lossy().into_owned();
-            match crate::io::import_source_bytes(e, &file, &bytes, Some(&path)) {
-                Ok((src, frames, _)) => {
-                    let skip = (log.latency - lead).max(0);
-                    let at = (lead - log.latency).max(0);
-                    if frames > skip {
-                        let s = e.session_mut();
-                        let id = s.new_clip_id();
-                        crate::edit::place_clip(s, reference, soundcraft_model::Clip::audio(id, "Live mix (recorded)", src, skip, at, frames - skip));
-                        reference_clip = Some(id);
-                    }
-                }
-                Err(err) => warnings.push(format!("the recorded master was not added: {err}")),
+    // Read in pieces straight into its channels (never the file whole as well), within the
+    // import limit and only with the memory to hold it; else it is left out with a warning.
+    match crate::io::read_live_wav(&log.wav, log.channels, log.rate, crate::io::MAX_IMPORT_SAMPLES) {
+        Ok(Some(buf)) => {
+            let frames = i64::try_from(buf.frames()).unwrap_or(i64::MAX);
+            let s = e.session_mut();
+            let src = crate::io::add_live_source(s, &log.wav, buf);
+            let skip = (log.latency - lead).max(0);
+            let at = (lead - log.latency).max(0);
+            if frames > skip {
+                let id = s.new_clip_id();
+                crate::edit::place_clip(s, reference, soundcraft_model::Clip::audio(id, "Live mix (recorded)", src, skip, at, frames - skip));
+                reference_clip = Some(id);
             }
         }
+        Ok(None) => warnings.push(
+            "the recorded master is too long to load into the session (or there is not the memory for it): its track is left empty; the WAV is kept"
+                .to_string(),
+        ),
         Err(err) => warnings.push(format!("the recorded master was not added: {err}")),
     }
 
@@ -557,20 +595,13 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
     if let Some(a) = open {
         spans.push((a, log.end));
     }
+    let beat_at = |t: i64| 60.0 * rate / master_bpm(log, t).unwrap_or(120.0);
+    let spans = join_spans(spans, beat_at);
     let mut transitions = Vec::new();
     for (a, z) in spans {
         let (Some(sa), Some(sb)) = (playing_since(log, 0, a), playing_since(log, 1, a)) else { continue };
         let (out, inc) = if sa <= sb { (0usize, 1usize) } else { (1, 0) };
-        let low = |d: usize, t: i64| log.mix.get(d).and_then(|m| at(m, t, |x| x.t)).map_or(0.0, |m| m.eq[0]);
-        // The bass swap: where the incoming low comes up past the outgoing one.
-        let swap = log
-            .mix
-            .iter()
-            .flatten()
-            .map(|m| m.t)
-            .filter(|t| (a..z).contains(t))
-            .find(|t| low(inc, *t) > low(out, *t) && low(inc, a) <= low(out, a))
-            .unwrap_or((a + z) / 2);
+        let swap = swap_time(log, out, inc, a, z);
         let s = e.session();
         let bar = |t: i64| s.tempo.bar_beat_at(t + lead, s.sample_rate).bar;
         let (entry, hit0, gone0) = (bar(a), bar(swap), bar(z));
@@ -644,5 +675,47 @@ mod tests {
         // B's cut line is skipped: it was still open at the last time seen, so it played nothing.
         assert!(log.segments[1].is_empty());
         assert_eq!(log.wav, Path::new("x").join("m.wav"));
+    }
+
+    const HEAD: &str = "{\"type\":\"header\",\"version\":1,\"rate\":48000,\"channels\":2,\"xfade\":96,\"wav\":\"m.wav\",\"started\":\"x\"}\n";
+
+    fn mix(t: i64, deck: &str, low: f64, fader: f64) -> String {
+        format!("{{\"type\":\"mix\",\"t\":{t},\"deck\":\"{deck}\",\"trim\":0,\"eq\":[{low},0,0],\"filter\":0,\"fader\":{fader},\"xfade\":1}}\n")
+    }
+
+    #[test]
+    fn the_bass_swap_is_the_first_crossing_in_time_whichever_deck_moved() {
+        // A (out) has its low at -20 from the start; B comes in killed and its low comes up to 0
+        // at 3 s, in another block than A's fader pull at 5 s: the swap is at 3 s, not at A's
+        // later line (which comes first when the decks' lines are read deck by deck).
+        let text = [
+            HEAD.to_string(),
+            mix(0, "a", -20.0, 1.0),
+            mix(0, "b", -80.0, 0.0),
+            mix(96_000, "a", -20.0, 1.0),
+            mix(144_000, "b", 0.0, 1.0),
+            mix(240_000, "a", -20.0, 0.2),
+        ]
+        .concat();
+        let log = parse(&text, Path::new("m.djlive.jsonl")).unwrap();
+        assert_eq!(swap_time(&log, 0, 1, 48_000, 300_000), 144_000);
+        // Already over at the start: no swap seen, halfway.
+        assert_eq!(swap_time(&log, 1, 0, 200_000, 300_000), 250_000);
+    }
+
+    #[test]
+    fn brief_dips_in_a_crossfade_are_joined_and_blips_dropped() {
+        let beat = |_: i64| 24_000.0;
+        let spans = vec![(0, 100_000), (110_000, 200_000), (400_000, 420_000), (500_000, 600_000)];
+        assert_eq!(join_spans(spans, beat), vec![(0, 200_000), (500_000, 600_000)]);
+    }
+
+    #[test]
+    fn a_log_naming_a_wav_anywhere_but_beside_it_is_refused() {
+        for name in ["../m.wav", "..\\m.wav", "C:\\m.wav", "/m.wav", "..", "", "x/m.wav"] {
+            let text = HEAD.replace("\"m.wav\"", &serde_json::to_string(name).unwrap());
+            assert!(parse(&text, Path::new("d/m.djlive.jsonl")).is_err(), "{name}");
+        }
+        assert!(parse(HEAD, Path::new("d/m.djlive.jsonl")).is_ok());
     }
 }

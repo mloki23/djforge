@@ -252,6 +252,12 @@ impl LogEncoder {
         self.t = self.t.saturating_add(frames);
     }
 
+    /// `frames` the decks didn't render (no decks, or the arrangement played to its end): time
+    /// passes, nothing changes.
+    pub fn idle(&mut self, frames: u64) {
+        self.t = self.t.saturating_add(frames);
+    }
+
     /// Appends the lines block `b` makes (and moves the clock on by its frames).
     pub fn block(&mut self, b: &DecksBlock, out: &mut String) {
         let (t0, n) = (self.t, u64::from(b.frames));

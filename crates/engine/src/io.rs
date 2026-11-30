@@ -2139,23 +2139,109 @@ pub(crate) fn append_text(path: &Path, text: &str) -> Result<()> {
     std::io::Write::write_all(&mut f, text.as_bytes()).and_then(|()| f.sync_all()).map_err(fail)
 }
 
-/// Puts the header of a 32-bit float WAV of `channels` at `rate` right from the file's length
-/// (a recording cut short writes its header only now and then): returns its frames. The audio
-/// itself is neither moved nor shortened.
+/// Whether `head` (a file's first bytes) is the header a live-mix recording writes: RIFF or
+/// RF64 WAVE (its ds64 or JUNK chunk first), 32-bit IEEE float (plain or extensible) of
+/// `channels` at `rate`, or all zeros (a header never written). Anything else is not ours.
+pub(crate) fn live_wav_header_ok(head: &[u8], channels: usize, rate: u32) -> bool {
+    if head.len() >= 12 && head.iter().all(|b| *b == 0) {
+        return true;
+    }
+    let u16_at = |i: usize| head.get(i..i + 2).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
+    let u32_at = |i: usize| head.get(i..i + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let tag = |i: usize| head.get(i..i + 4);
+    let riff = matches!(tag(0), Some(b"RIFF" | b"RF64")) && tag(8) == Some(b"WAVE");
+    // The JUNK (RIFF) or ds64 (RF64) chunk of 28 bytes, then fmt.
+    let first = matches!(tag(12), Some(b"JUNK" | b"ds64")) && u32_at(16) == Some(28);
+    let fmt = 12 + 8 + 28;
+    if !(riff && first && tag(fmt) == Some(b"fmt ")) {
+        return false;
+    }
+    let body = fmt + 8;
+    let format = match u16_at(body) {
+        Some(3) => Some(3),
+        // WAVE_FORMAT_EXTENSIBLE: the sub-format's tag after the cbSize, valid bits and mask.
+        Some(0xFFFE) => u16_at(body + 24),
+        _ => None,
+    };
+    format == Some(3) && u16_at(body + 2).map(usize::from) == Some(channels) && u32_at(body + 4) == Some(rate) && u16_at(body + 14) == Some(32)
+}
+
+/// Puts the header of a live-mix recording's WAV (32-bit float, `channels` at `rate`) right
+/// from the file's length (a recording cut short writes its header only now and then): returns
+/// its frames. Refused unless the header there is one such a recording writes
+/// ([`live_wav_header_ok`]), so no other file is ever changed. The audio itself is neither moved
+/// nor shortened.
 pub(crate) fn repair_float_wav(path: &Path, channels: usize, rate: u32) -> Result<u64> {
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::{Read, Seek, SeekFrom, Write};
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     let fail = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", path.display()));
-    let header_len = soundcraft_audio_io::wav_float_header(channels, rate, 0).map_err(|e| fail(&e))?.len() as u64;
+    let header_len = soundcraft_audio_io::wav_float_header(channels, rate, 0).map_err(|e| fail(&e))?.len();
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path).map_err(|e| fail(&e))?;
     let len = f.metadata().map_err(|e| fail(&e))?.len();
-    if len < header_len {
+    if len < header_len as u64 {
         return Err(fail(&"too short to be a recording"));
     }
-    let frames = (len - header_len) / (4 * channels.max(1)) as u64;
+    let mut head = vec![0u8; header_len];
+    f.read_exact(&mut head).map_err(|e| fail(&e))?;
+    if !live_wav_header_ok(&head, channels, rate) {
+        return Err(fail(&format!("not a live-mix recording ({channels}-channel 32-bit float at {rate} Hz): left as it is")));
+    }
+    let frames = (len - header_len as u64) / (4 * channels.max(1)) as u64;
     let h = soundcraft_audio_io::wav_float_header(channels, rate, frames).map_err(|e| fail(&e))?;
     f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(&h)).and_then(|()| f.sync_all()).map_err(|e| fail(&e))?;
     Ok(frames)
+}
+
+/// The audio of a live-mix recording's WAV (as [`repair_float_wav`] checks it), read in pieces
+/// straight into its channels: the file is never held whole besides the audio. `None` when it
+/// is longer than `max_samples` (all channels) or the memory can't be had; the caller skips it.
+pub(crate) fn read_live_wav(path: &Path, channels: usize, rate: u32, max_samples: usize) -> Result<Option<soundcraft_audio_io::AudioBuffer>> {
+    let fail = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", path.display()));
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let header_len = soundcraft_audio_io::wav_float_header(channels, rate, 0).map_err(|e| fail(&e))?.len();
+    let head = read_head(path, header_len)?;
+    if head.len() < header_len || !live_wav_header_ok(&head, channels, rate) {
+        return Err(fail(&"not a live-mix recording"));
+    }
+    let len = file_len(path).ok_or_else(|| fail(&"not found"))?;
+    let frames = usize::try_from((len - header_len as u64) / (4 * channels.max(1)) as u64).unwrap_or(usize::MAX);
+    if frames.saturating_mul(channels) > max_samples {
+        return Ok(None);
+    }
+    let mut out: Vec<Vec<f32>> = Vec::new();
+    for _ in 0..channels {
+        let mut c = Vec::new();
+        if c.try_reserve_exact(frames).is_err() {
+            return Ok(None);
+        }
+        out.push(c);
+    }
+    const PIECE: usize = 1 << 20;
+    let frame_bytes = 4 * channels.max(1);
+    let mut at = 0usize;
+    while at < frames {
+        let n = (frames - at).min(PIECE);
+        let bytes = read_at(path, (header_len + at * frame_bytes) as u64, n * frame_bytes)?;
+        for frame in bytes.chunks_exact(frame_bytes) {
+            for (c, s) in out.iter_mut().zip(frame.as_chunks::<4>().0) {
+                c.push(f32::from_le_bytes(*s));
+            }
+        }
+        if bytes.len() < n * frame_bytes {
+            break;
+        }
+        at += n;
+    }
+    Ok(Some(soundcraft_audio_io::AudioBuffer { sample_rate: rate, channels: out }))
+}
+
+/// Adds the live-mix recording read by [`read_live_wav`] as a source referenced in place.
+pub(crate) fn add_live_source(s: &mut Session, path: &Path, buf: soundcraft_audio_io::AudioBuffer) -> SourceId {
+    let rate = buf.sample_rate;
+    let audio = Arc::new(SourceAudio::new(buf));
+    remember_decoded(&audio, path);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "Live mix.wav".into());
+    add_file_source(s, &name, path, audio, FileFormat::Wav, rate)
 }
 
 /// Whether anything (a file, a folder, a link, even a broken one) is at `path`, whatever the

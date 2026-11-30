@@ -559,6 +559,14 @@ impl Engine {
         self.dirty = false;
     }
 
+    /// Marks the document as never saved: unsaved changes, so closing it asks to save it (a
+    /// session built rather than opened).
+    pub(crate) fn mark_unsaved(&mut self) {
+        self.saved = Arc::new(Session::default());
+        self.dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Whether the document changed since it was opened or saved. Selecting, locating and zooming
     /// don't count, and undoing back to the saved state makes it clean again.
     pub fn is_dirty(&self) -> bool {

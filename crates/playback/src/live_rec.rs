@@ -52,6 +52,8 @@ pub struct LivePlan {
 pub(crate) struct LiveBlock {
     block: DecksBlock,
     gap: u64,
+    /// The decks rendered it; otherwise (no decks, or the arrangement's end) only time passed.
+    rendered: bool,
 }
 
 /// What the audio thread and the writer share.
@@ -110,7 +112,7 @@ impl LiveTap {
         let frames = u32::try_from(n).unwrap_or(u32::MAX);
         let mut b = block.copied().unwrap_or_default();
         b.frames = frames;
-        match self.blocks.push(LiveBlock { block: b, gap: self.gap }) {
+        match self.blocks.push(LiveBlock { block: b, gap: self.gap, rendered: block.is_some() }) {
             Ok(()) => self.gap = 0,
             Err(_) => {
                 self.gap = self.gap.saturating_add(n as u64);
@@ -161,18 +163,7 @@ impl LiveRecording {
     /// Creates both files (never over existing ones), writes the log's header and its tracks,
     /// and starts the writer. Returns the handle and the audio thread's end.
     pub(crate) fn start(plan: LivePlan, rate: u32, xfade: u32) -> Result<(LiveRecording, LiveTap), String> {
-        let create = |p: &Path| {
-            p.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| File::create_new(p)).map_err(|e| format!("{}: {e}", p.display()))
-        };
-        let mut wav = create(&plan.wav)?;
-        let log = match create(&plan.log) {
-            Ok(f) => f,
-            Err(e) => {
-                drop(wav);
-                let _ = std::fs::remove_file(&plan.wav);
-                return Err(e);
-            }
-        };
+        let (plan, (mut wav, log)) = create_pair(plan)?;
         let header = soundcraft_audio_io::wav_float_header(LIVE_CHANNELS, rate, 0).map_err(|e| e.to_string())?;
         wav.write_all(&header).map_err(|e| format!("{}: {e}", plan.wav.display()))?;
         let mut log = BufWriter::new(log);
@@ -197,7 +188,9 @@ impl LiveRecording {
             enc: LogEncoder::new(rate, xfade),
             rate,
             frames: 0,
-            error: None,
+            wav_error: None,
+            log_error: None,
+            gaps: 0,
             flush: plan.flush.max(Duration::from_millis(50)),
         };
         let paths = (plan.wav.clone(), plan.log.clone());
@@ -284,6 +277,47 @@ impl Drop for LiveRecording {
     }
 }
 
+/// Makes both files new: the plan's names, else (one appeared meanwhile) `<name> (2)`… for both.
+/// The plan comes back with the names used.
+fn create_pair(mut plan: LivePlan) -> Result<(LivePlan, (File, File)), String> {
+    let fail = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+    let (wav0, log0) = (plan.wav.clone(), plan.log.clone());
+    let stem = wav0.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let log_name = log0.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let tail = log_name.strip_prefix(&stem).unwrap_or(".djlive.jsonl").to_string();
+    let ext = wav0.extension().map(|x| x.to_string_lossy().into_owned()).unwrap_or_else(|| "wav".into());
+    if let Some(dir) = wav0.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| fail(dir, e))?;
+    }
+    for k in 1..100u32 {
+        let (wav, log) = if k == 1 {
+            (wav0.clone(), log0.clone())
+        } else {
+            (wav0.with_file_name(format!("{stem} ({k}).{ext}")), log0.with_file_name(format!("{stem} ({k}){tail}")))
+        };
+        let w = match File::create_new(&wav) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(fail(&wav, e)),
+        };
+        match File::create_new(&log) {
+            Ok(l) => {
+                plan.wav = wav;
+                plan.log = log;
+                return Ok((plan, (w, l)));
+            }
+            Err(e) => {
+                drop(w);
+                let _ = std::fs::remove_file(&wav);
+                if e.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(fail(&log, e));
+                }
+            }
+        }
+    }
+    Err(format!("{}: no free name", wav0.display()))
+}
+
 /// The writer thread's state.
 struct Writer {
     shared: Arc<Shared>,
@@ -295,27 +329,35 @@ struct Writer {
     enc: LogEncoder,
     rate: u32,
     frames: u64,
-    error: Option<String>,
+    /// The first failure writing the WAV, and the log: one failing never stops the other.
+    wav_error: Option<String>,
+    log_error: Option<String>,
+    /// Frames of lost blocks the log has as gaps.
+    gaps: u64,
     flush: Duration,
 }
 
 impl Writer {
-    fn fail(&mut self, what: &Path, e: impl std::fmt::Display) {
-        if self.error.is_none() {
+    fn fail(&mut self, what: &Path, e: impl std::fmt::Display, log: bool) {
+        let slot = if log { &mut self.log_error } else { &mut self.wav_error };
+        if slot.is_none() {
             let msg = format!("{}: {e}", what.display());
             *self.shared.failed.lock().unwrap_or_else(PoisonError::into_inner) = Some(msg.clone());
-            self.error = Some(msg);
+            *slot = Some(msg);
         }
     }
 
     fn header(&mut self, wav: &Path) {
         let h = match soundcraft_audio_io::wav_float_header(LIVE_CHANNELS, self.rate, self.frames) {
             Ok(h) => h,
-            Err(e) => return self.fail(wav, e),
+            Err(e) => return self.fail(wav, e, false),
         };
+        if self.wav_error.is_some() {
+            return;
+        }
         let f = &mut self.wav;
         if let Err(e) = f.seek(SeekFrom::Start(0)).and_then(|_| f.write_all(&h)).and_then(|()| f.seek(SeekFrom::End(0))) {
-            self.fail(wav, e);
+            self.fail(wav, e, false);
         }
     }
 
@@ -327,14 +369,19 @@ impl Writer {
         while let Ok(b) = self.blocks.pop() {
             if b.gap > 0 {
                 self.enc.gap(b.gap, text);
+                self.gaps += b.gap;
             }
-            self.enc.block(&b.block, text);
+            if b.rendered {
+                self.enc.block(&b.block, text);
+            } else {
+                self.enc.idle(u64::from(b.block.frames));
+            }
         }
         if !text.is_empty() {
-            if self.error.is_none()
+            if self.log_error.is_none()
                 && let Err(e) = self.log.write_all(text.as_bytes())
             {
-                self.fail(log, e);
+                self.fail(log, e, true);
             }
             text.clear();
         }
@@ -346,13 +393,13 @@ impl Writer {
             let (a, b) = chunk.as_slices();
             bytes.extend(a.iter().chain(b.iter()).flat_map(|x| x.to_le_bytes()));
             chunk.commit_all();
-            if self.error.is_none() {
+            if self.wav_error.is_none() {
                 match self.wav.write_all(bytes) {
                     Ok(()) => {
                         self.frames += (n / LIVE_CHANNELS) as u64;
                         self.shared.written.store(self.frames, Ordering::Relaxed);
                     }
-                    Err(e) => self.fail(wav, e),
+                    Err(e) => self.fail(wav, e, false),
                 }
             }
         }
@@ -378,22 +425,31 @@ impl Writer {
             if flushed.elapsed() >= self.flush {
                 flushed = Instant::now();
                 self.header(&wav);
-                if let Err(e) = self.log.flush() {
-                    self.fail(&log, e);
+                if self.log_error.is_none()
+                    && let Err(e) = self.log.flush()
+                {
+                    self.fail(&log, e, true);
                 }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         let lost_audio = self.shared.lost_audio.load(Ordering::Relaxed) / LIVE_CHANNELS as u64;
         let lost_blocks = self.shared.lost_blocks.load(Ordering::Relaxed);
-        let end = self.enc.end(lost_audio, lost_blocks);
+        // Blocks lost after the last one queued: a gap to the end, so the log ends where the WAV does.
+        let mut end = String::new();
+        if lost_blocks > self.gaps {
+            self.enc.gap(lost_blocks - self.gaps, &mut end);
+        }
+        end.push_str(&self.enc.end(lost_audio, lost_blocks));
         self.header(&wav);
-        if let Err(e) = self.log.write_all(end.as_bytes()).and_then(|()| self.log.flush()) {
-            self.fail(&log, e);
+        if self.log_error.is_none()
+            && let Err(e) = self.log.write_all(end.as_bytes()).and_then(|()| self.log.flush())
+        {
+            self.fail(&log, e, true);
         }
         let _ = self.wav.sync_all();
         let _ = self.log.get_ref().sync_all();
         self.shared.done.store(true, Ordering::Release);
-        LiveResult { wav, log, frames: self.frames, rate: self.rate, lost_audio, lost_blocks, error: self.error }
+        LiveResult { wav, log, frames: self.frames, rate: self.rate, lost_audio, lost_blocks, error: self.wav_error.or(self.log_error) }
     }
 }

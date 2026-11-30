@@ -75,7 +75,13 @@ pub struct LiveRec {
     noted: Vec<u64>,
     /// The clock the names come from (tests fix it).
     clock: Option<String>,
+    /// [`LIVE_STALE_S`], unless a test sets it.
+    stale_after: Option<i64>,
 }
+
+/// A listed recording whose log changed within this many seconds is still being written by a
+/// running djforge (its writer adds to the log every second): it isn't offered for recovery.
+pub const LIVE_STALE_S: i64 = 10;
 
 impl Engine {
     /// Where a session never saved records its live mixes (the app gives `Music\djforge
@@ -152,10 +158,44 @@ impl Engine {
         out
     }
 
-    /// Recordings listed as under way that aren't this run's: cut short by an earlier run's crash.
+    /// Recordings listed as under way that aren't this run's: cut short by an earlier run's
+    /// crash. One whose log changed in the last [`LIVE_STALE_S`] seconds is left out: another
+    /// running djforge is still writing it (a recording's writer adds to its log every second).
     pub fn live_unfinished(&self) -> Vec<(String, String)> {
         let mine = self.live_rec.status.log.as_deref();
-        listed(self).into_iter().filter(|(_, log)| Some(log.as_str()) != mine).collect()
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = i64::try_from(now).unwrap_or(i64::MAX);
+        let stale = self.live_rec.stale_after.unwrap_or(LIVE_STALE_S);
+        listed(self)
+            .into_iter()
+            .filter(|(_, log)| Some(log.as_str()) != mine)
+            .filter(|(_, log)| crate::io::size_and_mtime(log).is_none_or(|(_, m)| now.saturating_sub(m) >= stale))
+            .collect()
+    }
+
+    /// Forgets a recording listed as unfinished (its files, if any, stay as they are).
+    pub fn live_dismiss(&mut self, log: &str) {
+        unlist(self, log);
+    }
+
+    /// The host had to record into other files than asked (a file of that name appeared
+    /// meanwhile): the recording is listed under them.
+    pub fn live_rec_moved(&mut self, wav: String, log: String) {
+        if let Some(old) = self.live_rec.status.log.clone() {
+            unlist(self, &old);
+        }
+        if let Err(err) = list(self, &wav, &log) {
+            log::warn!("live recordings list: {err}");
+        }
+        self.live_rec.status.wav = Some(wav);
+        self.live_rec.status.log = Some(log);
+    }
+
+    /// Seconds a listed recording's log must have been still before it counts as unfinished
+    /// (tests).
+    #[doc(hidden)]
+    pub fn set_live_stale_after(&mut self, secs: i64) {
+        self.live_rec.stale_after = Some(secs);
     }
 }
 
@@ -262,19 +302,27 @@ fn status(e: &mut Engine, _: &Value) -> Result<Value> {
         "folder": folder(e), "last": e.live_rec.last, "unfinished": unfinished}))
 }
 
-/// The registry's recordings under way: (wav, log).
+/// The registry's recordings under way: (wav, log); `None` when the file is there but doesn't
+/// read as one.
+fn read_listed(e: &Engine) -> Option<Vec<(String, String)>> {
+    let Some(reg) = e.live_rec.registry.as_deref().filter(|r| crate::io::file_found(r)) else { return Some(Vec::new()) };
+    let text = crate::io::read_text(reg).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let a = v.get("recordings")?.as_array()?;
+    Some(a.iter().filter_map(|r| Some((r.get("wav")?.as_str()?.to_string(), r.get("log")?.as_str()?.to_string()))).collect())
+}
+
 fn listed(e: &Engine) -> Vec<(String, String)> {
-    let Some(reg) = e.live_rec.registry.as_deref().filter(|r| crate::io::file_found(r)) else { return Vec::new() };
-    let Ok(text) = crate::io::read_text(reg) else { return Vec::new() };
-    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-    v.get("recordings")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|r| Some((r.get("wav")?.as_str()?.to_string(), r.get("log")?.as_str()?.to_string()))).collect())
-        .unwrap_or_default()
+    read_listed(e).unwrap_or_default()
 }
 
 fn write_listed(e: &Engine, all: &[(String, String)]) -> Result<()> {
     let Some(reg) = e.live_rec.registry.as_deref() else { return Ok(()) };
+    if read_listed(e).is_none() {
+        // A registry that doesn't read is kept aside, never written over.
+        let aside = crate::io::move_aside(reg)?;
+        log::warn!("the live recordings list didn't read; kept as {}", aside.display());
+    }
     let v = json!({"recordings": all.iter().map(|(wav, log)| json!({"wav": wav, "log": log})).collect::<Vec<_>>()});
     if let Some(dir) = reg.parent() {
         crate::io::make_dir(dir)?;
@@ -289,7 +337,7 @@ fn list(e: &Engine, wav: &str, log: &str) -> Result<()> {
     write_listed(e, &all)
 }
 
-fn unlist(e: &Engine, log: &str) {
+pub(crate) fn unlist(e: &Engine, log: &str) {
     let mut all = listed(e);
     let before = all.len();
     all.retain(|(_, l)| l != log);
@@ -315,14 +363,36 @@ pub(crate) fn log_head(text: &str) -> Option<(u32, usize, String, bool)> {
     Some((rate, channels, wav, ended))
 }
 
+/// The recording's WAV, beside its log: `name` as the log gives it, which must be a plain file
+/// name (no folder, no `..`), so a log can never point anywhere else.
+pub(crate) fn wav_beside(cmd: &str, log: &Path, name: &str) -> Result<PathBuf> {
+    let plain = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains(['/', '\\', ':'])
+        && Path::new(name).file_name().and_then(|n| n.to_str()) == Some(name);
+    if !plain {
+        return Err(bad(cmd, format!("{}: its WAV name `{name}` is not a plain file name", log.display())));
+    }
+    Ok(log.with_file_name(name))
+}
+
+/// The frames the `end` line of a log gives.
+fn end_frames(text: &str) -> Option<u64> {
+    text.lines().rev().find_map(|l| serde_json::from_str::<Value>(l).ok()).and_then(|l| l.get("t").and_then(Value::as_u64))
+}
+
 /// Finishes a recording cut short (see `decks.recover_recording`): the WAV's header, the log's
-/// end. Returns (wav, frames, rate).
+/// end. A log that has its end is finished: neither file is touched. Returns (wav, frames, rate).
 pub(crate) fn finish_files(cmd: &str, log: &Path) -> Result<(PathBuf, u64, u32)> {
     let text = crate::io::read_text(log)?;
     let (rate, channels, wav_name, ended) = log_head(&text).ok_or_else(|| bad(cmd, format!("{}: not a live-mix log", log.display())))?;
-    let wav = log.with_file_name(&wav_name);
+    let wav = wav_beside(cmd, log, &wav_name)?;
+    if ended {
+        return Ok((wav, end_frames(&text).unwrap_or(0), rate));
+    }
     let frames = crate::io::repair_float_wav(&wav, channels, rate)?;
-    if !ended {
+    {
         // A line cut off by the crash is ended first, so the end line reads whole.
         let lead = if text.ends_with('\n') || text.is_empty() { "" } else { "\n" };
         crate::io::append_text(log, &format!("{lead}{{\"type\":\"end\",\"t\":{frames},\"lost_audio\":0,\"lost_blocks\":0,\"recovered\":true}}\n"))?;
