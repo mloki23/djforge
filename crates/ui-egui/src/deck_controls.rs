@@ -19,7 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use soundcraft_mix::{DeckId, EqBand, PITCH_RANGES};
+use soundcraft_mix::{DeckId, EqBand, FxChannel, PITCH_RANGES};
 
 use crate::controller_layouts::{Action, Ctx};
 
@@ -186,6 +186,36 @@ pub enum Continuous {
     MasterVolume,
     HeadphoneMix,
     HeadphoneLevel,
+    /// The Beat FX's LEVEL/DEPTH (0..=1).
+    FxDepth,
+}
+
+/// A Beat FX button (FX SELECT, BEAT ◀ ▶, CH SELECT, FX ON/OFF): the command it runs. Steps
+/// and the toggle are resolved by the decks themselves, so quick presses are never lost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FxButton {
+    /// FX SELECT: the next (+1) or previous (−1) effect.
+    Select(i64),
+    /// BEAT ▶ (+1, longer) or ◀ (−1).
+    Beat(i64),
+    /// CH SELECT to a channel.
+    Channel(FxChannel),
+    /// CH SELECT to the next channel (A → B → Master).
+    NextChannel,
+    /// FX ON/OFF: toggles.
+    On,
+}
+
+impl FxButton {
+    pub fn action(self) -> Action {
+        match self {
+            FxButton::Select(n) => Action::Run("deck.fx_select", json!({"step": n})),
+            FxButton::Beat(n) => Action::Run("deck.fx_beat", json!({"step": n})),
+            FxButton::Channel(c) => Action::Run("deck.fx_channel", json!({"channel": c.id()})),
+            FxButton::NextChannel => Action::Run("deck.fx_channel", json!({"step": "next"})),
+            FxButton::On => Action::Run("deck.fx_on", json!({})),
+        }
+    }
 }
 
 /// A bipolar control's travel as −1..=1, with `dead` around the centre read as 0.
@@ -224,6 +254,7 @@ impl Continuous {
                 let db = f64::from(lo) + t * f64::from(hi - lo);
                 Action::Run("deck.headphone_level", json!({"db": round(db, 1)}))
             }
+            Continuous::FxDepth => Action::Run("deck.fx_depth", json!({"value": round(t, 3)})),
         })
     }
 
@@ -247,6 +278,7 @@ impl Continuous {
                 let (lo, hi) = soundcraft_mix::HEADPHONE_DB;
                 (fin(m.headphone_db, soundcraft_mix::HEADPHONE_DEFAULT_DB) - lo) / (hi - lo)
             }
+            Continuous::FxDepth => fin(m.fx.depth, soundcraft_mix::beat_fx::DEFAULT_DEPTH),
         };
         f64::from(t.clamp(0.0, 1.0))
     }
@@ -635,18 +667,44 @@ pub enum MixerControl {
     MasterCue,
     /// REC: records the live mix (`decks.record`), on and off.
     Record,
+    /// Beat FX: FX SELECT (the next effect), and the previous effect.
+    FxSelect,
+    FxSelectPrev,
+    /// Beat FX: BEAT ◀ (shorter) and ▶ (longer).
+    FxBeatDown,
+    FxBeatUp,
+    /// Beat FX: CH SELECT, the next channel (A → B → Master).
+    FxChannel,
+    /// Beat FX: LEVEL/DEPTH.
+    FxDepth,
+    /// Beat FX: FX ON/OFF (toggles).
+    FxOn,
 }
 
 impl MixerControl {
-    /// `None`: a button (MASTER CUE).
+    /// `None`: a button (MASTER CUE, REC, the Beat FX buttons).
     pub fn continuous(self) -> Option<Continuous> {
         match self {
             MixerControl::Crossfader => Some(Continuous::Crossfader),
             MixerControl::MasterVolume => Some(Continuous::MasterVolume),
             MixerControl::HeadphoneMix => Some(Continuous::HeadphoneMix),
             MixerControl::HeadphoneLevel => Some(Continuous::HeadphoneLevel),
-            MixerControl::MasterCue | MixerControl::Record => None,
+            MixerControl::FxDepth => Some(Continuous::FxDepth),
+            _ => None,
         }
+    }
+
+    /// The Beat FX button it is, if it is one.
+    pub fn fx_button(self) -> Option<FxButton> {
+        Some(match self {
+            MixerControl::FxSelect => FxButton::Select(1),
+            MixerControl::FxSelectPrev => FxButton::Select(-1),
+            MixerControl::FxBeatDown => FxButton::Beat(-1),
+            MixerControl::FxBeatUp => FxButton::Beat(1),
+            MixerControl::FxChannel => FxButton::NextChannel,
+            MixerControl::FxOn => FxButton::On,
+            _ => return None,
+        })
     }
 
     pub fn label(self) -> &'static str {
@@ -657,6 +715,13 @@ impl MixerControl {
             MixerControl::HeadphoneLevel => "Headphone Level",
             MixerControl::MasterCue => "Master Cue",
             MixerControl::Record => "Record Live Mix",
+            MixerControl::FxSelect => "Beat FX Select",
+            MixerControl::FxSelectPrev => "Beat FX Select Previous",
+            MixerControl::FxBeatDown => "Beat FX Beat ◀",
+            MixerControl::FxBeatUp => "Beat FX Beat ▶",
+            MixerControl::FxChannel => "Beat FX Channel",
+            MixerControl::FxDepth => "Beat FX Level/Depth",
+            MixerControl::FxOn => "Beat FX On/Off",
         }
     }
 }
@@ -713,7 +778,7 @@ mod tests {
 
     fn ctx() -> Ctx {
         let loaded = DeckCtx { state: DeckState { load: 1, range: 0.08, ..DeckState::default() }, loaded: true, loop_beats: None };
-        Ctx { decks: [loaded, loaded], now: 10.0, headphone_knob: false }
+        Ctx { decks: [loaded, loaded], now: 10.0, ..Ctx::default() }
     }
 
     #[test]

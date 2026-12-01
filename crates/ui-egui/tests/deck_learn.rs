@@ -157,6 +157,13 @@ fn each_kind_of_deck_mixer_and_library_control_learns_from_the_decks_tab() {
         ("Headphone Mix", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "headphone_mix"}), vec![cc(6, 10), cc(6, 30)]),
         ("Master Cue", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "master_cue"}), vec![on(44)]),
         ("Track track", vec!["Learn MIDI for Browse"], json!({"kind": "library", "control": "browse"}), vec![cc(8, 1); 4]),
+        ("Beat FX Level/Depth", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_depth"}), vec![cc(9, 10), cc(9, 30)]),
+        ("Beat FX On/Off", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_on"}), vec![on(45)]),
+        ("Beat FX Select", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_select"}), vec![on(46)]),
+        ("Beat FX Select Previous", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_select_prev"}), vec![on(47)]),
+        ("Beat FX Beat ◀", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_beat_down"}), vec![on(48)]),
+        ("Beat FX Beat ▶", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_beat_up"}), vec![on(49)]),
+        ("Beat FX Channel B", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_channel"}), vec![on(50)]),
     ];
     for (control, menu, want, msgs) in cases {
         let want = target(want);
@@ -384,4 +391,36 @@ fn a_cue_held_by_a_key_is_let_go_by_the_logic_alone_with_the_decks_tab_not_drawn
         frame(&mut ui, &mut app, vec![], false);
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+#[test]
+fn learned_beat_fx_controls_drive_the_fx() {
+    let (engine, _) = synth();
+    let mut ui = Ui::new();
+    let mut app = app(engine);
+    let fx = |a: &SoundApp| a.engine.deck_status.fx;
+    map(&mut app, PADS, json!({"type": "note", "ch": 0, "note": 60}), json!({"kind": "mixer", "control": "fx_on"}));
+    map(&mut app, PADS, json!({"type": "note", "ch": 0, "note": 61}), json!({"kind": "mixer", "control": "fx_select"}));
+    map(&mut app, PADS, json!({"type": "note", "ch": 0, "note": 62}), json!({"kind": "mixer", "control": "fx_beat_up"}));
+    map(&mut app, PADS, json!({"type": "note", "ch": 0, "note": 63}), json!({"kind": "mixer", "control": "fx_channel"}));
+    map(&mut app, PADS, json!({"type": "cc", "ch": 0, "cc": 20}), json!({"kind": "mixer", "control": "fx_depth"}));
+    ui.frame(&mut app, 0.02);
+    // A quick double press of FX ON: on, then off (the decks toggle, so neither is lost).
+    inject(&mut app, PADS, on(60));
+    inject(&mut app, PADS, off(60));
+    inject(&mut app, PADS, on(60));
+    inject(&mut app, PADS, off(60));
+    inject(&mut app, PADS, on(60));
+    ui.until(&mut app, "FX on", |a| fx(a).on);
+    inject(&mut app, PADS, on(61));
+    ui.until(&mut app, "the next effect", |a| fx(a).effect == soundcraft_mix::FxKind::Reverb);
+    inject(&mut app, PADS, on(62));
+    ui.until(&mut app, "a longer beat", |a| fx(a).beats == 2.0);
+    inject(&mut app, PADS, on(63));
+    ui.until(&mut app, "the next channel", |a| fx(a).channel == soundcraft_mix::FxChannel::B && fx(a).on);
+    // The knob picks up at the depth first (soft takeover), then follows.
+    for v in [64u8, 70, 100] {
+        inject(&mut app, PADS, cc(20, v));
+    }
+    ui.until(&mut app, "the depth follows the knob", |a| (fx(a).depth - 100.0 / 127.0).abs() < 0.01);
 }

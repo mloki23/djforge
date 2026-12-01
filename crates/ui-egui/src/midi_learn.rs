@@ -349,6 +349,8 @@ enum DeckTarget {
     MasterCue,
     /// REC (`decks.record`): toggles.
     Record,
+    /// A Beat FX button.
+    Fx(crate::deck_controls::FxButton),
     Browse,
     /// The library's previous (−1) or next row.
     Step(isize),
@@ -389,10 +391,11 @@ impl Target {
                 Kind::Jog => DeckTarget::Jog(*deck),
                 Kind::Jump(on) => DeckTarget::Jump(*deck, on),
             },
-            Target::Mixer { control } => match (control.continuous(), control) {
-                (Some(c), _) => DeckTarget::Continuous(DeckId::A, c),
-                (None, MixerControl::Record) => DeckTarget::Record,
-                (None, _) => DeckTarget::MasterCue,
+            Target::Mixer { control } => match (control.continuous(), control.fx_button(), control) {
+                (Some(c), _, _) => DeckTarget::Continuous(DeckId::A, c),
+                (None, Some(b), _) => DeckTarget::Fx(b),
+                (None, None, MixerControl::Record) => DeckTarget::Record,
+                (None, None, _) => DeckTarget::MasterCue,
             },
             Target::Library { control } => match control {
                 LibraryControl::Browse => DeckTarget::Browse,
@@ -1196,6 +1199,11 @@ fn deck_input(app: &mut SoundApp, m: &Mapping, rt: &mut Runtime, input: Input, l
                 out.push(Action::Run("decks.record", serde_json::json!({})));
             }
         }
+        DeckTarget::Fx(b) => {
+            if edge(m, rt, input) == Some(true) {
+                out.push(b.action());
+            }
+        }
         DeckTarget::Step(n) => {
             if edge(m, rt, input) == Some(true) {
                 out.push(Action::Browse(n));
@@ -1567,7 +1575,7 @@ pub fn params_doc(id: &str) -> Option<&'static str> {
         }
         "window.midi_mappings" | "midi.learn_command" => "{}",
         "midi.map" => {
-            "{device: listed input name | {backend_id, raw_name, name}, matcher: {type: note|cc, ch, note|cc}, target: TARGET, mode?: momentary|toggle|absolute|rel_twos|rel_offset|rel_sign_mag, sensitivity?, pickup?: bool, lsb?: cc (a 14-bit control's LSB: a deck or mixer knob or fader, absolute, another controller than the matcher's), invert?: bool (an absolute controller upside down: its top is the target's bottom; off by default, a learned pitch fader too: CC 0 is −range), replace?: bool} — TARGET: {kind: slot_launch {column, slot} | scene {row} | stop_column {column} | stop_all | track_volume {track} | track_pan {track} | stem_fader {track, stem} | instrument_param {track, param} | insert_param {track, slot, param} | command {id, params} | deck {deck: a|b, control: DECK} | mixer {control: crossfader|master_volume|headphone_mix|headphone_level|master_cue} | library {control: browse|previous|next|load}}; DECK: play|cue|sync|master_tempo|pitch|pitch_range|pitch_bend_up|pitch_bend_down|jog|hot_cue {n: 1..=8}|hot_cue_clear {n}|loop4|loop_in|loop_out|loop_halve|loop_double|reloop|jump_back|jump_forward|beat_jump {beats: ±1..=64}|load|trim|eq_high|eq_mid|eq_low|filter|fader|headphone_cue; track: id | name | {id, name}; replace also removes another target's mapping of the same message. Deck controls act as a built-in controller layout's (CUE press and release, hot cue set/jump/release, toggles, jog nudge or search, pitch soft takeover); a learned message overrides the device's layout"
+            "{device: listed input name | {backend_id, raw_name, name}, matcher: {type: note|cc, ch, note|cc}, target: TARGET, mode?: momentary|toggle|absolute|rel_twos|rel_offset|rel_sign_mag, sensitivity?, pickup?: bool, lsb?: cc (a 14-bit control's LSB: a deck or mixer knob or fader, absolute, another controller than the matcher's), invert?: bool (an absolute controller upside down: its top is the target's bottom; off by default, a learned pitch fader too: CC 0 is −range), replace?: bool} — TARGET: {kind: slot_launch {column, slot} | scene {row} | stop_column {column} | stop_all | track_volume {track} | track_pan {track} | stem_fader {track, stem} | instrument_param {track, param} | insert_param {track, slot, param} | command {id, params} | deck {deck: a|b, control: DECK} | mixer {control: crossfader|master_volume|headphone_mix|headphone_level|master_cue|record|fx_select|fx_select_prev|fx_beat_down|fx_beat_up|fx_channel|fx_depth|fx_on} | library {control: browse|previous|next|load}}; DECK: play|cue|sync|master_tempo|pitch|pitch_range|pitch_bend_up|pitch_bend_down|jog|hot_cue {n: 1..=8}|hot_cue_clear {n}|loop4|loop_in|loop_out|loop_halve|loop_double|reloop|jump_back|jump_forward|beat_jump {beats: ±1..=64}|load|trim|eq_high|eq_mid|eq_low|filter|fader|headphone_cue; track: id | name | {id, name}; replace also removes another target's mapping of the same message. Deck controls act as a built-in controller layout's (CUE press and release, hot cue set/jump/release, toggles, jog nudge or search, pitch soft takeover); a learned message overrides the device's layout"
         }
         "midi.unmap" => "{index} | {target} | {device, matcher} | {all: true} — what it removes is kept for midi.restore_mappings (one level)",
         "midi.restore_mappings" => "{} — the mappings removed last (Delete, Remove All, midi.unmap) come back",

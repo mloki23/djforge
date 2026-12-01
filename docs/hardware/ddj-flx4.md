@@ -106,21 +106,21 @@ the Rust table has exactly the same messages, so keep them in step.
 | mode_beat_loop | BEAT JUMP mode button (BEAT LOOP) | 2 | yes | Note | 2 | 109 (0x6D) | — | press | pad mode: beat loop |
 | mode_sampler | SAMPLER mode button | 2 | no | Note | 2 | 34 (0x22) | — | press | pad mode: sampler (pads unmapped) |
 | mode_key_shift | SAMPLER mode button (KEY SHIFT) | 2 | yes | Note | 2 | 111 (0x6F) | — | press | pad mode: key shift (pads unmapped) |
-| fx_ch_select_10 | FX CH SELECT switch | — | no | Note | 5 | 16 (0x10) | — | position: see below | (unmapped: beat FX) |
-| fx_ch_select_11 | FX CH SELECT switch | — | no | Note | 5 | 17 (0x11) | — | position: see below | (unmapped: beat FX) |
-| fx_ch_select_10 | FX CH SELECT switch | — | no | Note | 6 | 16 (0x10) | — | position: see below | (unmapped: beat FX) |
-| fx_ch_select_11 | FX CH SELECT switch | — | no | Note | 6 | 17 (0x11) | — | position: see below | (unmapped: beat FX) |
-| fx_select | FX SELECT | — | no | Note | 5 | 99 (0x63) | — | press | (unmapped: beat FX) |
-| fx_select_shift | FX SELECT | — | yes | Note | 5 | 100 (0x64) | — | press | (unmapped: beat FX) |
-| fx_beat_back | BEAT ◁ | — | no | Note | 5 | 74 (0x4A) | — | press | (unmapped: beat FX) |
-| fx_beat_back_shift | BEAT ◁ | — | yes | Note | 5 | 102 (0x66) | — | press | (unmapped: beat FX) |
-| fx_beat_fwd | BEAT ▷ | — | no | Note | 5 | 75 (0x4B) | — | press | (unmapped: beat FX) |
-| fx_beat_fwd_shift | BEAT ▷ | — | yes | Note | 5 | 107 (0x6B) | — | press | (unmapped: beat FX) |
-| fx_level | LEVEL/DEPTH | — | no | CC | 5 | 2 (0x02) | 34 (0x22) | 14-bit | (unmapped: beat FX) |
-| fx_on | FX ON/OFF (CH1, or CH1&CH2) | — | no | Note | 5 | 71 (0x47) | — | press | (unmapped: beat FX) |
-| fx_on | FX ON/OFF (CH2) | — | no | Note | 6 | 71 (0x47) | — | press | (unmapped: beat FX) |
-| fx_on_shift | FX ON/OFF (CH1, or CH1&CH2) | — | yes | Note | 5 | 67 (0x43) | — | press | (unmapped: beat FX) |
-| fx_on_shift | FX ON/OFF (CH2) | — | yes | Note | 6 | 67 (0x43) | — | press | (unmapped: beat FX) |
+| fx_ch_select_10 | FX CH SELECT switch | — | no | Note | 5 | 16 (0x10) | — | position: see below | `deck.fx_channel`: the switch's position (below) |
+| fx_ch_select_11 | FX CH SELECT switch | — | no | Note | 5 | 17 (0x11) | — | position: see below | `deck.fx_channel`: the switch's position (below) |
+| fx_ch_select_10 | FX CH SELECT switch | — | no | Note | 6 | 16 (0x10) | — | position: see below | `deck.fx_channel`: the switch's position (below) |
+| fx_ch_select_11 | FX CH SELECT switch | — | no | Note | 6 | 17 (0x11) | — | position: see below | `deck.fx_channel`: the switch's position (below) |
+| fx_select | FX SELECT | — | no | Note | 5 | 99 (0x63) | — | press | `deck.fx_select` the next effect (Echo → Reverb → Delay → Flanger → Phaser → Filter → Roll → Trans → Spiral → Noise → Echo) |
+| fx_select_shift | FX SELECT | — | yes | Note | 5 | 100 (0x64) | — | press | `deck.fx_select` the previous effect |
+| fx_beat_back | BEAT ◁ | — | no | Note | 5 | 74 (0x4A) | — | press | `deck.fx_beat` one length shorter (held at the effect's shortest) |
+| fx_beat_back_shift | BEAT ◁ | — | yes | Note | 5 | 102 (0x66) | — | press | as without SHIFT |
+| fx_beat_fwd | BEAT ▷ | — | no | Note | 5 | 75 (0x4B) | — | press | `deck.fx_beat` one length longer (held at the effect's longest) |
+| fx_beat_fwd_shift | BEAT ▷ | — | yes | Note | 5 | 107 (0x6B) | — | press | as without SHIFT |
+| fx_level | LEVEL/DEPTH | — | no | CC | 5 | 2 (0x02) | 34 (0x22) | 14-bit | `deck.fx_depth` 0..1 (as the on-screen knob) |
+| fx_on | FX ON/OFF (CH1, or CH1&CH2) | — | no | Note | 5 | 71 (0x47) | — | press | `deck.fx_on` on / off (toggles) |
+| fx_on | FX ON/OFF (CH2) | — | no | Note | 6 | 71 (0x47) | — | press | `deck.fx_on` on / off (toggles) |
+| fx_on_shift | FX ON/OFF (CH1, or CH1&CH2) | — | yes | Note | 5 | 67 (0x43) | — | press | (unmapped) |
+| fx_on_shift | FX ON/OFF (CH2) | — | yes | Note | 6 | 67 (0x43) | — | press | (unmapped) |
 | master_level | MASTER LEVEL | — | no | CC | 7 | 8 (0x08) | 40 (0x28) | 14-bit | `deck.master_volume` (−60..0 dB, as the on-screen knob) |
 | master_cue | MASTER CUE | — | no | Note | 7 | 99 (0x63) | — | press | `deck.master_cue` on / off (the master joins the headphones' cue bus) |
 | master_cue_shift | MASTER CUE | — | yes | Note | 7 | 120 (0x78) | — | press | (unmapped) |
@@ -162,21 +162,29 @@ the Rust table has exactly the same messages, so keep them in step.
 | load | LOAD (deck 2) | 2 | no | Note | 7 | 71 (0x47) | — | press | loads the selected row on Deck B (refused while it plays: Load Lock) |
 | load_shift | LOAD (deck 2) | 2 | yes | Note | 7 | 122 (0x7A) | — | press | (unmapped) |
 
-FX CH SELECT is a three-position switch reported as four notes, Note On `0x7F` or `0x00`:
+FX CH SELECT is a three-position switch reported as four notes, Note On `0x7F` or `0x00`.
+djforge keeps the four notes' last values and reads the position from ch 5 note 16 and ch 6
+note 17 (the other two are `0x00` in every position); while the notes are between positions (a
+move sends them one by one) nothing is sent, and a position is sent once. The FLX4 has no
+master position, so its CH1&CH2 is djforge's master: the effect on both channels at once is the
+effect on what both play, the master bus (after the crossfader and master volume).
 
-| Position | Ch 5 note 16 | Ch 5 note 17 | Ch 6 note 16 | Ch 6 note 17 |
-|---|---|---|---|---|
-| CH1 | 0x7F | 0x00 | 0x00 | 0x00 |
-| CH2 | 0x00 | 0x00 | 0x00 | 0x7F |
-| CH1&CH2 | 0x7F | 0x00 | 0x00 | 0x7F |
+| Position | Ch 5 note 16 | Ch 5 note 17 | Ch 6 note 16 | Ch 6 note 17 | djforge |
+|---|---|---|---|---|---|
+| CH1 | 0x7F | 0x00 | 0x00 | 0x00 | Deck A |
+| CH2 | 0x00 | 0x00 | 0x00 | 0x7F | Deck B |
+| CH1&CH2 | 0x7F | 0x00 | 0x00 | 0x7F | Master |
 
 LEVEL/DEPTH is listed with channel 6 in the "MIDI Channel" column but status byte `0xB4`
 (channel 5) and controllers 2 / 34. djforge reads the status byte: channel 5.
 
 FX ON/OFF: footnote \*4 of the list says the button blinks when it receives a Note On and lights
-when it receives a Note Off. The list gives it no MIDI-OUT row and djforge never sends it
-anything, not even when the layout stops (a Note Off, or a Note On with velocity 0, would light
-it).
+when it receives a Note Off. The list gives it no MIDI-OUT row, and no message that turns it
+dark. djforge lights it while FX is on: as FX comes on it sends a Note Off (channels 5 and 6,
+notes 71 and 67). When FX goes off it sends nothing (a Note On would make it blink, which reads
+as "on"), so it may stay lit until the hardware itself puts it out: see the checklist. Nothing
+is sent when the layout stops either. Either FX ON/OFF note (channel 5 or 6) toggles FX on the
+channel CH SELECT is on; SHIFT + FX ON/OFF is unmapped.
 
 Headphones: djforge plays its headphone output on the controller's outputs 3–4 (master on 1–2)
 when the device opens with 4 outputs (Setup › Playback Engine › Headphones on outputs). HEADPHONE
@@ -272,7 +280,7 @@ are on or off, and djforge blinks a LED by switching it.
 | SMART FADER | — | 7 | Note 1 (0x01) | off / on | off (unmapped) |
 | LOADED (track load illumination) | 1 / 2 | 16 | Note 0 / 1 (0x00 / 0x01) | 0x7F | sent when a track lands on the deck |
 | VINYL MODE (setting) | 1 / 2 | 1 / 2 | Note 23 (0x17) | off / on (default on) | not sent: the hardware keeps its default |
-| FX ON/OFF (not in the list's outputs; footnote \*4) | — | 5 / 6 | Note 71 / 67 (0x47 / 0x43) | Note On blinks, Note Off lights | not sent: djforge never drives it, not even when the layout stops |
+| FX ON/OFF (not in the list's outputs; footnote \*4) | — | 5 / 6 | Note 71 / 67 (0x47 / 0x43) | Note On blinks, Note Off lights | sent when FX turns on: a Note Off (Note Off status, velocity 0), which lights it; nothing when FX turns off or the layout stops (no listed message darkens it) |
 
 Pads, in the mode the deck is in (on both the plain and the SHIFT channel):
 
@@ -334,6 +342,14 @@ To check on the controller itself:
   doesn't, turn the option on.
 - **HEADPHONE MIX:** it blends cue and master once, not twice (the hardware doesn't also mix
   outputs 1–2 into the headphones).
-- **FX ON/OFF:** its light stays as it was when the layout stops (djforge sends it nothing).
+- **FX ON/OFF light:** FX on (from the button, the screen or `deck.fx_on`) lights it steadily
+  (djforge sends a Note Off on channels 5 and 6, notes 71 and 67). Check that it doesn't blink
+  instead (footnote \*4 read the other way round), and what it does when FX goes off: djforge
+  sends nothing then, so if it stays lit the FX ON state is on screen only. Its state when the
+  layout stops is left as it was.
+- **Beat FX section:** FX SELECT steps through the ten effects (SHIFT: back), BEAT ◁ ▷ change
+  the beat length (the Decks tab's FX panel shows both), LEVEL/DEPTH follows over its whole
+  travel, and FX CH SELECT moves CH1 → Deck A, CH2 → Deck B, CH1&CH2 → Master (check the
+  switch sends its notes as the doc's truth table says, the master position especially).
 - **Latency:** the headphones are about 3 ms behind the master outputs (their limiter's
   lookahead).

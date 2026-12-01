@@ -14,11 +14,11 @@ use std::collections::HashMap;
 
 use serde_json::json;
 use soundcraft_midi_io::MidiMessage;
-use soundcraft_mix::{DeckId, EqBand};
+use soundcraft_mix::{DeckId, EqBand, FxChannel};
 use soundcraft_playback::MidiControl;
 
 use crate::controller_layouts::{Action, Controller, Ctx, DeckCtx, Light};
-use crate::deck_controls::{Button, Continuous, DeckControls, centred, range_pct, round, run};
+use crate::deck_controls::{Button, Continuous, DeckControls, FxButton, centred, range_pct, round, run};
 
 /// The layout's name, as the MIDI Devices window shows it.
 pub const NAME: &str = "DDJ-FLX4";
@@ -173,6 +173,16 @@ pub enum Ctl {
     Browse(isize),
     BrowsePress,
     Load,
+    /// Beat FX: FX SELECT, the next (+1) or previous (−1) effect.
+    FxSelect(i64),
+    /// Beat FX: BEAT ◁ (−1) or ▷ (+1).
+    FxBeat(i64),
+    /// Beat FX: one of FX CH SELECT's four notes (see [`Flx4::fx_switch`]).
+    FxChSelect,
+    /// Beat FX: LEVEL/DEPTH.
+    FxLevel,
+    /// Beat FX: FX ON/OFF (toggles).
+    FxOn,
     /// Claimed (it never plays the instrument) but does nothing yet.
     Unmapped,
 }
@@ -275,19 +285,19 @@ const DECK_B: [InputDef; 44] = deck!(B, 2, 0x18);
 /// The controls that aren't per deck (effects, master, browse), and the per-deck ones the
 /// macro doesn't cover (the SHIFT loads, whose notes don't follow the deck).
 const SHARED: [InputDef; 31] = [
-    note("fx_ch_select_10", None, No, 5, 0x10, Ctl::Unmapped),
-    note("fx_ch_select_11", None, No, 5, 0x11, Ctl::Unmapped),
-    note("fx_ch_select_10", None, No, 6, 0x10, Ctl::Unmapped),
-    note("fx_ch_select_11", None, No, 6, 0x11, Ctl::Unmapped),
-    note("fx_select", None, No, 5, 0x63, Ctl::Unmapped),
-    note("fx_select_shift", None, Yes, 5, 0x64, Ctl::Unmapped),
-    note("fx_beat_back", None, No, 5, 0x4A, Ctl::Unmapped),
-    note("fx_beat_back_shift", None, Yes, 5, 0x66, Ctl::Unmapped),
-    note("fx_beat_fwd", None, No, 5, 0x4B, Ctl::Unmapped),
-    note("fx_beat_fwd_shift", None, Yes, 5, 0x6B, Ctl::Unmapped),
-    wide("fx_level", None, No, 5, 0x02, Ctl::Unmapped),
-    note("fx_on", None, No, 5, 0x47, Ctl::Unmapped),
-    note("fx_on", None, No, 6, 0x47, Ctl::Unmapped),
+    note("fx_ch_select_10", None, No, 5, 0x10, Ctl::FxChSelect),
+    note("fx_ch_select_11", None, No, 5, 0x11, Ctl::FxChSelect),
+    note("fx_ch_select_10", None, No, 6, 0x10, Ctl::FxChSelect),
+    note("fx_ch_select_11", None, No, 6, 0x11, Ctl::FxChSelect),
+    note("fx_select", None, No, 5, 0x63, Ctl::FxSelect(1)),
+    note("fx_select_shift", None, Yes, 5, 0x64, Ctl::FxSelect(-1)),
+    note("fx_beat_back", None, No, 5, 0x4A, Ctl::FxBeat(-1)),
+    note("fx_beat_back_shift", None, Yes, 5, 0x66, Ctl::FxBeat(-1)),
+    note("fx_beat_fwd", None, No, 5, 0x4B, Ctl::FxBeat(1)),
+    note("fx_beat_fwd_shift", None, Yes, 5, 0x6B, Ctl::FxBeat(1)),
+    wide("fx_level", None, No, 5, 0x02, Ctl::FxLevel),
+    note("fx_on", None, No, 5, 0x47, Ctl::FxOn),
+    note("fx_on", None, No, 6, 0x47, Ctl::FxOn),
     note("fx_on_shift", None, Yes, 5, 0x43, Ctl::Unmapped),
     note("fx_on_shift", None, Yes, 6, 0x43, Ctl::Unmapped),
     wide("master_level", None, No, 7, 0x08, Ctl::MasterLevel),
@@ -350,6 +360,12 @@ pub struct Flx4 {
     meter_at: Option<f64>,
     loads: [u64; 2],
     resend: bool,
+    /// FX CH SELECT's four notes as last received (ch 5 note 16, ch 5 note 17, ch 6 note 16,
+    /// ch 6 note 17), and the channel last sent for them.
+    fx_switch: [bool; 4],
+    fx_channel: Option<FxChannel>,
+    /// The FX ON/OFF light was lit for an FX on.
+    fx_lit: bool,
 }
 
 /// The meter value for a peak (dB): see the hardware doc.
@@ -458,6 +474,22 @@ impl Flx4 {
         Some(u16::from(msb & 0x7F) << 7 | u16::from(v & 0x7F))
     }
 
+    /// One of FX CH SELECT's notes (`ch1` 5 or 6, note 16 or 17) at `on`: the switch's position
+    /// by the hardware doc's truth table (CH1: ch 5 note 16 alone; CH2: ch 6 note 17 alone;
+    /// CH1&CH2: both), as djforge's channel: CH1 Deck A, CH2 Deck B, CH1&CH2 the master. `None`
+    /// while the notes are between positions, or the position was already sent.
+    pub fn fx_switch(&mut self, ch1: u8, note: u8, on: bool) -> Option<FxChannel> {
+        let i = usize::from(ch1.checked_sub(5)?) * 2 + usize::from(note.checked_sub(0x10)?);
+        *self.fx_switch.get_mut(i)? = on;
+        let ch = match (self.fx_switch[0], self.fx_switch[3]) {
+            (true, false) => FxChannel::A,
+            (false, true) => FxChannel::B,
+            (true, true) => FxChannel::Master,
+            (false, false) => return None,
+        };
+        (self.fx_channel.replace(ch) != Some(ch)).then_some(ch)
+    }
+
     fn tempo(&mut self, d: DeckId, v: u16, ctx: &Ctx) -> Option<Action> {
         let pct = round(centred(unit(v), DEAD_14) * range_pct(ctx, d), 3);
         self.decks.tempo(d, pct, true, ctx)
@@ -489,6 +521,15 @@ impl Flx4 {
             }
             Ctl::BrowsePress if press => out.push(Action::Load(None)),
             Ctl::MasterLevel => out.extend(level(Continuous::MasterVolume)),
+            Ctl::FxSelect(n) if press => out.push(FxButton::Select(n).action()),
+            Ctl::FxBeat(n) if press => out.push(FxButton::Beat(n).action()),
+            Ctl::FxOn if press => out.push(FxButton::On.action()),
+            Ctl::FxLevel => out.extend(level(Continuous::FxDepth)),
+            Ctl::FxChSelect => {
+                if let Some(ch) = self.fx_switch(def.ch, def.num, down) {
+                    out.push(FxButton::Channel(ch).action());
+                }
+            }
             Ctl::MasterCue if press => out.push(crate::deck_controls::master_cue()),
             Ctl::HeadphoneMix => out.extend(level(Continuous::HeadphoneMix)),
             Ctl::HeadphoneLevel if ctx.headphone_knob => out.extend(level(Continuous::HeadphoneLevel)),
@@ -668,6 +709,17 @@ impl Controller for Flx4 {
 
     fn events(&mut self, ctx: &Ctx) -> Vec<MidiMessage> {
         let mut out = Vec::new();
+        // FX ON/OFF: footnote *4 of the list says it blinks on a Note On and lights on a Note
+        // Off. Lit while FX is on: a Note Off as it comes on (both channels, both its notes). No
+        // listed message darkens it, so nothing is sent when FX goes off.
+        if ctx.fx.on && !self.fx_lit {
+            for ch in [4, 5] {
+                for note in [0x47, 0x43] {
+                    out.push(MidiMessage::NoteOff { ch, note, vel: 0 });
+                }
+            }
+        }
+        self.fx_lit = ctx.fx.on;
         for d in DeckId::ALL {
             let load = ctx.deck(d).state.load;
             if let Some(l) = self.loads.get_mut(d.index())
@@ -722,7 +774,7 @@ impl Controller for Flx4 {
         }
         out.push(note_on(7, 0x00, false));
         out.push(note_on(7, 0x01, false));
-        // Not FX ON/OFF: djforge never drives it, and it lights on a Note Off (the doc's
+        // Not FX ON/OFF: no listed message darkens it (a Note Off lights it, the doc's
         // footnote *4).
         out
     }
@@ -740,8 +792,10 @@ mod tests {
 
     /// The rows of the first table under `## {section}`, cells trimmed, header and rule skipped.
     fn table(section: &str) -> Vec<Vec<String>> {
-        let start = DOC.find(&format!("## {section}\n")).unwrap_or_else(|| panic!("no section {section}"));
-        DOC[start..]
+        // A checkout with CRLF line ends reads the same.
+        let doc = DOC.replace("\r\n", "\n");
+        let start = doc.find(&format!("## {section}\n")).unwrap_or_else(|| panic!("no section {section}"));
+        doc[start..]
             .lines()
             .skip(1)
             .skip_while(|l| !l.starts_with('|'))
@@ -834,7 +888,7 @@ mod tests {
     }
 
     fn ctx() -> Ctx {
-        Ctx { decks: [loaded(), loaded()], now: 10.0, headphone_knob: false }
+        Ctx { decks: [loaded(), loaded()], now: 10.0, ..Ctx::default() }
     }
 
     fn on(ch1: u8, note: u8) -> MidiMessage {
@@ -1270,7 +1324,9 @@ mod tests {
             assert!(one_off.contains(&k) && !dark.contains(&k) && !lit.contains(&k), "{k:02X?}");
         }
         assert!(one_off.contains(&(0x9F, 0)) && one_off.contains(&(0x9F, 1)) && one_off.contains(&(0x90, 0x17)), "{one_off:02X?}");
-        let flash: Vec<(u8, u8)> = f.events(&c).iter().map(key).collect();
+        c.fx.on = true;
+        // One-off messages, a Note Off read as its note's row.
+        let flash: Vec<(u8, u8)> = f.events(&c).iter().map(key).map(|(s, n)| (s | 0x10, n)).collect();
         assert!(flash.iter().all(|k| one_off.contains(k)), "{flash:02X?}");
         // The pads: every block's notes on its channel are darkened.
         let all: Vec<(u8, u8)> = f.dark().iter().map(key).collect();
@@ -1279,5 +1335,54 @@ mod tests {
                 assert!(all.contains(&(0x90 | (ch - 1), m.base() + k)));
             }
         }
+    }
+
+    #[test]
+    fn the_beat_fx_section_runs_the_fx_commands_and_ch_select_follows_the_truth_table() {
+        let c = ctx();
+        let mut f = Flx4::new();
+        let mut send = |m: MidiMessage| f.input(&m, &c);
+        assert_eq!(send(on(5, 0x63)), vec![cmd("deck.fx_select", json!({"step": 1}))]);
+        assert!(send(off(5, 0x63)).is_empty(), "the release does nothing");
+        assert_eq!(send(on(5, 0x64)), vec![cmd("deck.fx_select", json!({"step": -1}))], "SHIFT: back");
+        assert_eq!(send(on(5, 0x4A)), vec![cmd("deck.fx_beat", json!({"step": -1}))]);
+        assert_eq!(send(on(5, 0x4B)), vec![cmd("deck.fx_beat", json!({"step": 1}))]);
+        assert_eq!(send(on(5, 0x6B)), vec![cmd("deck.fx_beat", json!({"step": 1}))], "SHIFT: the same");
+        assert_eq!(send(on(5, 0x47)), vec![cmd("deck.fx_on", json!({}))]);
+        assert_eq!(send(on(6, 0x47)), vec![cmd("deck.fx_on", json!({}))], "the CH2 position's note too");
+        assert!(send(on(5, 0x43)).is_empty(), "SHIFT + FX ON is unmapped");
+        // LEVEL/DEPTH: 14-bit, MSB then LSB.
+        assert!(send(cc(5, 0x02, 0x40)).is_empty());
+        assert_eq!(send(cc(5, 0x22, 0x00)), vec![cmd("deck.fx_depth", json!({"value": 0.5}))]);
+        // CH SELECT: CH1 → A; to CH2 (ch 5 note 16 off, then ch 6 note 17 on) → B, nothing
+        // in between; CH1&CH2 → the master; the same position twice is sent once.
+        let mut sw = |m: MidiMessage| f.input(&m, &c);
+        assert_eq!(sw(on(5, 0x10)), vec![cmd("deck.fx_channel", json!({"channel": "a"}))]);
+        assert!(sw(off(5, 0x11)).is_empty() && sw(off(6, 0x10)).is_empty());
+        assert!(sw(MidiMessage::NoteOn { ch: 4, note: 0x10, vel: 0 }).is_empty(), "between positions");
+        assert_eq!(sw(on(6, 0x11)), vec![cmd("deck.fx_channel", json!({"channel": "b"}))]);
+        assert_eq!(sw(on(5, 0x10)), vec![cmd("deck.fx_channel", json!({"channel": "master"}))]);
+        assert!(sw(on(5, 0x10)).is_empty(), "sent once");
+        assert_eq!(sw(off(6, 0x11)), vec![cmd("deck.fx_channel", json!({"channel": "a"}))]);
+        assert!(f.claims(&on(6, 0x11)) && f.claims(&cc(5, 0x22, 0)));
+    }
+
+    #[test]
+    fn the_fx_on_light_is_lit_by_a_note_off_while_fx_is_on() {
+        let mut c = ctx();
+        let mut f = Flx4::new();
+        f.events(&c);
+        assert!(f.events(&c).is_empty(), "off: nothing");
+        c.fx.on = true;
+        let sent = bytes(&f.events(&c));
+        assert_eq!(sent, vec![[0x84, 0x47, 0], [0x84, 0x43, 0], [0x85, 0x47, 0], [0x85, 0x43, 0]], "a Note Off lights it");
+        assert!(f.events(&c).is_empty(), "once");
+        c.fx.on = false;
+        assert!(f.events(&c).is_empty(), "no listed message darkens it");
+        c.fx.on = true;
+        assert_eq!(f.events(&c).len(), 4, "lit again when it comes on again");
+        // Never a Note On (that makes it blink), and not among the lights the mirror keeps.
+        assert!(!f.lights(&c).iter().any(|l| matches!(l.msg, MidiMessage::NoteOn { ch: 4 | 5, note: 0x47 | 0x43, .. })));
+        assert!(!f.dark().iter().any(|m| matches!(m, MidiMessage::NoteOn { ch: 4 | 5, .. } | MidiMessage::NoteOff { ch: 4 | 5, .. })));
     }
 }

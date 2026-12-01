@@ -450,3 +450,35 @@ fn the_headphone_route_is_kept_per_device_with_the_preferences() {
     assert_eq!(back.audio.headphones_for("Speakers (DDJ-FLX4)", 4), soundcraft_playback::HeadphoneRoute::Split);
     assert_eq!(back.audio.headphones_for("Other DDJ-FLX4", 4), soundcraft_playback::HeadphoneRoute::Outputs(3));
 }
+
+#[test]
+fn the_beat_fx_panel_drives_the_fx_and_f_toggles_them() {
+    let dir = Scratch::new("fx");
+    let mut h = harness(&dir.0, 10.0);
+    let st = until(&mut h, "the FX reported", |s| s["fx"]["effect"] == "echo");
+    assert_eq!((st["fx"]["on"].as_bool(), st["fx"]["channel"].as_str(), st["fx"]["beat_label"].as_str()), (Some(false), Some("a"), Some("1")));
+    assert!(h.query_by_label("Beat FX beat 1").is_some(), "the beat display");
+    click(&mut h, "Beat FX Select");
+    until(&mut h, "Reverb", |s| s["fx"]["effect"] == "reverb");
+    click(&mut h, "Beat FX Select Previous");
+    until(&mut h, "Echo again", |s| s["fx"]["effect"] == "echo");
+    click(&mut h, "Beat FX Beat ▶");
+    until(&mut h, "2 beats", |s| s["fx"]["beats"] == 2.0);
+    click(&mut h, "Beat FX Beat ◀");
+    click(&mut h, "Beat FX Beat ◀");
+    until(&mut h, "3/4", |s| s["fx"]["beat_label"] == "3/4");
+    click(&mut h, "Beat FX Channel Master");
+    until(&mut h, "on the master", |s| s["fx"]["channel"] == "master");
+    click(&mut h, "Beat FX Channel B");
+    until(&mut h, "on B", |s| s["fx"]["channel"] == "b");
+    drag_by(&mut h, "Beat FX Level/Depth", -60.0);
+    until(&mut h, "deeper", |s| s["fx"]["depth"].as_f64().unwrap() > 0.6);
+    click(&mut h, "Beat FX On/Off");
+    until(&mut h, "on", |s| s["fx"]["on"] == true);
+    // F toggles it; Shift+F steps the effect.
+    h.key_press(Key::F);
+    until(&mut h, "F: off", |s| s["fx"]["on"] == false);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::F);
+    until(&mut h, "Shift+F: the next effect", |s| s["fx"]["effect"] == "reverb");
+    assert!(!h.state().is_playing(), "the arrangement never started");
+}

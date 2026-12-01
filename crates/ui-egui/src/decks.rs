@@ -38,7 +38,19 @@ pub fn palette() -> Vec<PaletteEntry> {
         ("Master Cue (toggle)".into(), "deck.master_cue", json!({})),
         ("Deck Quantise: On".into(), "deck.quantise", json!({"on": true})),
         ("Deck Quantise: Off".into(), "deck.quantise", json!({"on": false})),
+        ("Beat FX On/Off (toggle)".into(), "deck.fx_on", json!({})),
+        ("Beat FX: Next Effect".into(), "deck.fx_select", json!({"step": "next"})),
+        ("Beat FX: Previous Effect".into(), "deck.fx_select", json!({"step": "prev"})),
+        ("Beat FX Beat: Longer".into(), "deck.fx_beat", json!({"step": "next"})),
+        ("Beat FX Beat: Shorter".into(), "deck.fx_beat", json!({"step": "prev"})),
+        ("Beat FX Channel: Deck A".into(), "deck.fx_channel", json!({"channel": "a"})),
+        ("Beat FX Channel: Deck B".into(), "deck.fx_channel", json!({"channel": "b"})),
+        ("Beat FX Channel: Master".into(), "deck.fx_channel", json!({"channel": "master"})),
+        ("Beat FX Level/Depth: 50 %".into(), "deck.fx_depth", json!({"value": 0.5})),
     ];
+    for k in soundcraft_mix::FxKind::ALL {
+        v.push((format!("Beat FX: {}", k.name()), "deck.fx_select", json!({"effect": k.id()})));
+    }
     for d in soundcraft_mix::DeckId::ALL {
         let n = d.id().to_uppercase();
         let mut add = |label: String, id: &'static str, mut p: serde_json::Value| {

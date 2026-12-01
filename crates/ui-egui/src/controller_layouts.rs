@@ -52,6 +52,8 @@ pub struct Ctx {
     /// The controller's headphone level knob drives djforge's headphone level (an option per
     /// device, `UiState::layout_headphone_level`; off: the knob is the hardware's own).
     pub headphone_knob: bool,
+    /// The Beat FX, as the decks last reported them.
+    pub fx: soundcraft_mix::FxState,
 }
 
 impl Ctx {
@@ -65,7 +67,7 @@ impl Ctx {
 
     /// The decks as the app last heard from the audio engine.
     pub fn of(app: &SoundApp, now: f64) -> Ctx {
-        let mut ctx = Ctx { now, ..Ctx::default() };
+        let mut ctx = Ctx { now, fx: app.engine.deck_status.fx, ..Ctx::default() };
         for (i, c) in ctx.decks.iter_mut().enumerate() {
             let state = app.engine.deck_status.decks.get(i).copied().unwrap_or_default();
             let track = app.engine.deck_tracks.get(i).and_then(Option::as_ref);

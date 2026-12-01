@@ -4,7 +4,9 @@
 //!   centred on a fixed playhead, at one time scale for both (zoom +/−), so synced beats line up.
 //! - **Middle:** the deck panels (track, BPM, key, times, overview, transport, sync, pitch fader,
 //!   hot cue pads, loops, beat jump, jog and Load) either side of the mixer (trim, EQ with kills,
-//!   filter, channel faders, crossfader, master, meters).
+//!   filter, channel faders, crossfader, master, meters), with the Beat FX section atop the mixer
+//!   (effect ◀ ▶, BEAT ◀ ▶, CH A / B / M, LEVEL/DEPTH and FX ON, lit while on and pulsing while a
+//!   tail rings with FX off).
 //! - **Bottom:** the library browser ([`crate::library_browser`]).
 //!
 //! Everything acts through the `deck.*` commands, so a click does what an agent or a MIDI
@@ -15,7 +17,8 @@
 //! Keys while the tab is shown (not while typing in the library's search): Space plays or pauses
 //! the focused deck (never the arrangement), Left/Right focus Deck A/B, Q and W are Deck A's and
 //! B's CUE (held), 1–8 the focused deck's hot cues (held; Shift clears), S its sync, L a 4-beat
-//! loop (again: exit), comma and full stop a beat jump back and on. Up/Down pick a library row,
+//! loop (again: exit), comma and full stop a beat jump back and on, F the Beat FX on and off
+//! (Shift+F: the next effect). Up/Down pick a library row,
 //! Enter loads it on an empty deck, Shift+Left/Right on Deck A/B. Other plain keys do nothing
 //! here, and of the Cmd shortcuts only windows, Search, Save and Quit work
 //! ([`crate::shortcuts`]): none can start the arrangement, which would stop the decks.
@@ -38,7 +41,7 @@ use crate::widgets::{elided_text, key as key_face, key_fill, meter, shade};
 use crate::{MainWindow, SoundApp};
 use egui::{Align2, Color32, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Value, json};
-use soundcraft_mix::{DeckId, DeckState, DeckTrack, EqBand, FaderCurve, HOT_CUES, PITCH_RANGES, XfadeCurve, XfadeSide};
+use soundcraft_mix::{DeckId, DeckState, DeckTrack, EqBand, FaderCurve, FxChannel, HOT_CUES, PITCH_RANGES, XfadeCurve, XfadeSide, beat_fx};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -325,6 +328,8 @@ pub fn key(app: &mut SoundApp, k: Key, physical: Key, m: Modifiers) -> bool {
             }
         }
         Key::S if loaded => run(app, "deck.sync", json!({"deck": focus.id(), "on": !s.synced})),
+        Key::F if m.shift => run(app, "deck.fx_select", json!({"step": "next"})),
+        Key::F => run(app, "deck.fx_on", json!({})),
         Key::L if loaded => {
             let p = if s.loop_on { json!({"deck": focus.id(), "action": "exit"}) } else { json!({"deck": focus.id(), "beats": KEY_LOOP}) };
             run(app, "deck.loop", p);
@@ -468,7 +473,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ];
     feed_meters(app, ui.input(|i| i.stable_dt).clamp(0.0, 0.25));
     let wave_h = (full.height() * 0.25).clamp(150.0, 260.0);
-    let mid_h = (full.height() * 0.41).clamp(360.0, 430.0);
+    let mid_h = (full.height() * 0.41).clamp(360.0, 430.0) + FX_H + 4.0;
     let waves = Rect::from_min_size(full.min, vec2(full.width(), wave_h));
     let mid = Rect::from_min_size(pos2(full.min.x, waves.max.y + 4.0), vec2(full.width(), mid_h));
     let lib = Rect::from_min_max(pos2(full.min.x, mid.max.y + 4.0), full.max);
@@ -488,7 +493,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let m = Rect::from_min_size(pos2(a.max.x + 4.0, mid.min.y), vec2(mixer_w, mid.height()));
     let b = Rect::from_min_size(pos2(m.max.x + 4.0, mid.min.y), vec2(side, mid.height()));
     deck_panel(app, ui, a, DeckId::A, shown[0]);
-    mixer(app, ui, m);
+    fx_panel(app, ui, Rect::from_min_size(m.min, vec2(m.width(), FX_H)));
+    mixer(app, ui, Rect::from_min_max(pos2(m.min.x, m.min.y + FX_H + 4.0), m.max));
     deck_panel(app, ui, b, DeckId::B, shown[1]);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lib.shrink2(vec2(4.0, 0.0))));
     child.set_clip_rect(lib);
@@ -1396,6 +1402,126 @@ fn mixer(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     let g = ui.painter().layout_no_wrap(status.clone(), regular(9.0), t.text_dim);
     ui.painter().galley(pos2(sr.center().x - g.size().x / 2.0, sr.min.y), g, t.text_dim);
     ui.interact(sr, Id::new("decks_phones_status"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &status));
+}
+
+/// The Beat FX section's height, atop the mixer.
+const FX_H: f32 = 48.0;
+
+/// The Beat FX section: FX SELECT (◀ the effect ▶), BEAT ◀ ▶, CH SELECT (A / B / M),
+/// LEVEL/DEPTH and FX ON (lit while on; pulsing while a tail rings with FX off). Every control
+/// is MIDI learnable (right-click).
+fn fx_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
+    let t = Tokens::current();
+    ui.painter().rect_filled(r, 4.0, t.panel_bg2);
+    let fx = app.engine.deck_status.fx;
+    let mixer = |c: MixerControl| [(Target::Mixer { control: c }, "")];
+    // The heading: what the beat length is now, in time.
+    let ms = fx.beats * 60_000.0 / fx.bpm.max(1.0);
+    let tail = if fx.effect.tail() { "tail after OFF" } else { "dry after OFF" };
+    let head = format!("BEAT FX   {}  ·  {} beat = {ms:.0} ms at {:.1} BPM  ·  {tail}", fx.effect.name(), beat_fx::beat_label(fx.beats), fx.bpm);
+    elided_text(ui.painter(), pos2(r.min.x + 8.0, r.min.y + 3.0), Align2::LEFT_TOP, &head, bold(9.0), t.text_dim, r.width() - 16.0);
+    let y = r.min.y + 17.0;
+    let h = 26.0;
+    let mut x = r.min.x + 6.0;
+    let mut place = |w: f32| {
+        let at = Rect::from_min_size(pos2(x, y), vec2(w, h));
+        x += w + 4.0;
+        at
+    };
+    // FX SELECT: ◀ the effect ▶ (a click on the name steps on too).
+    let prev = button(ui, place(16.0), "◀", false, t.accent, "Beat FX Select Previous", 9.0);
+    learnable(app, ui, &prev, &mixer(MixerControl::FxSelectPrev));
+    if prev.on_hover_text("The previous effect").clicked() {
+        run(app, "deck.fx_select", json!({"step": "prev"}));
+    }
+    let name = button(ui, place(70.0), &fx.effect.name().to_uppercase(), false, t.accent, "Beat FX Effect", 10.0);
+    learnable(app, ui, &name, &mixer(MixerControl::FxSelect));
+    let what = match fx.effect {
+        soundcraft_mix::FxKind::Echo => "Echo: repeats a beat length apart, fading; rings on after OFF",
+        soundcraft_mix::FxKind::Reverb => "Reverb: its decay is the beat length; rings on after OFF",
+        soundcraft_mix::FxKind::Delay => "Delay: ping-pong repeats, left then right; rings on after OFF",
+        soundcraft_mix::FxKind::Flanger => "Flanger: one sweep a beat length",
+        soundcraft_mix::FxKind::Phaser => "Phaser: one sweep a beat length",
+        soundcraft_mix::FxKind::Filter => "Filter: a resonant low-pass swept down and back once a beat length",
+        soundcraft_mix::FxKind::Roll => "Roll: repeats a beat-length slice from ON",
+        soundcraft_mix::FxKind::Trans => "Trans: chops on the beat",
+        soundcraft_mix::FxKind::Spiral => "Spiral: an echo whose repeats climb; rings on after OFF",
+        soundcraft_mix::FxKind::Noise => "Noise: a white-noise riser, up to the depth over the beat length",
+    };
+    if name.on_hover_text(format!("{what}. Click: the next effect (F turns the FX on and off, Shift+F the next effect)")).clicked() {
+        run(app, "deck.fx_select", json!({"step": "next"}));
+    }
+    let next = button(ui, place(16.0), "▶", false, t.accent, "Beat FX Select", 9.0);
+    learnable(app, ui, &next, &mixer(MixerControl::FxSelect));
+    if next.on_hover_text("The next effect").clicked() {
+        run(app, "deck.fx_select", json!({"step": "next"}));
+    }
+    // BEAT ◀ ▶ and the beat length between.
+    let down = button(ui, place(16.0), "◀", false, t.accent, "Beat FX Beat ◀", 9.0);
+    learnable(app, ui, &down, &mixer(MixerControl::FxBeatDown));
+    let offered = fx.effect.beats().iter().map(|b| beat_fx::beat_label(*b)).collect::<Vec<_>>().join(" ");
+    if down.on_hover_text(format!("A shorter beat length ({offered})")).clicked() {
+        run(app, "deck.fx_beat", json!({"step": "prev"}));
+    }
+    let br = place(34.0);
+    ui.painter().rect_filled(br, 3.0, t.window_bg);
+    ui.painter().text(br.center(), Align2::CENTER_CENTER, beat_fx::beat_label(fx.beats), mono(13.0), t.text);
+    let label = format!("Beat FX beat {}", beat_fx::beat_label(fx.beats));
+    ui.interact(br, Id::new("decks_fx_beat"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &label));
+    let up = button(ui, place(16.0), "▶", false, t.accent, "Beat FX Beat ▶", 9.0);
+    learnable(app, ui, &up, &mixer(MixerControl::FxBeatUp));
+    if up.on_hover_text(format!("A longer beat length ({offered})")).clicked() {
+        run(app, "deck.fx_beat", json!({"step": "next"}));
+    }
+    // CH SELECT.
+    for (ch, text, tip) in
+        [(FxChannel::A, "A", "Deck A (post-fader)"), (FxChannel::B, "B", "Deck B (post-fader)"), (FxChannel::Master, "M", "the master")]
+    {
+        let colour = match ch {
+            FxChannel::A => crate::theme::studio::DECK_A,
+            FxChannel::B => crate::theme::studio::DECK_B,
+            FxChannel::Master => t.accent,
+        };
+        let label = format!("Beat FX Channel {}", if ch == FxChannel::Master { "Master" } else { text });
+        let resp = button(ui, place(18.0), text, fx.channel == ch, colour, &label, 10.0);
+        learnable(app, ui, &resp, &mixer(MixerControl::FxChannel));
+        if resp.on_hover_text(format!("The Beat FX on {tip}")).clicked() {
+            run(app, "deck.fx_channel", json!({"channel": ch.id()}));
+        }
+    }
+    // LEVEL/DEPTH.
+    let depth = if fx.depth.is_finite() { fx.depth.clamp(0.0, 1.0) } else { beat_fx::DEFAULT_DEPTH };
+    let k = place(h);
+    let resp = deck_knob(
+        app,
+        ui,
+        k,
+        "Beat FX Level/Depth",
+        depth,
+        Knob { label: "", default: beat_fx::DEFAULT_DEPTH, detent: None, origin: 0.0, colour: t.accent },
+        &format!("Level/depth {:.0} %. Double-click: half", depth * 100.0),
+        |app, v| run(app, "deck.fx_depth", json!({"value": (f64::from(v) * 1000.0).round() / 1000.0})),
+    );
+    learnable(app, ui, &resp, &mixer(MixerControl::FxDepth));
+    // FX ON: lit while on; pulsing while a tail rings with FX off.
+    let on_r = Rect::from_min_max(pos2(x, y), pos2(r.max.x - 6.0, y + h));
+    let ringing = !fx.on && fx.ringing;
+    let resp = button(ui, on_r, if fx.on { "FX ON" } else { "FX OFF" }, fx.on, Color32::from_rgb(230, 120, 30), "Beat FX On/Off", 10.0);
+    if ringing {
+        let pulse = ((ui.input(|i| i.time) * 4.0).sin() * 0.5 + 0.5) as f32;
+        ui.painter().rect_stroke(
+            on_r,
+            3.0,
+            Stroke::new(2.0, Color32::from_rgb(230, 120, 30).gamma_multiply(0.3 + 0.7 * pulse)),
+            egui::StrokeKind::Inside,
+        );
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    }
+    learnable(app, ui, &resp, &mixer(MixerControl::FxOn));
+    let tip = if ringing { "The Beat FX are off; the tail rings out. Click: on (F)" } else { "The Beat FX on and off (F)" };
+    if resp.on_hover_text(tip).clicked() {
+        run(app, "deck.fx_on", json!({}));
+    }
 }
 
 /// The headphones section's height, in the mixer's centre.
