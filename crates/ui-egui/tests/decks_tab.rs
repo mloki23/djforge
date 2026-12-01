@@ -527,3 +527,73 @@ fn the_sampler_pads_load_play_and_stop_from_the_decks_tab() {
     }
     assert!(!h.state().is_playing(), "the arrangement never started");
 }
+
+/// A picture of the Decks tab with two sectioned tracks playing, for looking at by eye: written
+/// only when `DJFORGE_DECKS_SHOT` names a folder.
+#[test]
+fn decks_tab_visuals() {
+    let Some(dir) = std::env::var_os("DJFORGE_DECKS_SHOT").map(PathBuf::from) else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    let track = |bpm: f64, labels: &[(&str, f64)], title: &str| {
+        let secs = 240.0;
+        let n = (secs * 48_000.0) as usize;
+        let spb = 60.0 / bpm * 48_000.0;
+        let c: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64;
+                let ph = (t % spb) / spb;
+                let bar = ((t / spb) as usize / 4) % 4;
+                ((-(ph * 18.0)).exp() * (t * 0.012).sin() * 0.7 + 0.15 * (t * (0.05 + bar as f64 * 0.01)).sin()) as f32
+            })
+            .collect();
+        let source = std::sync::Arc::new(soundcraft_model::SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![c.clone(), c] }));
+        let mut sections = Vec::new();
+        for (k, (l, start_bar)) in labels.iter().enumerate() {
+            let end = labels.get(k + 1).map_or(n as f64, |x| x.1 * 4.0 * spb);
+            sections.push(soundcraft_mix::Section { start: start_bar * 4.0 * spb, end, label: (*l).into() });
+        }
+        std::sync::Arc::new(soundcraft_mix::DeckTrack {
+            source,
+            grid: soundcraft_mix::BeatGrid::constant(0.0, spb, n as f64),
+            bpm: Some(bpm),
+            key: Some("8A".into()),
+            cues: [None; 8],
+            title: title.into(),
+            artist: "djforge".into(),
+            path: format!("{title}.wav"),
+            grid_from: Some("given"),
+            sections,
+        })
+    };
+    let a = track(128.0, &[("intro", 0.0), ("groove", 16.0), ("buildup", 32.0), ("drop", 40.0), ("break", 56.0), ("outro", 72.0)], "Can Stop");
+    let b = track(128.0, &[("intro", 0.0), ("groove", 8.0), ("drop", 24.0), ("buildup", 40.0), ("drop", 48.0), ("outro", 64.0)], "Lost Sea");
+    let e = Engine::default();
+    let player = soundcraft_playback::Player::silent(e.session_arc());
+    let app = SoundApp::new(e, Some(player), Services::default());
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).wgpu().build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.input_mut().max_texture_side = Some(8192);
+    steps(&mut h, 3);
+    h.state_mut().run("window.decks", json!({})).unwrap();
+    for (i, t) in [a, b].into_iter().enumerate() {
+        let d = if i == 0 { soundcraft_mix::DeckId::A } else { soundcraft_mix::DeckId::B };
+        h.state_mut().engine.deck_tracks[i] = Some(std::sync::Arc::clone(&t));
+        h.state_mut().engine.deck_loads.push((d, Box::new(soundcraft_mix::PreparedDeck::new(t, 48_000.0))));
+    }
+    steps(&mut h, 5);
+    // Into each track, then play.
+    h.state_mut().run("deck.seek", json!({"deck": "a", "at": 4.0 * 4.0 * 39.0 * 60.0 / 128.0 / 4.0})).unwrap();
+    h.state_mut().run("deck.seek", json!({"deck": "b", "at": 4.0 * 23.0 * 60.0 / 128.0})).unwrap();
+    h.state_mut().run("deck.play", json!({"deck": "a"})).unwrap();
+    h.state_mut().run("deck.play", json!({"deck": "b"})).unwrap();
+    for _ in 0..120 {
+        step(&mut h);
+    }
+    h.render().unwrap().save(dir.join("decks-structure.png")).unwrap();
+}

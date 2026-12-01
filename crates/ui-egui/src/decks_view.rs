@@ -158,6 +158,8 @@ pub enum PadView {
 pub struct DecksView {
     /// What each deck's pads show.
     pub pad_view: [PadView; 2],
+    /// Each deck's phrase length (bars; 0: the default).
+    phrase: [u32; 2],
     /// The sampler's pads were asked back from the bank (once the audio engine is up).
     pub sampler_restored: bool,
     /// The deck Space plays (0 A, 1 B): the last one used.
@@ -191,6 +193,21 @@ pub struct DecksView {
 }
 
 impl DecksView {
+    /// Deck `d`'s phrase length (bars).
+    pub fn phrase_bars(&self, d: DeckId) -> u32 {
+        self.phrase.get(d.index()).copied().filter(|b| *b > 0).unwrap_or(deck_wave::DEFAULT_PHRASE_BARS)
+    }
+
+    /// Deck `d`'s phrase length `step` lengths longer (−1: shorter), held at the ends.
+    pub fn step_phrase(&mut self, d: DeckId, step: i32) {
+        let now = self.phrase_bars(d);
+        let i = deck_wave::PHRASE_BARS.iter().position(|b| *b == now).unwrap_or(2) as i32;
+        let to = (i + step).clamp(0, deck_wave::PHRASE_BARS.len() as i32 - 1);
+        if let (Some(b), Some(x)) = (deck_wave::PHRASE_BARS.get(to as usize), self.phrase.get_mut(d.index())) {
+            *x = *b;
+        }
+    }
+
     /// Seconds of playback across a scrolling waveform.
     pub fn seconds(&self) -> f64 {
         ZOOMS.get(self.zoom.unwrap_or(DEFAULT_ZOOM)).copied().unwrap_or(8.0)
@@ -497,7 +514,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ];
     feed_meters(app, ui.input(|i| i.stable_dt).clamp(0.0, 0.25));
     let wave_h = (full.height() * 0.25).clamp(150.0, 260.0);
-    let mid_h = (full.height() * 0.41).clamp(360.0, 430.0) + FX_H + 4.0;
+    let mid_h = (full.height() * 0.41).clamp(360.0, 430.0) + FX_H + PHRASE_H + 8.0;
     let waves = Rect::from_min_size(full.min, vec2(full.width(), wave_h));
     let mid = Rect::from_min_size(pos2(full.min.x, waves.max.y + 4.0), vec2(full.width(), mid_h));
     let lib = Rect::from_min_max(pos2(full.min.x, mid.max.y + 4.0), full.max);
@@ -517,13 +534,114 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let m = Rect::from_min_size(pos2(a.max.x + 4.0, mid.min.y), vec2(mixer_w, mid.height()));
     let b = Rect::from_min_size(pos2(m.max.x + 4.0, mid.min.y), vec2(side, mid.height()));
     deck_panel(app, ui, a, DeckId::A, shown[0]);
-    fx_panel(app, ui, Rect::from_min_size(m.min, vec2(m.width(), FX_H)));
-    mixer(app, ui, Rect::from_min_max(pos2(m.min.x, m.min.y + FX_H + 4.0), m.max));
+    phrase_panel(app, ui, Rect::from_min_size(m.min, vec2(m.width(), PHRASE_H)), shown);
+    fx_panel(app, ui, Rect::from_min_size(pos2(m.min.x, m.min.y + PHRASE_H + 4.0), vec2(m.width(), FX_H)));
+    mixer(app, ui, Rect::from_min_max(pos2(m.min.x, m.min.y + PHRASE_H + FX_H + 8.0), m.max));
     deck_panel(app, ui, b, DeckId::B, shown[1]);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(lib.shrink2(vec2(4.0, 0.0))));
     child.set_clip_rect(lib);
     library_browser::show(app, &mut child);
     app.decks_view.released = [false; 2];
+}
+
+/// The phrase panel atop the mixer, between the decks: a strip of both decks' bars around now
+/// (Deck A above, B below; each phrase's start a tall mark in its section's colour, so phrases
+/// that line up show it), and under it each deck's place in its phrase ("1/16"), its section
+/// and the bars to the next, with ‹ PHRASE › to set the phrase length.
+fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
+    let t = Tokens::current();
+    ui.painter().rect_filled(r, 4.0, t.panel_bg);
+    let inner = r.shrink2(vec2(8.0, 5.0));
+    let strip = Rect::from_min_size(inner.min, vec2(inner.width(), 26.0));
+    let sr = app.engine.session().sample_rate.as_f64().max(1.0);
+    let states = [deck(app, DeckId::A), deck(app, DeckId::B)];
+    // The window: 8 bars either side at the tempo heard (the master deck's, else A's).
+    let bpm = states.iter().find(|(s, _)| s.master && s.bpm > 0.0).or_else(|| states.iter().find(|(s, _)| s.bpm > 0.0)).map_or(120.0, |(s, _)| s.bpm);
+    let half_s = 8.0 * 4.0 * 60.0 / bpm.max(20.0);
+    let p = ui.painter().with_clip_rect(strip.intersect(ui.clip_rect()));
+    p.rect_filled(strip, 2.0, deck_wave::WAVE_BG);
+    let cx = strip.center().x;
+    for (k, (s, track)) in states.iter().enumerate() {
+        let Some(tr) = track.as_deref() else { continue };
+        let Some(g) = tr.grid.as_ref() else { continue };
+        let bars = app.decks_view.phrase_bars(deck_of(k));
+        let mid_y = strip.center().y;
+        let row =
+            if k == 0 { Rect::from_min_max(strip.min, pos2(strip.max.x, mid_y)) } else { Rect::from_min_max(pos2(strip.min.x, mid_y), strip.max) };
+        let pos = shown.get(k).copied().unwrap_or(s.position);
+        let rate = if s.rate.is_finite() && s.rate > 0.05 { s.rate } else { 1.0 };
+        let x_at = |at: f64| cx + ((at - pos) / (sr * rate) / half_s) as f32 * strip.width() * 0.5;
+        let beat = g.beat_at(pos);
+        let first_bar = (beat / 4.0).floor() as i64 - 9;
+        for bar in first_bar..first_bar + 19 {
+            let b = bar as f64 * 4.0;
+            let (x0, x1) = (x_at(g.pos_at(b)), x_at(g.pos_at(b + 4.0)));
+            if x1 < strip.min.x || x0 > strip.max.x {
+                continue;
+            }
+            let at = g.pos_at(b + 0.5);
+            let colour = deck_wave::section_holding(tr, at).map_or(tint(deck_of(k)), |x| deck_wave::section_colour(&x.label));
+            let played = x1 <= cx;
+            let cell = Rect::from_min_max(pos2(x0 + 1.0, row.min.y + 2.0), pos2(x1 - 1.0, row.max.y - 2.0));
+            p.rect_filled(cell, 1.0, colour.gamma_multiply(if played { 0.25 } else { 0.55 }));
+            if deck_wave::phrase_bar_at(tr, b + 0.5, bars).is_some_and(|(n, _)| n == 1) {
+                // A phrase starts: a tall mark in its section's colour.
+                let (y0, y1) = if k == 0 { (strip.min.y, row.max.y) } else { (row.min.y, strip.max.y) };
+                p.vline(x0, y0..=y1, Stroke::new(2.0, colour));
+            }
+        }
+    }
+    p.vline(cx, strip.y_range(), Stroke::new(1.5, Color32::WHITE));
+    // Each deck's place: Deck A on the left, B on the right.
+    let below = Rect::from_min_max(pos2(inner.min.x, strip.max.y + 4.0), inner.max);
+    for (k, (s, track)) in states.iter().enumerate() {
+        let d = deck_of(k);
+        let half = if k == 0 {
+            Rect::from_min_max(below.min, pos2(below.center().x - 4.0, below.max.y))
+        } else {
+            Rect::from_min_max(pos2(below.center().x + 4.0, below.min.y), below.max)
+        };
+        let bars = app.decks_view.phrase_bars(d);
+        let pos = shown.get(k).copied().unwrap_or(s.position);
+        let here = track.as_deref().and_then(|tr| deck_wave::phrase(tr, pos, bars));
+        let p = ui.painter();
+        let (count, section, colour, next) = match &here {
+            Some(ph) => (
+                format!("{}/{}", ph.bar, ph.bars),
+                ph.section.as_ref().map_or_else(String::new, |x| x.0.clone()),
+                ph.section.as_ref().map_or(tint(d), |x| x.1),
+                ph.to_next.map(|n| format!("{} in {n} bar{}", ph.next.as_deref().unwrap_or("Next"), if n == 1 { "" } else { "s" })),
+            ),
+            None => ("–".into(), String::new(), t.text_dim, None),
+        };
+        let align = if k == 0 { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
+        let x = if k == 0 { half.min.x } else { half.max.x };
+        let num = p.text(pos2(x, half.min.y), align, &count, mono(22.0), t.text);
+        let side_x = if k == 0 { num.max.x + 8.0 } else { num.min.x - 8.0 };
+        let side = if k == 0 { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
+        p.text(pos2(side_x, half.min.y + 1.0), side, &section, bold(12.5), colour);
+        if let Some(n) = &next {
+            p.text(pos2(side_x, half.min.y + 16.0), side, n, regular(10.0), t.text_dim);
+        }
+        // ‹ PHRASE ›: the phrase length.
+        let row = Rect::from_min_size(pos2(half.min.x, half.max.y - 16.0), vec2(half.width(), 16.0));
+        let (lb, rb) = if k == 0 {
+            (Rect::from_min_size(row.min, vec2(18.0, 16.0)), Rect::from_min_size(pos2(row.min.x + 76.0, row.min.y), vec2(18.0, 16.0)))
+        } else {
+            (
+                Rect::from_min_size(pos2(row.max.x - 94.0, row.min.y), vec2(18.0, 16.0)),
+                Rect::from_min_size(pos2(row.max.x - 18.0, row.min.y), vec2(18.0, 16.0)),
+            )
+        };
+        ui.painter().text(pos2((lb.max.x + rb.min.x) / 2.0, row.center().y), Align2::CENTER_CENTER, format!("PHRASE {bars}"), bold(9.0), t.text_dim);
+        for (b, step, arrow) in [(lb, -1i32, "‹"), (rb, 1, "›")] {
+            let resp =
+                button(ui, b, arrow, false, t.accent, &format!("Deck {} Phrase {}", name(d), if step < 0 { "Shorter" } else { "Longer" }), 12.0);
+            if resp.clicked() {
+                app.decks_view.step_phrase(d, step);
+            }
+        }
+    }
 }
 
 /// Between the waveforms: how far the following deck's beat is from its master's (±½ beat),
@@ -670,7 +788,8 @@ fn scrolling_wave(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position:
     let seconds = app.decks_view.seconds();
     let sr = app.engine.session().sample_rate.as_f64().max(1.0);
     let tempo = app.decks_view.tempo.get(d.index()).copied().filter(|t| *t > 0.0).unwrap_or(1.0);
-    let w = Scrolling { track: &track, state: &s, position, seconds, rate: sr, tempo, by_freq, tint };
+    let phrase_bars = app.decks_view.phrase_bars(d);
+    let w = Scrolling { track: &track, state: &s, position, seconds, rate: sr, tempo, by_freq, tint, phrase_bars };
     if let Some(cache) = app.decks_view.waves.get_mut(d.index()) {
         deck_wave::scrolling(ui.painter(), wave, cache, &w);
     }
@@ -1660,6 +1779,8 @@ fn mixer(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
 
 /// The Beat FX section's height, atop the mixer.
 const FX_H: f32 = 48.0;
+/// The height of the phrase panel atop the mixer.
+const PHRASE_H: f32 = 94.0;
 
 /// The Beat FX section: FX SELECT (◀ the effect ▶), BEAT ◀ ▶, CH SELECT (A / B / M),
 /// LEVEL/DEPTH and FX ON (lit while on; pulsing while a tail rings with FX off). Every control
