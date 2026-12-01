@@ -499,3 +499,80 @@ fn a_set_with_an_echo_throw_and_a_roll_builds_into_beat_fx_automation_that_sound
     eprintln!("Beat FX: render vs recording (from s, lag ms, envelope correlation): {lags:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn fx_on_an_unsynced_deck_keep_its_own_tempo_and_beat_in_the_arrangement() {
+    use soundcraft_mix::{FxChannel, FxCmd, FxKind};
+    let dir = folder("fx-own-tempo");
+    let mut r = rig();
+    let (ta, tb) = (click_file(&dir, "a.wav", 128.0, 2_000.0, 30.0), click_file(&dir, "b.wav", 125.0, 3_000.0, 30.0));
+    let (pa, pb) = (Box::new(PreparedDeck::new(Arc::clone(&ta), SR as f32)), Box::new(PreparedDeck::new(Arc::clone(&tb), SR as f32)));
+    let (la, lb) = (pa.load(), pb.load());
+    r.deck_load(DeckId::A, pa);
+    r.deck_load(DeckId::B, pb);
+    r.callback();
+    let mut p = plan(&dir, Duration::from_millis(200));
+    p.tracks = vec![live_track(&ta, la, DeckId::A), live_track(&tb, lb, DeckId::B)];
+    let mut rec = r.start_live(p).unwrap();
+    let cb = |s: f64| (s * SR / 256.0) as usize;
+    let fx = |c: FxCmd| DeckCmd::Fx(c);
+    // A plays first (the arrangement's tempo, 128) but silent; B plays at its own 125, unsynced.
+    let script: Vec<(usize, Vec<DeckCmd>)> = vec![
+        (cb(0.2), vec![DeckCmd::Play(DeckId::A), DeckCmd::Fader { deck: DeckId::A, value: 0.0, curve: None }]),
+        (cb(0.5), vec![DeckCmd::Play(DeckId::B)]),
+        (
+            cb(2.0),
+            vec![
+                fx(FxCmd::Channel(FxChannel::B)),
+                fx(FxCmd::Select(FxKind::Echo)),
+                fx(FxCmd::Beats(0.5)),
+                fx(FxCmd::Depth(0.8)),
+                fx(FxCmd::On(true)),
+            ],
+        ),
+        (cb(2.6), vec![fx(FxCmd::On(false))]),
+        (cb(6.0), vec![fx(FxCmd::Select(FxKind::Trans)), fx(FxCmd::Beats(0.25)), fx(FxCmd::Depth(1.0)), fx(FxCmd::On(true))]),
+        (cb(8.0), vec![fx(FxCmd::On(false))]),
+    ];
+    let total = cb(10.0);
+    for k in 0..total {
+        for (at, cmds) in &script {
+            if *at == k {
+                for c in cmds {
+                    r.deck(*c);
+                }
+            }
+        }
+        r.callback();
+    }
+    rec.request_stop();
+    r.callback();
+    let done = rec.finish();
+    assert_eq!(done.error, None);
+
+    let mut e = soundcraft_engine::Engine::default();
+    let report = e.execute("decks.build_arrangement", &serde_json::json!({"log": done.log})).unwrap();
+    let s = e.session();
+    assert!((report["tempo"]["start_bpm"].as_f64().unwrap() - 128.0).abs() < 0.01, "{report}");
+    let b = s.track_by_name("Deck B").unwrap();
+    assert_eq!(b.mixer.inserts[2].as_ref().unwrap().plugin, "beat_fx");
+    let lead = report["lead"].as_i64().unwrap();
+    let at = |x: f64| (x * SR) as i64 + lead;
+    let bpm = b.lane(&soundcraft_model::AutoParam::Plugin { slot: 2, param: "bpm".into() }).cloned().unwrap();
+    assert!((bpm.value_at(at(3.0), 0.0) - 125.0).abs() < 0.05, "B's own tempo: {}", bpm.value_at(at(3.0), 0.0));
+
+    let latency = report["latency"].as_i64().unwrap();
+    let wavd = wav(&done.wav);
+    let render = soundcraft_mix::render_range(s, soundcraft_time::Range::new(0, lead + (total * 256) as i64), 256);
+    let mut lags = Vec::new();
+    for (from, to) in [(2.7, 4.5), (6.2, 8.0)] {
+        let (t0, t1) = ((from * SR) as usize, (to * SR) as usize);
+        let heard = &wavd[0][t0 + latency as usize..t1 + latency as usize];
+        let arr = &render[0][t0 + lead as usize..t1 + lead as usize];
+        let (lag, corr) = best_lag(heard, arr, 20);
+        lags.push((from, lag, corr));
+        assert!(lag.abs() <= 3 && corr > 0.9, "{from} to {to} s: lag {lag} ms, correlation {corr:.3}");
+    }
+    eprintln!("Beat FX on an unsynced deck: render vs recording (from s, lag ms, envelope correlation): {lags:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

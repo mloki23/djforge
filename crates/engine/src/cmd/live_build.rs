@@ -20,7 +20,9 @@
 //!   own effects): a deck track in slot c, after its DJ Channel, with the crossfader's gain
 //!   moved from the DJ Channel to the Beat FX's `xfade` so the effect sits between the fader and
 //!   the crossfader as on the mixer; the master track in slot a, before its Maximizer. Its lanes:
-//!   `on` (on while the FX were on that channel), `effect`, `beats` (steps) and `depth`. It times
+//!   `on` (on while the FX were on that channel), `effect`, `beats` (steps) and `depth`; on a
+//!   deck, `bpm` (the deck's own tempo while it was neither synced nor the master, else 0: the
+//!   arrangement's), `phase` (its beat, a ramp at that tempo) and `fader` (Noise's level). It times
 //!   itself by the arrangement's tempo map and bars (the master deck's), and its tails ring on
 //!   after `on` goes off as they did live.
 //! - **Transitions:** each stretch both decks were heard is a transition (`Session.dj.transitions`)
@@ -94,8 +96,8 @@ struct FxLine {
     on: bool,
 }
 
-/// A deck line: (t, bpm, master).
-type DeckLine = (i64, f64, bool);
+/// A deck line: (t, bpm, master, synced).
+type DeckLine = (i64, f64, bool, bool);
 
 /// A stretch a deck played without a jump: its load and its path (t, source position).
 #[derive(Debug, Clone)]
@@ -282,7 +284,8 @@ fn parse(text: &str, log_path: &Path) -> std::result::Result<Log, String> {
             }
             "deck" => {
                 if let Some(l) = log.decks.get_mut(d) {
-                    l.push((t, f(&v, "bpm").unwrap_or(0.0), v.get("master").and_then(Value::as_bool).unwrap_or(false)));
+                    let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
+                    l.push((t, f(&v, "bpm").unwrap_or(0.0), flag("master"), flag("synced")));
                 }
             }
             _ => {}
@@ -305,6 +308,11 @@ fn parse(text: &str, log_path: &Path) -> std::result::Result<Log, String> {
         done.retain(|s| s.t1() > s.t0());
     }
     Ok(log)
+}
+
+/// The deck line in force at `t`.
+fn at_line(lines: &[DeckLine], t: i64) -> Option<DeckLine> {
+    at(lines, t, |l| l.0)
 }
 
 /// The last of `lines` at or before `t`.
@@ -674,6 +682,68 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
         }
         lane.thin(0.002);
         lanes.push(json!({"fx": name, "param": "depth", "points": lane.points.len()}));
+        // A deck's FX: the deck's own tempo while it was neither synced nor the master (0: the
+        // arrangement's, which follows the master), its beat re-anchored as the FX change and
+        // its tempo moves, and its fader for Noise.
+        let (Some(dl), Some(moves)) = (log.decks.get(c), log.mix.get(c)) else { continue };
+        let own = |l: &DeckLine| {
+            if l.2 || l.3 || !(soundcraft_dsp::beat_fx::MIN_BPM..=soundcraft_dsp::beat_fx::MAX_BPM).contains(&l.1) { 0.0 } else { l.1 as f32 }
+        };
+        let lane = t.lane_mut(&AutoParam::Plugin { slot: *slot, param: "bpm".to_string() });
+        lane.set_point(0, 0.0);
+        let mut prev = 0.0f32;
+        for l in dl {
+            let v = own(l);
+            if (v - prev).abs() > 0.01 {
+                lane.set_point(l.0 + lead - 1, prev);
+                lane.set_point(l.0 + lead, v);
+                prev = v;
+            }
+        }
+        lanes.push(json!({"fx": name, "param": "bpm", "points": lane.points.len()}));
+        let beat_at = |at: i64| {
+            let seg = log.segments.get(c)?.iter().find(|s| s.t0() <= at && at < s.t1())?;
+            let beats = &log.tracks.get(&seg.load)?.beats;
+            beat_of(beats, seg.pos(at as f64))
+        };
+        let own_at = |at: i64| at_line(dl, at).is_some_and(|l| own(&l) > 0.0);
+        let mut anchors: Vec<i64> = log.fx.iter().map(|l| l.t).chain(dl.iter().map(|l| l.0)).filter(|x| own_at(*x)).collect();
+        anchors.sort_unstable();
+        anchors.dedup();
+        // The deck's beat as a ramp at its own tempo from each anchor (wrapping at the span), so
+        // whichever block reads it gets the beat there.
+        let lane = t.lane_mut(&AutoParam::Plugin { slot: *slot, param: "phase".to_string() });
+        lane.set_point(0, 0.0);
+        let span = f64::from(soundcraft_dsp::plugins::beat_fx::PHASE_SPAN);
+        for (i, &a) in anchors.iter().enumerate() {
+            let z = anchors.get(i + 1).copied().unwrap_or(log.end).max(a + 1);
+            let (Some(b0), Some(bpm)) = (beat_at(a), at_line(dl, a).map(|l| own(&l))) else { continue };
+            if bpm <= 0.0 {
+                continue;
+            }
+            let fpb = 60.0 * rate / f64::from(bpm);
+            let beat = |x: i64| b0 + (x - a) as f64 / fpb;
+            lane.set_point(a + lead, b0.rem_euclid(span) as f32);
+            let mut k = (b0 / span).floor() + 1.0;
+            let mut n = 0;
+            loop {
+                let tw = a + ((k * span - b0) * fpb).ceil() as i64;
+                if tw >= z || n > 100_000 {
+                    break;
+                }
+                lane.set_point(tw + lead - 1, beat(tw - 1).rem_euclid(span) as f32);
+                lane.set_point(tw + lead, beat(tw).rem_euclid(span) as f32);
+                k += 1.0;
+                n += 1;
+            }
+            lane.set_point(z + lead - 1, beat(z - 1).rem_euclid(span) as f32);
+        }
+        lanes.push(json!({"fx": name, "param": "phase", "points": lane.points.len()}));
+        let lane = t.lane_mut(&AutoParam::Plugin { slot: *slot, param: "fader".to_string() });
+        for m in moves {
+            lane.set_point(m.t + lead, m.fader.clamp(0.0, 1.0) as f32);
+        }
+        lane.thin(0.002);
     }
 
     // Transitions: each stretch both decks were heard.

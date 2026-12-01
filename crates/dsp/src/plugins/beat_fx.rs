@@ -3,8 +3,15 @@
 //! beats, depth), so the effects sound in the arrangement as they did on the decks: on a deck
 //! track after its DJ Channel, with the crossfader's gain (`xfade`) after the effect as on the
 //! mixer; on the master track before its limiter.
+//!
+//! **A deck's own tempo.** `bpm` 0 follows the host's tempo and bars. A deck that played at its
+//! own tempo (not synced, not the one the arrangement's tempo map follows) sets `bpm` to it;
+//! the unit then takes its beat from `phase`, the deck's beat position (beats, mod 16), each
+//! time it changes, and counts on at that tempo between: the build writes `phase` as a ramp at
+//! the deck's tempo from where it was, so Trans and the sweeps sit on that deck's own beats. `fader` scales Noise (a
+//! deck's channel fader: Noise is after it on the mixer).
 
-use crate::beat_fx::{BEATS, BeatFx, DEFAULT_DEPTH, FxKind};
+use crate::beat_fx::{BEATS, BeatFx, DEFAULT_DEPTH, FxKind, MAX_BPM};
 use crate::params::{Params, choice, lin, param_plumbing, toggle};
 use crate::util::{frames_in, sane_sr};
 use crate::{Category, ParamInfo, Plugin, PluginInfo, Transport, Unit};
@@ -12,13 +19,19 @@ use crate::{Category, ParamInfo, Plugin, PluginInfo, Transport, Unit};
 const EFFECTS: &[&str] = &["Echo", "Reverb", "Delay", "Flanger", "Phaser", "Filter", "Roll", "Trans", "Spiral", "Noise"];
 const BEAT_NAMES: &[&str] = &["1/8", "1/4", "1/2", "3/4", "1", "2", "4", "8", "16"];
 
-static BEAT_FX_PARAMS: [ParamInfo; 5] = [
+static BEAT_FX_PARAMS: [ParamInfo; 8] = [
     toggle("on", "On", false),
     choice("effect", "Effect", EFFECTS, 0),
     choice("beats", "Beats", BEAT_NAMES, 4),
     lin("depth", "Level/Depth", 0.0, 1.0, DEFAULT_DEPTH, Unit::None),
     lin("xfade", "Crossfader", 0.0, 1.0, 1.0, Unit::None),
+    lin("bpm", "Tempo (0: the host's)", 0.0, MAX_BPM as f32, 0.0, Unit::None),
+    lin("phase", "Beat Phase", 0.0, PHASE_SPAN, 0.0, Unit::None),
+    lin("fader", "Noise Level", 0.0, 1.0, 1.0, Unit::None),
 ];
+
+/// The span of the `phase` parameter (beats): a beat position is written modulo it.
+pub const PHASE_SPAN: f32 = 16.0;
 
 pub static BEAT_FX_INFO: PluginInfo = PluginInfo {
     id: "beat_fx",
@@ -41,6 +54,8 @@ pub struct BeatFxPlugin {
     p: Params,
     fx: Option<BeatFx>,
     gain: f32,
+    /// The `phase` last anchored to (an anchor applies once, when it changes).
+    anchored: Option<f32>,
 }
 
 impl Default for BeatFxPlugin {
@@ -53,7 +68,7 @@ impl BeatFxPlugin {
     pub fn new() -> Self {
         let p = Params::new(&BEAT_FX_PARAMS);
         let gain = p.v(4);
-        Self { p, fx: None, gain }
+        Self { p, fx: None, gain, anchored: None }
     }
 
     fn update(&mut self) {
@@ -62,6 +77,7 @@ impl BeatFxPlugin {
         fx.set_beats(BEATS.get(self.p.choice(2)).copied().unwrap_or(1.0));
         fx.set_depth(self.p.v(3));
         fx.set_on(self.p.on(0));
+        fx.set_noise_level(self.p.v(7));
     }
 }
 
@@ -82,7 +98,15 @@ impl Plugin for BeatFxPlugin {
     }
 
     fn set_transport(&mut self, t: &Transport) {
-        if let Some(fx) = self.fx.as_mut() {
+        let Some(fx) = self.fx.as_mut() else { return };
+        let (bpm, phase) = (self.p.v(5), self.p.v(6));
+        if bpm > 0.0 {
+            // The deck's own tempo, its beats counted from the last anchor.
+            let anchor = (self.anchored != Some(phase)).then_some(f64::from(phase));
+            self.anchored = Some(phase);
+            fx.set_tempo(f64::from(bpm), anchor);
+        } else {
+            self.anchored = None;
             fx.set_tempo(t.tempo, Some(t.quarters));
         }
     }
@@ -168,5 +192,28 @@ mod tests {
         p.set_param("on", 1.0);
         let ghost = (0..400).map(|_| block(&mut p, 0.0)).fold(0.0f32, f32::max);
         assert!(ghost < 1e-6, "{ghost}");
+    }
+
+    #[test]
+    fn its_own_tempo_and_phase_override_the_hosts() {
+        let mut p = BeatFxPlugin::new();
+        p.prepare(48_000.0, 512, 2);
+        for (id, v) in [("effect", 7.0), ("beats", 1.0), ("depth", 1.0), ("on", 1.0), ("bpm", 100.0), ("phase", 0.0)] {
+            assert!(p.set_param(id, v));
+        }
+        // The host at 140 bpm; Trans chops a quarter beat at 100 bpm (7 200 frames) from phase 0.
+        let t = Transport { playing: true, tempo: 140.0, quarters: 3.3, ..Transport::default() };
+        let mut out = Vec::new();
+        for _ in 0..100 {
+            p.set_transport(&t);
+            let mut io = vec![vec![0.5f32; 512]; 2];
+            p.process(&mut io, 512);
+            out.extend_from_slice(&io[0]);
+        }
+        for k in 1..5 {
+            let edge = k * 7_200;
+            assert!(out[edge + 1_000] > 0.49 && out[edge + 3_600 + 500] < 0.01, "chop {k} on the deck's own beat");
+        }
+        assert_eq!(p.param("bpm"), Some(100.0));
     }
 }
