@@ -13,6 +13,7 @@
 //!
 //! Audio is planar `f32`: `io[channel][frame]`.
 
+pub mod beat_fx;
 pub mod biquad;
 pub mod dj_strip;
 pub mod meter;

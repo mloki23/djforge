@@ -255,7 +255,7 @@ impl Crossover {
 /// Design"): the same bilinear low- or high-pass as a biquad, but its state stays meaningful
 /// when its cutoff moves every few samples, so a filter sweep never rings or clicks.
 #[derive(Debug, Clone, Copy, Default)]
-struct Svf {
+pub(crate) struct Svf {
     ic1: f32,
     ic2: f32,
     k: f32,
@@ -266,7 +266,7 @@ struct Svf {
 }
 
 impl Svf {
-    fn set(&mut self, kind: FilterType, freq: f32, q: f32, _gain: f32, sr: f32) {
+    pub(crate) fn set(&mut self, kind: FilterType, freq: f32, q: f32, _gain: f32, sr: f32) {
         let f = if freq.is_finite() { freq.clamp(5.0, sr * 0.49) } else { 1000.0 };
         let g = (std::f32::consts::PI * f / sr).tan();
         self.k = 1.0 / q.max(0.05);
@@ -276,13 +276,13 @@ impl Svf {
         self.high = matches!(kind, FilterType::HighPass | FilterType::HighPass1);
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.ic1 = 0.0;
         self.ic2 = 0.0;
     }
 
     #[inline]
-    fn process_sample(&mut self, x: f32) -> f32 {
+    pub(crate) fn process_sample(&mut self, x: f32) -> f32 {
         let v3 = x - self.ic2;
         let v1 = self.a1 * self.ic1 + self.a2 * v3;
         let v2 = self.ic2 + self.a2 * self.ic1 + self.a3 * v3;

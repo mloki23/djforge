@@ -43,7 +43,7 @@ pub(crate) fn frames_in(io: &[Vec<f32>], frames: usize, channels: usize) -> usiz
 }
 
 /// One-pole exponential parameter smoother (no zipper noise).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Smoother {
     cur: f32,
     target: f32,
@@ -121,6 +121,11 @@ impl DelayLine {
 
     pub(crate) fn clear(&mut self) {
         self.buf.iter_mut().for_each(|x| *x = 0.0);
+    }
+
+    /// The buffer's length and capacity (tests: it never grows once allocated).
+    pub(crate) fn storage(&self) -> (usize, usize) {
+        (self.buf.len(), self.buf.capacity())
     }
 
     /// Largest delay (in samples) that `read` supports.
