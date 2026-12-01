@@ -96,7 +96,7 @@ the Rust table has exactly the same messages, so keep them in step.
 | mode_pad_fx2 | PAD FX 1 mode button (PAD FX 2) | 1 | yes | Note | 1 | 107 (0x6B) | — | press | pad mode: pad FX 2 (pads unmapped) |
 | mode_beat_jump | BEAT JUMP mode button | 1 | no | Note | 1 | 32 (0x20) | — | press | pad mode: beat jump |
 | mode_beat_loop | BEAT JUMP mode button (BEAT LOOP) | 1 | yes | Note | 1 | 109 (0x6D) | — | press | pad mode: beat loop |
-| mode_sampler | SAMPLER mode button | 1 | no | Note | 1 | 34 (0x22) | — | press | pad mode: sampler (pads unmapped) |
+| mode_sampler | SAMPLER mode button | 1 | no | Note | 1 | 34 (0x22) | — | press | pad mode: sampler |
 | mode_key_shift | SAMPLER mode button (KEY SHIFT) | 1 | yes | Note | 1 | 111 (0x6F) | — | press | pad mode: key shift (pads unmapped) |
 | mode_hot_cue | HOT CUE mode button | 2 | no | Note | 2 | 27 (0x1B) | — | press | pad mode: hot cue |
 | mode_keyboard | HOT CUE mode button (KEYBOARD) | 2 | yes | Note | 2 | 105 (0x69) | — | press | pad mode: keyboard (pads unmapped) |
@@ -104,7 +104,7 @@ the Rust table has exactly the same messages, so keep them in step.
 | mode_pad_fx2 | PAD FX 1 mode button (PAD FX 2) | 2 | yes | Note | 2 | 107 (0x6B) | — | press | pad mode: pad FX 2 (pads unmapped) |
 | mode_beat_jump | BEAT JUMP mode button | 2 | no | Note | 2 | 32 (0x20) | — | press | pad mode: beat jump |
 | mode_beat_loop | BEAT JUMP mode button (BEAT LOOP) | 2 | yes | Note | 2 | 109 (0x6D) | — | press | pad mode: beat loop |
-| mode_sampler | SAMPLER mode button | 2 | no | Note | 2 | 34 (0x22) | — | press | pad mode: sampler (pads unmapped) |
+| mode_sampler | SAMPLER mode button | 2 | no | Note | 2 | 34 (0x22) | — | press | pad mode: sampler |
 | mode_key_shift | SAMPLER mode button (KEY SHIFT) | 2 | yes | Note | 2 | 111 (0x6F) | — | press | pad mode: key shift (pads unmapped) |
 | fx_ch_select_10 | FX CH SELECT switch | — | no | Note | 5 | 16 (0x10) | — | position: see below | `deck.fx_channel`: the switch's position (below) |
 | fx_ch_select_11 | FX CH SELECT switch | — | no | Note | 5 | 17 (0x11) | — | position: see below | `deck.fx_channel`: the switch's position (below) |
@@ -219,8 +219,8 @@ otherwise, and lights the HOT CUE mode LED when the output opens, so the two agr
 | pad_fx1 | yes | 1 | 9 | 16 (0x10) | (unmapped: pad FX) |
 | beat_jump | no | 1 | 8 | 32 (0x20) | beat jump: pads ◁1 1▷ ◁4 4▷ / ◁16 16▷ ◁32 32▷ (beats) |
 | beat_jump | yes | 1 | 9 | 32 (0x20) | as without SHIFT |
-| sampler | no | 1 | 8 | 48 (0x30) | (unmapped: sampler) |
-| sampler | yes | 1 | 9 | 48 (0x30) | (unmapped: sampler) |
+| sampler | no | 1 | 8 | 48 (0x30) | sampler: Deck 1's pads play slots 1–8 (a one-shot from its start; a loop on the playing deck's next beat) |
+| sampler | yes | 1 | 9 | 48 (0x30) | stop the slot |
 | keyboard | no | 1 | 8 | 64 (0x40) | (unmapped: keyboard) |
 | keyboard | yes | 1 | 9 | 64 (0x40) | (unmapped: keyboard) |
 | pad_fx2 | no | 1 | 8 | 80 (0x50) | (unmapped: pad FX) |
@@ -235,8 +235,8 @@ otherwise, and lights the HOT CUE mode LED when the output opens, so the two agr
 | pad_fx1 | yes | 2 | 11 | 16 (0x10) | (unmapped: pad FX) |
 | beat_jump | no | 2 | 10 | 32 (0x20) | beat jump: pads ◁1 1▷ ◁4 4▷ / ◁16 16▷ ◁32 32▷ (beats) |
 | beat_jump | yes | 2 | 11 | 32 (0x20) | as without SHIFT |
-| sampler | no | 2 | 10 | 48 (0x30) | (unmapped: sampler) |
-| sampler | yes | 2 | 11 | 48 (0x30) | (unmapped: sampler) |
+| sampler | no | 2 | 10 | 48 (0x30) | sampler: Deck 2's pads play slots 9–16 (a one-shot from its start; a loop on the playing deck's next beat) |
+| sampler | yes | 2 | 11 | 48 (0x30) | stop the slot |
 | keyboard | no | 2 | 10 | 64 (0x40) | (unmapped: keyboard) |
 | keyboard | yes | 2 | 11 | 64 (0x40) | (unmapped: keyboard) |
 | pad_fx2 | no | 2 | 10 | 80 (0x50) | (unmapped: pad FX) |
@@ -287,7 +287,9 @@ Pads, in the mode the deck is in (on both the plain and the SHIFT channel):
 - **Hot cue:** a pad is on while its hot cue is set.
 - **Beat jump:** all on while the deck has a track.
 - **Beat loop:** the pad of the loop size playing is on.
-- **Pad FX 1/2, sampler, keyboard, key shift:** off (unmapped).
+- **Sampler:** a pad is on while its slot holds a sample, blinking while it plays (or waits for
+  the beat to start).
+- **Pad FX 1/2, keyboard, key shift:** off (unmapped).
 
 The level meter takes the peak in dB: below −24 dB nothing is lit; −24 dB is the first green
 (0x26), −12 dB the second green (0x41), −6 dB the first orange (0x57), −3 dB the second orange

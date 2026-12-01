@@ -102,9 +102,12 @@ pub fn set_up_library(engine: &mut Engine) {
         engine.set_live_recordings_dir(m.join("djforge recordings"));
     }
     engine.set_library_folders(music, config_dir().map(|d| d.join("library-folders.json")));
-    // The hot cues set on the decks, kept per track; the live-mix recordings under way.
+    // The hot cues set on the decks, kept per track; the live-mix recordings under way; the
+    // sampler's pads.
     if let Some(dir) = config_dir() {
         engine.set_hotcue_store(dir.join("hotcues.json"));
         engine.set_live_registry(dir.join("live-recordings.json"));
+        // The sampler's pads and volume.
+        engine.set_sampler_bank(dir.join("sampler.json"));
     }
 }

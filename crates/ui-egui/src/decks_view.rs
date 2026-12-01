@@ -7,6 +7,11 @@
 //!   filter, channel faders, crossfader, master, meters), with the Beat FX section atop the mixer
 //!   (effect ◀ ▶, BEAT ◀ ▶, CH A / B / M, LEVEL/DEPTH and FX ON, lit while on and pulsing while a
 //!   tail rings with FX off).
+//! - **Pads:** each deck's eight pads play its hot cues or, switched to SAMPLER, its half of the
+//!   sampler (Deck A slots 1–8, Deck B 9–16; `sampler.*`): click plays a pad (on the press),
+//!   Shift+click stops it, a library track dropped on one loads it, and its right-click menu
+//!   sets one-shot or loop, the loop's length, and clears it. The sampler's volume sits by the
+//!   switch.
 //! - **Bottom:** the library browser ([`crate::library_browser`]).
 //!
 //! Everything acts through the `deck.*` commands, so a click does what an agent or a MIDI
@@ -41,7 +46,9 @@ use crate::widgets::{elided_text, key as key_face, key_fill, meter, shade};
 use crate::{MainWindow, SoundApp};
 use egui::{Align2, Color32, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Value, json};
-use soundcraft_mix::{DeckId, DeckState, DeckTrack, EqBand, FaderCurve, FxChannel, HOT_CUES, PITCH_RANGES, XfadeCurve, XfadeSide, beat_fx};
+use soundcraft_mix::{
+    DeckId, DeckState, DeckTrack, EqBand, FaderCurve, FxChannel, HOT_CUES, PITCH_RANGES, SampleMode, XfadeCurve, XfadeSide, beat_fx, sampler,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -50,6 +57,10 @@ const ZOOMS: [f64; 7] = [2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 32.0];
 const DEFAULT_ZOOM: usize = 3;
 /// The height of a deck's loop and jump rows (the pitch range key lines up with the last).
 const KEY_ROW: f32 = 30.0;
+/// The height of the pads' mode switch (HOT CUE / SAMPLER).
+const PAD_TABS: f32 = 18.0;
+/// Loop lengths a sampler pad's menu offers (beats).
+const SAMPLE_BEATS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
 /// Beat jump sizes.
 const JUMPS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 const DEFAULT_JUMP: usize = 2;
@@ -133,9 +144,22 @@ struct Hold {
     by: By,
 }
 
+/// What a deck's pads show and play: its hot cues, or its half of the sampler (Deck A's pads
+/// slots 1–8, Deck B's 9–16).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PadView {
+    #[default]
+    HotCue,
+    Sampler,
+}
+
 /// What the Decks tab keeps between frames.
 #[derive(Debug, Default)]
 pub struct DecksView {
+    /// What each deck's pads show.
+    pub pad_view: [PadView; 2],
+    /// The sampler's pads were asked back from the bank (once the audio engine is up).
+    pub sampler_restored: bool,
     /// The deck Space plays (0 A, 1 B): the last one used.
     pub focus: usize,
     zoom: Option<usize>,
@@ -934,18 +958,23 @@ fn transport(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState,
             app.ui.status = "Pick a track in the library first".into();
         }
     }
-    // Row 2: the hot cue pads.
+    // Row 2: the pads (hot cues or the sampler), under their mode switch.
     // The pads take the height the rows below leave, so the rows reach the panel's foot.
     let row_h = KEY_ROW;
     let pad_h = (r.height() - row.height() - 2.0 * row_h - 3.0 * 10.0).clamp(80.0, 148.0);
-    let pads = Rect::from_min_size(pos2(r.min.x, row.max.y + 10.0), vec2(r.width(), pad_h));
-    // A named list: A–D down the left, E–H down the right.
+    let area = Rect::from_min_size(pos2(r.min.x, row.max.y + 6.0), vec2(r.width(), pad_h + 4.0));
+    let view = pad_mode_row(app, ui, Rect::from_min_size(area.min, vec2(area.width(), PAD_TABS)), d);
+    let pads = Rect::from_min_max(pos2(area.min.x, area.min.y + PAD_TABS + 4.0), area.max);
+    // A named list: A–D (1–4) down the left, E–H (5–8) down the right.
     let rows = HOT_CUES.div_ceil(2);
     let (cw, rh) = ((pads.width() - gap) / 2.0, ((pads.height() - 4.0 * (rows as f32 - 1.0)) / rows as f32).min(34.0));
-    for slot in 0..HOT_CUES {
-        let (col, row) = (slot / rows, slot % rows);
+    for k in 0..HOT_CUES {
+        let (col, row) = (k / rows, k % rows);
         let pr = Rect::from_min_size(pos2(pads.min.x + col as f32 * (cw + gap), pads.min.y + row as f32 * (rh + 4.0)), vec2(cw, rh));
-        pad(app, ui, pr, d, s, slot, track);
+        match view {
+            PadView::HotCue => pad(app, ui, pr, d, s, k, track),
+            PadView::Sampler => sampler_pad(app, ui, pr, d.index() * sampler::PADS + k),
+        }
     }
     // Row 3: beat loops.
     let lr = Rect::from_min_size(pos2(r.min.x, pads.max.y + 10.0), vec2(r.width(), row_h));
@@ -1140,6 +1169,204 @@ fn pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, slot:
     }
     let shift = ui.input(|inp| inp.modifiers.shift);
     pointer_hold(app, ui, &resp, d, Held::Pad { slot, release: set }, shift);
+}
+
+/// The pads' mode switch over a deck's pads: HOT CUE | SAMPLER, and in sampler mode the
+/// sampler's volume (drag sideways; double-click: its default). Returns the mode to draw.
+fn pad_mode_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) -> PadView {
+    let t = Tokens::current();
+    let i = d.index();
+    let view = app.decks_view.pad_view.get(i).copied().unwrap_or_default();
+    let w = 74.0;
+    for (k, (label, v)) in [("HOT CUE", PadView::HotCue), ("SAMPLER", PadView::Sampler)].into_iter().enumerate() {
+        let b = Rect::from_min_size(pos2(r.min.x + k as f32 * (w + 4.0), r.min.y), vec2(w, r.height()));
+        let resp = button(ui, b, label, view == v, t.accent, &format!("Deck {} pads: {label}", name(d)), 10.0);
+        if resp.clicked()
+            && let Some(x) = app.decks_view.pad_view.get_mut(i)
+        {
+            *x = v;
+        }
+    }
+    let view = app.decks_view.pad_view.get(i).copied().unwrap_or_default();
+    if view == PadView::Sampler {
+        let vr = Rect::from_min_max(pos2(r.max.x - 110.0, r.min.y), r.max);
+        let id = Id::new(("sampler_volume", d.id()));
+        let resp = ui.interact(vr, id, Sense::click_and_drag());
+        let db = shown_value(app, id, app.engine.sampler.volume_db);
+        let p = ui.painter();
+        p.rect_filled(vr, 3.0, if resp.hovered() || resp.dragged() { t.button_hi } else { t.window_bg });
+        let (lo, hi) = sampler::VOLUME_DB;
+        let fill = ((db - lo) / (hi - lo)).clamp(0.0, 1.0);
+        p.rect_filled(Rect::from_min_size(vr.min, vec2(vr.width() * fill, vr.height())), 3.0, t.accent.gamma_multiply(0.35));
+        let txt = if db <= lo { "VOL  off".to_string() } else { format!("VOL  {db:.0} dB") };
+        p.text(vr.center(), Align2::CENTER_CENTER, txt, mono(10.5), t.text);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Sampler Volume"));
+        let mut to = None;
+        if resp.dragged() {
+            to = Some((db + resp.drag_delta().x * 0.25).clamp(lo, hi));
+        }
+        if resp.double_clicked() {
+            to = Some(sampler::DEFAULT_VOLUME_DB);
+        }
+        hold_value(app, id, &resp, to);
+        if let Some(v) = to {
+            run(app, "sampler.volume", json!({"db": f64::from(v).round()}));
+        }
+        resp.on_hover_text("The sampler's volume: drag sideways (double-click: −3 dB)");
+    }
+    view
+}
+
+/// How a loaded sample plays, for the status line ("loop, 16 beats" or "one-shot").
+pub fn sample_mode_label(v: &Value) -> String {
+    match v.get("mode").and_then(Value::as_str) {
+        Some("loop") => format!("loop, {} beats", beats_label(v.get("beats").and_then(Value::as_f64).unwrap_or(4.0))),
+        _ => "one-shot".into(),
+    }
+}
+
+/// A sampler pad (slot 0–15): its number, sample, mode and progress. Click plays it (again);
+/// Shift+click stops it; a library track dropped on it loads it; right-click: load the library's
+/// selected track, one-shot or loop, the loop's length, stop, clear.
+fn sampler_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, slot: usize) {
+    let t = Tokens::current();
+    let info = app.engine.sampler.slots.get(slot).cloned().flatten();
+    let st = app.engine.deck_status.sampler.slots.get(slot).copied().unwrap_or_default();
+    let loading = app.engine.sampler.loading(slot);
+    let looped = info.as_ref().is_some_and(|x| x.mode == SampleMode::Loop);
+    let colour = if looped { Color32::from_rgb(70, 200, 190) } else { Color32::from_rgb(240, 150, 60) };
+    let label = format!("Sampler Pad {}", slot + 1);
+    let resp = ui.interact(r, Id::new(("sampler_pad", slot)), Sense::click());
+    let p = ui.painter();
+    let live = st.playing || st.armed;
+    p.rect_filled(
+        r,
+        3.0,
+        if live {
+            colour.gamma_multiply(0.3)
+        } else if resp.hovered() {
+            t.button_hi
+        } else {
+            t.window_bg
+        },
+    );
+    let sq = Rect::from_min_size(r.min, vec2(r.height(), r.height()));
+    if info.is_some() {
+        p.rect_filled(sq, 3.0, colour);
+    } else {
+        p.rect_stroke(sq.shrink(1.0), 3.0, Stroke::new(1.0, t.text_dim.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+    }
+    p.text(sq.center(), Align2::CENTER_CENTER, (slot + 1).to_string(), bold(12.0), if info.is_some() { Color32::BLACK } else { t.text_dim });
+    let badge = match &info {
+        Some(x) if x.mode == SampleMode::Loop => format!("LOOP {}", beats_label(x.beats)),
+        Some(_) => "1-SHOT".to_string(),
+        None => String::new(),
+    };
+    let badge_r = p.text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, &badge, mono(9.5), t.text_dim);
+    let name_w = (badge_r.min.x - sq.max.x - 14.0).max(10.0);
+    let title = match (&info, loading) {
+        (_, true) => "Loading…".to_string(),
+        (Some(x), _) => x.sample.title.clone(),
+        (None, _) => "— drop a sample —".to_string(),
+    };
+    elided_text(
+        p,
+        pos2(sq.max.x + 8.0, r.center().y),
+        Align2::LEFT_CENTER,
+        &title,
+        if info.is_some() { bold(12.0) } else { regular(11.0) },
+        if info.is_some() { t.text } else { t.text_dim.gamma_multiply(0.6) },
+        name_w,
+    );
+    if st.playing {
+        let bar = Rect::from_min_size(pos2(sq.max.x + 2.0, r.max.y - 3.0), vec2((r.max.x - sq.max.x - 4.0) * st.progress.clamp(0.0, 1.0), 2.0));
+        p.rect_filled(bar, 0.0, colour);
+    }
+    if st.armed {
+        // Waiting for the deck's next beat.
+        let pulse = (ui.input(|i| i.time) * 8.0).sin() as f32 * 0.5 + 0.5;
+        p.rect_stroke(r, 3.0, Stroke::new(1.5, colour.gamma_multiply(0.4 + 0.6 * pulse)), egui::StrokeKind::Inside);
+        ui.ctx().request_repaint();
+    }
+    let on = st.playing;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &label));
+    let tip = match &info {
+        Some(x) => format!(
+            "{}: {}. Click plays it (again); Shift+click stops it. Drop a track here to replace it. Right-click: mode, loop length, clear",
+            x.sample.title,
+            if looped {
+                format!("a {}-beat loop ({:.1} bpm), kept on the playing deck's beat", beats_label(x.beats), x.bpm())
+            } else {
+                "a one-shot".into()
+            }
+        ),
+        None => "Drop a track from the library here (or right-click: Load the Library's Selected Track)".into(),
+    };
+    let resp = resp.on_hover_text(tip);
+    resp.context_menu(|ui| {
+        if ui.button("Load the Library's Selected Track").clicked() {
+            match app.decks_view.browser.selected_path() {
+                Some(path) => run(app, "sampler.load", json!({"slot": slot + 1, "path": path})),
+                None => app.ui.status = "Pick a track in the library first".into(),
+            }
+            ui.close();
+        }
+        if let Some(x) = &info {
+            ui.separator();
+            if ui.radio(x.mode == SampleMode::OneShot, "One-Shot").clicked() {
+                run(app, "sampler.mode", json!({"slot": slot + 1, "mode": "oneshot"}));
+                ui.close();
+            }
+            if ui.radio(x.mode == SampleMode::Loop, "Loop (on the deck's beat)").clicked() {
+                run(app, "sampler.mode", json!({"slot": slot + 1, "mode": "loop"}));
+                ui.close();
+            }
+            ui.menu_button("Loop Length", |ui| {
+                for b in SAMPLE_BEATS {
+                    let bpm = b * 60.0 / x.seconds().max(1e-6);
+                    if ui.radio((x.beats - b).abs() < 1e-6, format!("{} beats  ({bpm:.1} bpm)", beats_label(b))).clicked() {
+                        run(app, "sampler.mode", json!({"slot": slot + 1, "mode": "loop", "beats": b}));
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Gain", |ui| {
+                for db in [-12.0f32, -6.0, -3.0, 0.0, 3.0, 6.0] {
+                    if ui.radio((x.gain_db - db).abs() < 0.05, format!("{db:+} dB")).clicked() {
+                        run(app, "sampler.gain", json!({"slot": slot + 1, "db": db}));
+                        ui.close();
+                    }
+                }
+            });
+            ui.separator();
+            if ui.button("Stop").clicked() {
+                run(app, "sampler.stop", json!({"slot": slot + 1}));
+                ui.close();
+            }
+            if ui.button("Clear Pad").clicked() {
+                run(app, "sampler.clear", json!({"slot": slot + 1}));
+                ui.close();
+            }
+        }
+    });
+    if let Some(path) = dropped(ui, r) {
+        run(app, "sampler.load", json!({"slot": slot + 1, "path": path}));
+        return;
+    }
+    // A hit on the press, not the release: pads are played.
+    let pressed = resp.hovered() && ui.input(|i| i.pointer.primary_pressed());
+    if pressed && info.is_some() {
+        if ui.input(|i| i.modifiers.shift) {
+            run(app, "sampler.stop", json!({"slot": slot + 1}));
+        } else {
+            run(app, "sampler.play", json!({"slot": slot + 1}));
+        }
+    }
+}
+
+/// A loop length for a label: whole beats as they are, else to two places.
+fn beats_label(b: f64) -> String {
+    if (b - b.round()).abs() < 1e-6 { format!("{}", b.round()) } else { format!("{b:.2}") }
 }
 
 /// A vertical fader's travel (0 bottom, 1 top) from a drag in `r`, else `None`. Double-click

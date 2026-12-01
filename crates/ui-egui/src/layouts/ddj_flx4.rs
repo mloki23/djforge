@@ -106,7 +106,7 @@ impl PadMode {
 
     /// Whether djforge does something with the pads in this mode.
     pub fn mapped(self) -> bool {
-        matches!(self, PadMode::HotCue | PadMode::BeatJump | PadMode::BeatLoop)
+        matches!(self, PadMode::HotCue | PadMode::BeatJump | PadMode::BeatLoop | PadMode::Sampler)
     }
 
     fn of_note(note: u8) -> Option<PadMode> {
@@ -444,6 +444,15 @@ impl Flx4 {
             self.set_mode(d, mode);
         }
         let dc = ctx.deck(d);
+        // The sampler: Deck 1's pads play slots 1–8, Deck 2's 9–16; SHIFT + pad stops one.
+        if mode == PadMode::Sampler {
+            let slot = d.index() * soundcraft_mix::sampler::PADS + pad + 1;
+            let loaded = ctx.sampler.slots.get(slot - 1).is_some_and(|s| s.load != 0);
+            if down && loaded {
+                out.push(Action::Run(if shift { "sampler.stop" } else { "sampler.play" }, json!({"slot": slot})));
+            }
+            return Some(out);
+        }
         match (mode, shift, down) {
             // The release may come on the SHIFT channel: SHIFT pressed while the pad was held.
             (PadMode::HotCue, _, false) | (PadMode::HotCue, false, true) => out.extend(self.decks.button(d, Button::HotCue(pad), down, ctx)),
@@ -703,6 +712,15 @@ impl Controller for Flx4 {
                         PadMode::BeatLoop => s.loop_on && LOOP_PADS.get(k).zip(dc.loop_beats).is_some_and(|(b, x)| (b - x).abs() < 1e-6),
                         _ => false,
                     };
+                // A sampler pad is lit while its slot holds a sample, blinking while it plays.
+                let on = match mode {
+                    PadMode::Sampler => ctx
+                        .sampler
+                        .slots
+                        .get(d.index() * soundcraft_mix::sampler::PADS + k)
+                        .is_some_and(|x| x.load != 0 && (!(x.playing || x.armed) || blink)),
+                    _ => on,
+                };
                 for shift in [false, true] {
                     led(pad_channel(d, shift), mode.base() + k as u8, on);
                 }
@@ -1117,7 +1135,7 @@ mod tests {
         c.decks[0].loop_beats = Some(4.0);
         assert_eq!(f.input(&on(8, 0x64), &c), vec![cmd("deck.loop", json!({"deck": "a", "action": "exit"}))]);
         assert_eq!(f.input(&on(8, 0x60), &c), vec![cmd("deck.loop", json!({"deck": "a", "beats": 0.25}))]);
-        // Pad FX, sampler, keyboard, key shift: claimed, nothing.
+        // Pad FX, keyboard, key shift: claimed, nothing (the sampler, with its slots empty, too).
         for base in [0x10, 0x30, 0x40, 0x50, 0x70] {
             assert!(f.claims(&on(8, base)) && f.input(&on(8, base), &c).is_empty(), "{base:#x}");
         }
@@ -1129,6 +1147,28 @@ mod tests {
         f.input(&on(1, 0x1B), &c);
         assert_eq!(f.mode(DeckId::A), PadMode::HotCue);
         assert!(!f.claims(&on(8, 0x08)), "only 8 pads a mode");
+    }
+
+    #[test]
+    fn sampler_pads_play_their_slots_shift_stops_and_loaded_pads_light() {
+        let mut f = Flx4::new();
+        let mut c = ctx();
+        c.sampler.slots[2].load = 5;
+        c.sampler.slots[8].load = 6;
+        // Deck 1's third pad: slot 3; Deck 2's first: slot 9; SHIFT stops.
+        assert_eq!(f.input(&on(8, 0x32), &c), vec![cmd("sampler.play", json!({"slot": 3}))]);
+        assert!(f.input(&off(8, 0x32), &c).is_empty());
+        assert_eq!(f.input(&on(10, 0x30), &c), vec![cmd("sampler.play", json!({"slot": 9}))]);
+        assert_eq!(f.input(&on(11, 0x30), &c), vec![cmd("sampler.stop", json!({"slot": 9}))]);
+        assert!(f.input(&on(8, 0x33), &c).is_empty(), "an empty slot: nothing");
+        assert_eq!(f.mode(DeckId::A), PadMode::Sampler);
+        let lit = |f: &mut Flx4, c: &Ctx, note: u8| f.lights(c).iter().any(|l| l.msg == note_on(8, note, true));
+        assert!(lit(&mut f, &c, 0x32), "loaded: lit");
+        assert!(!lit(&mut f, &c, 0x33), "empty: dark");
+        // Playing: it blinks (dark in the off half of the blink).
+        c.sampler.slots[2].playing = true;
+        c.now = 10.75;
+        assert!(!lit(&mut f, &c, 0x32));
     }
 
     fn bytes(msgs: &[MidiMessage]) -> Vec<[u8; 3]> {

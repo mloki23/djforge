@@ -730,7 +730,9 @@ impl AudioState {
                 Cmd::MidiCaptureWhilePlaying(on) => self.capture_playing = on,
                 Cmd::Deck(cmd) => {
                     // A deck that starts stops the arrangement (as `Cmd::Stop` does).
-                    if self.playing && matches!(cmd, DeckCmd::Play(_) | DeckCmd::Cue { down: true, .. }) {
+                    if self.playing
+                        && matches!(cmd, DeckCmd::Play(_) | DeckCmd::Cue { down: true, .. } | DeckCmd::Sampler(soundcraft_mix::SamplerCmd::Play(_)))
+                    {
                         self.mix.live_release_all();
                         self.mix.live_clear();
                         self.playing = false;
@@ -1664,7 +1666,7 @@ impl Player {
     /// A command for the live decks, applied at the next block. Starting a deck (play, or cue
     /// pressed on a stopped one) stops the arrangement; arrangement play stops the decks.
     pub fn deck(&self, cmd: DeckCmd) {
-        if matches!(cmd, DeckCmd::Play(_) | DeckCmd::Cue { down: true, .. }) {
+        if matches!(cmd, DeckCmd::Play(_) | DeckCmd::Cue { down: true, .. } | DeckCmd::Sampler(soundcraft_mix::SamplerCmd::Play(_))) {
             self.shared.playing.store(false, Ordering::Relaxed);
         }
         let _ = self.tx.send(Cmd::Deck(cmd));

@@ -122,11 +122,13 @@ impl SoundApp {
                     return;
                 };
                 let tracks = self.engine.live_rec_tracks();
+                let samples = self.engine.live_rec_samples();
                 let plan = soundcraft_playback::LivePlan {
                     wav: (&wav).into(),
                     log: (&log).into(),
                     started,
                     tracks,
+                    samples,
                     flush: std::time::Duration::from_secs(1),
                 };
                 match p.start_live_recording(plan, self.engine.session().sample_rate.hz()) {
@@ -191,6 +193,9 @@ impl SoundApp {
         let Some(rec) = &self.live_mix.rec else { return };
         for t in self.engine.live_rec_tracks() {
             rec.note_track(t);
+        }
+        for x in self.engine.live_rec_samples() {
+            rec.note_sample(x);
         }
         let trouble = rec.trouble();
         self.engine.live_rec_status(rec.seconds(), rec.lost_ms(), trouble.clone());

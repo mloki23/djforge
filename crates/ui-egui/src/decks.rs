@@ -6,7 +6,7 @@
 
 use crate::SoundApp;
 use soundcraft_engine::DeckRequest;
-use soundcraft_mix::{DeckCmd, HotCueAction};
+use soundcraft_mix::{DeckCmd, HotCueAction, SamplerCmd};
 
 /// A Search entry for the decks: (label, command, parameters; null: the menu's own).
 pub type PaletteEntry = (String, &'static str, serde_json::Value);
@@ -47,7 +47,16 @@ pub fn palette() -> Vec<PaletteEntry> {
         ("Beat FX Channel: Deck B".into(), "deck.fx_channel", json!({"channel": "b"})),
         ("Beat FX Channel: Master".into(), "deck.fx_channel", json!({"channel": "master"})),
         ("Beat FX Level/Depth: 50 %".into(), "deck.fx_depth", json!({"value": 0.5})),
+        ("Sampler: Stop All Pads".into(), "sampler.stop", json!({})),
+        (
+            format!("Sampler Volume: {} dB", soundcraft_mix::sampler::DEFAULT_VOLUME_DB),
+            "sampler.volume",
+            json!({"db": soundcraft_mix::sampler::DEFAULT_VOLUME_DB}),
+        ),
     ];
+    for k in 1..=soundcraft_mix::sampler::SLOTS {
+        v.push((format!("Sampler Pad {k}"), "sampler.play", json!({"slot": k})));
+    }
     for k in soundcraft_mix::FxKind::ALL {
         v.push((format!("Beat FX: {}", k.name()), "deck.fx_select", json!({"effect": k.id()})));
     }
@@ -121,7 +130,13 @@ impl SoundApp {
     /// or records stops it the app's way first: a recording is finalised, half-speed reset and a
     /// transport loop or slot recording cancelled.
     pub(crate) fn deck_request(&mut self, req: DeckRequest) {
-        let starts = matches!(req.0, DeckCmd::Play(_) | DeckCmd::Cue { down: true, .. } | DeckCmd::HotCue { action: HotCueAction::Jump, .. });
+        let starts = matches!(
+            req.0,
+            DeckCmd::Play(_)
+                | DeckCmd::Cue { down: true, .. }
+                | DeckCmd::HotCue { action: HotCueAction::Jump, .. }
+                | DeckCmd::Sampler(SamplerCmd::Play(_))
+        );
         if starts && (self.is_playing() || self.engine.transport.recording) {
             self.stop_play();
         }
@@ -153,6 +168,25 @@ impl SoundApp {
         for (id, deck) in std::mem::take(&mut self.engine.deck_loads) {
             if let Some(p) = &self.player {
                 p.deck_load(id, deck);
+            }
+        }
+        // The sampler: its pads come back once the audio engine is up; loads finished go to it.
+        if !self.decks_view.sampler_restored && self.player.is_some() && self.engine.live_audio {
+            self.decks_view.sampler_restored = true;
+            self.engine.restore_sampler();
+        }
+        for r in self.engine.poll_sampler_loads() {
+            match r {
+                Ok(v) => {
+                    self.ui.status =
+                        format!("Pad {}: loaded {} ({})", v["slot"], v["title"].as_str().unwrap_or(""), crate::decks_view::sample_mode_label(&v))
+                }
+                Err(err) => self.ui.status = format!("Sampler load failed: {err}"),
+            }
+        }
+        for (slot, sample) in std::mem::take(&mut self.engine.sampler.loads) {
+            if let Some(p) = &self.player {
+                p.sample_load(slot, sample);
             }
         }
         if let Some(p) = &self.player {

@@ -54,6 +54,8 @@ pub struct Ctx {
     pub headphone_knob: bool,
     /// The Beat FX, as the decks last reported them.
     pub fx: soundcraft_mix::FxState,
+    /// The sampler, as the decks last reported it.
+    pub sampler: soundcraft_mix::SamplerState,
 }
 
 impl Ctx {
@@ -67,7 +69,7 @@ impl Ctx {
 
     /// The decks as the app last heard from the audio engine.
     pub fn of(app: &SoundApp, now: f64) -> Ctx {
-        let mut ctx = Ctx { now, fx: app.engine.deck_status.fx, ..Ctx::default() };
+        let mut ctx = Ctx { now, fx: app.engine.deck_status.fx, sampler: app.engine.deck_status.sampler, ..Ctx::default() };
         for (i, c) in ctx.decks.iter_mut().enumerate() {
             let state = app.engine.deck_status.decks.get(i).copied().unwrap_or_default();
             let track = app.engine.deck_tracks.get(i).and_then(Option::as_ref);

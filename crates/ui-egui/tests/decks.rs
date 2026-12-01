@@ -70,7 +70,7 @@ fn every_deck_search_entry_runs_on_loaded_decks() {
     let palette = soundcraft_ui_egui::decks::palette();
     for (label, id, params) in &palette {
         let spec = soundcraft_engine::find_command(id).unwrap_or_else(|| panic!("{label}: {id} is not a command"));
-        assert!(spec.id.starts_with("deck.") || spec.id.starts_with("library."), "{label}");
+        assert!(spec.id.starts_with("deck.") || spec.id.starts_with("library.") || spec.id.starts_with("sampler."), "{label}");
         assert!(params.is_null() || params.is_object(), "{label}");
     }
     assert!(palette.iter().filter(|e| e.1 == "deck.jog").all(|e| e.2["mode"] == "search"), "no nudge from Search: it would bend for a moment only");
@@ -82,6 +82,11 @@ fn every_deck_search_entry_runs_on_loaded_decks() {
         app.engine.execute("deck.load", &json!({"path": path, "deck": d, "bpm": 120})).unwrap();
     }
     until(&mut app, |_, s| (0..2).all(|i| s["decks"][i]["track"].is_object() && !s["decks"][i]["loading"].as_bool().unwrap_or(true)));
+    // Every sampler pad holds a sample, so its entry plays it.
+    for slot in 1..=16 {
+        app.engine.execute("sampler.load", &json!({"path": path, "slot": slot})).unwrap();
+    }
+    until(&mut app, |a, _| a.engine.sampler.slots.iter().all(Option::is_some));
     for (label, id, params) in palette.iter().filter(|e| !e.2.is_null()) {
         if let Err(e) = app.run(id, params.clone()) {
             panic!("{label}: {id} {params}: {e}");

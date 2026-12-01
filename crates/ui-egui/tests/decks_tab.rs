@@ -482,3 +482,48 @@ fn the_beat_fx_panel_drives_the_fx_and_f_toggles_them() {
     until(&mut h, "Shift+F: the next effect", |s| s["fx"]["effect"] == "reverb");
     assert!(!h.state().is_playing(), "the arrangement never started");
 }
+
+fn sampler(h: &mut Harness<'_, SoundApp>) -> Value {
+    h.state_mut().engine.execute("sampler.state", &json!({})).unwrap()
+}
+
+#[test]
+fn the_sampler_pads_load_play_and_stop_from_the_decks_tab() {
+    let dir = Scratch::new("sampler");
+    let mut h = harness(&dir.0, 10.0);
+    let horn = wav(&dir.0, "Horn.wav", 1.0, 120.0);
+    assert!(h.query_by_label("Sampler Pad 1").is_none(), "hot cues first");
+    click(&mut h, "Deck A pads: SAMPLER");
+    click(&mut h, "Deck B pads: SAMPLER");
+    assert!(h.query_by_label("Sampler Pad 1").is_some() && h.query_by_label("Sampler Pad 16").is_some(), "A: 1-8, B: 9-16");
+    h.state_mut().run("sampler.load", json!({"slot": 1, "path": horn})).unwrap();
+    let start = std::time::Instant::now();
+    while sampler(&mut h)["slots"][0]["title"] != "Horn" {
+        assert!(start.elapsed() < std::time::Duration::from_secs(8), "never loaded: {}", h.state().ui.status);
+        step(&mut h);
+    }
+    // A press plays it (on the press, as a pad).
+    press(&mut h, "Sampler Pad 1");
+    release(&mut h, "Sampler Pad 1");
+    let start = std::time::Instant::now();
+    loop {
+        step(&mut h);
+        let s = h.state().engine.deck_status.sampler.slots[0];
+        if s.playing {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(8), "never played");
+    }
+    // Shift + press stops it.
+    let c = h.get_by_label("Sampler Pad 1").rect().center();
+    h.event(egui::Event::PointerMoved(c));
+    h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT });
+    step(&mut h);
+    h.event(egui::Event::PointerButton { pos: c, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    let start = std::time::Instant::now();
+    while h.state().engine.deck_status.sampler.slots[0].playing {
+        assert!(start.elapsed() < std::time::Duration::from_secs(8), "never stopped");
+        step(&mut h);
+    }
+    assert!(!h.state().is_playing(), "the arrangement never started");
+}

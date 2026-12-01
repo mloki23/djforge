@@ -385,6 +385,12 @@ impl Sampler {
     pub fn load(&mut self, slot: usize, sample: Option<Box<PreparedSample>>) -> Option<Box<PreparedSample>> {
         let xf = self.xf;
         let Some(s) = self.slots.get_mut(slot) else { return sample };
+        // What it played stops (for the recording too).
+        if s.playing {
+            let load = s.sample.as_ref().map_or(0, |p| p.load);
+            let fade = if s.retired.is_none() { xf as u32 } else { 0 };
+            self.block.push(SampleEvent { slot: slot as u8, load, fade, ..SampleEvent::default() });
+        }
         if s.playing && s.retired.is_none() {
             s.tail = Some(Tail { pos: s.pos, rate: s.rate, left: xf, looped: s.mode == SampleMode::Loop, retired: true });
             s.playing = false;
@@ -709,6 +715,7 @@ mod tests {
         s.apply(SamplerCmd::Play(1));
         s.render(512, None);
         assert!(s.load(1, Some(sample(10, 0.1))).is_none());
+        assert!(s.take_block().events().iter().any(|e| !e.start && e.fade == 96), "the recording hears it stop");
         assert!(s.take_retired().is_none(), "its tail still plays");
         s.render(512, None);
         assert!(s.take_retired().is_some());
