@@ -16,7 +16,7 @@
 //! new.
 
 use soundcraft_mix::DecksBlock;
-use soundcraft_mix::live_log::{LiveTrack, LogEncoder, LogHeader};
+use soundcraft_mix::live_log::{LiveSample, LiveTrack, LogEncoder, LogHeader};
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -43,8 +43,18 @@ pub struct LivePlan {
     pub started: String,
     /// The tracks on the decks as it starts (more come with [`LiveRecording::note_track`]).
     pub tracks: Vec<LiveTrack>,
+    /// The samples on the sampler's slots as it starts (more come with
+    /// [`LiveRecording::note_sample`]).
+    pub samples: Vec<LiveSample>,
     /// How often the WAV's header and the log are brought up to date on disk.
     pub flush: Duration,
+}
+
+/// What the log is told of while recording: a track or a sample loaded.
+#[derive(Debug)]
+enum Note {
+    Track(LiveTrack),
+    Sample(LiveSample),
 }
 
 /// A block of the decks for the writer, with the frames of blocks lost just before it.
@@ -143,7 +153,7 @@ pub struct LiveResult {
 /// [`LiveRecording::finish`] (or dropping it) stops it.
 pub struct LiveRecording {
     shared: Arc<Shared>,
-    notes: Sender<LiveTrack>,
+    notes: Sender<Note>,
     /// Tells the audio thread to let go of its end.
     stop_tx: Option<Box<dyn Fn() + Send>>,
     writer: Option<std::thread::JoinHandle<LiveResult>>,
@@ -172,6 +182,9 @@ impl LiveRecording {
         let mut text = LogEncoder::header(&head);
         for t in &plan.tracks {
             text.push_str(&LogEncoder::track(t));
+        }
+        for x in &plan.samples {
+            text.push_str(&LogEncoder::sample(x));
         }
         log.write_all(text.as_bytes()).and_then(|()| log.flush()).map_err(|e| format!("{}: {e}", plan.log.display()))?;
         let (audio_tx, audio_rx) = rtrb::RingBuffer::new((rate as usize).max(8_000) * LIVE_CHANNELS * RING_SECONDS);
@@ -206,7 +219,12 @@ impl LiveRecording {
 
     /// A track loaded on a deck while recording, for the log.
     pub fn note_track(&self, t: LiveTrack) {
-        let _ = self.notes.send(t);
+        let _ = self.notes.send(Note::Track(t));
+    }
+
+    /// A sample loaded on a sampler slot while recording, for the log.
+    pub fn note_sample(&self, x: LiveSample) {
+        let _ = self.notes.send(Note::Sample(x));
     }
 
     /// Frames recorded so far.
@@ -323,7 +341,7 @@ struct Writer {
     shared: Arc<Shared>,
     audio: rtrb::Consumer<f32>,
     blocks: rtrb::Consumer<LiveBlock>,
-    notes: Receiver<LiveTrack>,
+    notes: Receiver<Note>,
     wav: File,
     log: BufWriter<File>,
     enc: LogEncoder,
@@ -363,8 +381,11 @@ impl Writer {
 
     /// Moves what waits in the rings to the files.
     fn drain(&mut self, text: &mut String, bytes: &mut Vec<u8>, (wav, log): (&Path, &Path)) {
-        while let Ok(t) = self.notes.try_recv() {
-            text.push_str(&LogEncoder::track(&t));
+        while let Ok(n) = self.notes.try_recv() {
+            match n {
+                Note::Track(t) => text.push_str(&LogEncoder::track(&t)),
+                Note::Sample(x) => text.push_str(&LogEncoder::sample(&x)),
+            }
         }
         while let Ok(b) = self.blocks.pop() {
             if b.gap > 0 {

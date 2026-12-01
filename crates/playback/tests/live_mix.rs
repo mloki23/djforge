@@ -59,6 +59,7 @@ fn plan(dir: &Path, flush: Duration) -> LivePlan {
         log: dir.join("Live mix 2026-11-27 1530.djlive.jsonl"),
         started: "2026-11-27 15:30:00".into(),
         tracks: Vec::new(),
+        samples: Vec::new(),
         flush,
     }
 }

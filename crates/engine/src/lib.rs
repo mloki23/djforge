@@ -258,6 +258,8 @@ pub struct Engine {
     pub(crate) hotcue_seq: u64,
     /// Recording the live mix (`decks.record`).
     pub live_rec: cmd::deck_record::LiveRec,
+    /// The decks' sampler (`sampler.*`): what its slots hold and loads under way.
+    pub sampler: cmd::deck_sampler::SamplerSide,
 }
 
 impl Default for Engine {
@@ -314,6 +316,7 @@ impl Engine {
             hotcue_edits: Vec::new(),
             hotcue_seq: 0,
             live_rec: Default::default(),
+            sampler: Default::default(),
         }
     }
 

@@ -31,11 +31,19 @@
 //!   change at a block's start): written when the effect, beats, channel or ON change, and
 //!   for a depth move at most every [`MIX_EVERY_S`] (the last move of a turn too). The first is
 //!   written once they differ from the decks' defaults (Echo, 1 beat, Deck A, depth ½, off).
+//! - `sample` {load, slot, path, title, frames}: a sample a sampler slot (1–16) held, by its
+//!   load (written when the host learns of it, as `track`).
+//! - `hit` {t, slot, load, pos, mode: oneshot|loop, beats, gain, synced}: a slot started at `t`
+//!   from source sample `pos` (gain: the slot's, dB; synced: a loop following a deck's tempo).
+//! - `hit_stop` {t, slot, load, fade}: it stopped, fading out over `fade` frames (0: it ended).
+//! - `sampler` {t, gain}: the sampler volume's gain times the master volume's, as from `t`
+//!   (written at the first block, then on change at most every [`MIX_EVERY_S`]).
 //! - `gap` {t, frames}: blocks lost (the writer fell behind); decks playing then restart after it.
 //! - `end` {t, lost_audio, lost_blocks}: the recording stopped cleanly (a log without it was cut
 //!   short by a crash: everything before its last whole line holds).
 
 use crate::decks::{DECKS, DeckBlock, DeckId, DecksBlock, FxChannel, FxState};
+use crate::sampler::SampleMode;
 use soundcraft_dsp::beat_fx::FxKind;
 use std::fmt::Write as _;
 
@@ -68,6 +76,17 @@ pub struct LiveTrack {
     pub frames: u64,
     /// Source samples of its beats, the first a downbeat (empty without a grid).
     pub beats: Vec<f64>,
+}
+
+/// A sample a sampler slot held while recording (see the `sample` line).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveSample {
+    pub load: u64,
+    /// The slot, 0-based (written 1-based).
+    pub slot: usize,
+    pub path: String,
+    pub title: String,
+    pub frames: u64,
 }
 
 /// The `header` line's facts.
@@ -220,6 +239,10 @@ pub struct LogEncoder {
     fx: Fx,
     fx_t: u64,
     fx_dirty: bool,
+    /// The sampler's gain as the last `sampler` line put it, when, and whether a move waits.
+    sampler: Option<f32>,
+    sampler_t: u64,
+    sampler_dirty: bool,
 }
 
 impl LogEncoder {
@@ -235,7 +258,22 @@ impl LogEncoder {
             fx: Fx::of(&FxState::default()),
             fx_t: 0,
             fx_dirty: false,
+            sampler: None,
+            sampler_t: 0,
+            sampler_dirty: false,
         }
+    }
+
+    /// The `sample` line.
+    pub fn sample(x: &LiveSample) -> String {
+        format!(
+            "{{\"type\":\"sample\",\"load\":{},\"slot\":{},\"path\":{},\"title\":{},\"frames\":{}}}\n",
+            x.load,
+            x.slot + 1,
+            quote(&x.path),
+            quote(&x.title),
+            x.frames
+        )
     }
 
     /// Frames encoded so far.
@@ -444,6 +482,33 @@ impl LogEncoder {
             (self.fx, self.fx_t, self.fx_dirty) = (f, t0, false);
         } else if moved {
             self.fx_dirty = true;
+        }
+        // The sampler: its starts and stops on their samples, its gain as the FX depth.
+        for e in b.sampler.events() {
+            let t = t0.saturating_add(u64::from(e.at));
+            let slot = u32::from(e.slot) + 1;
+            if e.start {
+                let mode = if e.mode == SampleMode::Loop { "loop" } else { "oneshot" };
+                let _ = writeln!(
+                    out,
+                    "{{\"type\":\"hit\",\"t\":{t},\"slot\":{slot},\"load\":{},\"pos\":{},\"mode\":\"{mode}\",\"beats\":{},\"gain\":{},\"synced\":{}}}",
+                    e.load,
+                    num(e.pos),
+                    num(e.beats),
+                    num32(e.gain_db),
+                    e.synced
+                );
+            } else {
+                let _ = writeln!(out, "{{\"type\":\"hit_stop\",\"t\":{t},\"slot\":{slot},\"load\":{},\"fade\":{}}}", e.load, e.fade);
+            }
+        }
+        let g = b.sampler.gain * b.master_gain;
+        let moved = self.sampler.is_none_or(|o| (o - g).abs() > 1e-4 || o.is_finite() != g.is_finite());
+        if self.sampler.is_none() || ((moved || self.sampler_dirty) && t0.saturating_sub(self.sampler_t) >= mix_every) {
+            let _ = writeln!(out, "{{\"type\":\"sampler\",\"t\":{t0},\"gain\":{}}}", num32(g));
+            (self.sampler, self.sampler_t, self.sampler_dirty) = (Some(g), t0, false);
+        } else if moved {
+            self.sampler_dirty = true;
         }
         self.t = t1;
     }
@@ -680,6 +745,37 @@ mod tests {
         assert!(!j.is_empty(), "{log}");
         assert!(j[0].contains("inferred"));
         assert_eq!((field(j[0], "t"), field(j[0], "from"), field(j[0], "to")), (400.0, 2000.0, 1000.0));
+    }
+
+    #[test]
+    fn sampler_hits_and_stops_are_logged_on_their_samples_with_the_volume() {
+        use crate::sampler::{PreparedSample, Sample, SamplerCmd};
+        let mut d = Decks::new(SR as f32, BLOCK);
+        let ch = vec![0.2f32; 1000];
+        let source = Arc::new(SourceAudio::new(AudioBuffer { sample_rate: SR as u32, channels: vec![ch.clone(), ch] }));
+        let x = Box::new(PreparedSample::new(Arc::new(Sample { source, title: "Horn".into(), path: "h.wav".into() })));
+        let load = x.load();
+        d.load_sample(4, Some(x));
+        let mut enc = LogEncoder::new(SR as u32, 96);
+        let mut out = String::new();
+        run(&mut d, &mut enc, 2, &mut out);
+        d.apply(DeckCmd::Sampler(SamplerCmd::Play(4)));
+        run(&mut d, &mut enc, 3, &mut out);
+        let hits = lines(&out, "hit");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            hits[0],
+            format!(
+                "{{\"type\":\"hit\",\"t\":1024,\"slot\":5,\"load\":{load},\"pos\":0,\"mode\":\"oneshot\",\"beats\":4,\"gain\":0,\"synced\":false}}"
+            )
+        );
+        // 1000 frames: it ends 488 frames into the second block it played.
+        let stops = lines(&out, "hit_stop");
+        assert_eq!(stops, [format!("{{\"type\":\"hit_stop\",\"t\":2024,\"slot\":5,\"load\":{load},\"fade\":0}}")]);
+        let vols = lines(&out, "sampler");
+        assert_eq!(vols.len(), 1, "written once, at the start: {vols:?}");
+        let line = LogEncoder::sample(&LiveSample { load, slot: 4, path: "h.wav".into(), title: "Horn".into(), frames: 1000 });
+        assert!(line.contains("\"slot\":5") && line.ends_with('\n'));
     }
 
     #[test]

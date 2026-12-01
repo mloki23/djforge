@@ -78,6 +78,7 @@ pub use live::{
     ColumnPlay, LiveCmd, LivePlaying, LiveQueued, LiveStore, XFADE_S, column_of, pool_needs, pool_player_plays, slot_loops, slot_sources,
 };
 pub use live_in::{LIVE_INBOX, LiveEvent};
+pub use live_log::LiveSample;
 pub use sampler::{PreparedSample, Sample, SampleMode, SamplerBlock, SamplerCmd, SamplerState, SlotState};
 pub use soundcraft_dsp::beat_fx::{self, FxKind};
 use warp::WarpPlayers;

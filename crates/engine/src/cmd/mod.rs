@@ -15,6 +15,7 @@ mod clip_list;
 mod clip_more;
 mod deck_cues;
 pub mod deck_record;
+pub mod deck_sampler;
 pub(crate) mod decks;
 pub(crate) mod dj;
 mod edit;
@@ -182,6 +183,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi_take::specs());
         v.extend(prod::specs());
         v.extend(decks::specs());
+        v.extend(deck_sampler::specs());
         v.extend(deck_record::specs());
         v.extend(live_build::specs());
         v.extend(library::specs());

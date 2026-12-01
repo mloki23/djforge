@@ -16,7 +16,7 @@
 use super::*;
 use crate::{TransportRequest, cmd};
 use serde_json::json;
-use soundcraft_mix::live_log::LiveTrack;
+use soundcraft_mix::live_log::{LiveSample, LiveTrack};
 use std::path::{Path, PathBuf};
 
 /// The live-mix log's extension.
@@ -73,6 +73,8 @@ pub struct LiveRec {
     registry: Option<PathBuf>,
     /// The loads written to the log so far.
     noted: Vec<u64>,
+    /// The sampler loads written to the log so far.
+    noted_samples: Vec<u64>,
     /// The clock the names come from (tests fix it).
     clock: Option<String>,
     /// [`LIVE_STALE_S`], unless a test sets it.
@@ -154,6 +156,21 @@ impl Engine {
                 frames: t.frames() as u64,
                 beats: t.grid.as_ref().map(|g| g.beats().to_vec()).unwrap_or_default(),
             });
+        }
+        out
+    }
+
+    /// The samples on the sampler's slots the recording's log doesn't name yet (at the start:
+    /// all of them), for the host to note in it.
+    pub fn live_rec_samples(&mut self) -> Vec<LiveSample> {
+        let mut out = Vec::new();
+        for (slot, s) in self.sampler.slots.iter().enumerate() {
+            let Some(s) = s else { continue };
+            if self.live_rec.noted_samples.contains(&s.load) {
+                continue;
+            }
+            self.live_rec.noted_samples.push(s.load);
+            out.push(LiveSample { load: s.load, slot, path: s.sample.path.clone(), title: s.sample.title.clone(), frames: s.sample.frames() as u64 });
         }
         out
     }
@@ -289,6 +306,7 @@ fn record(e: &mut Engine, p: &Value) -> Result<Value> {
     let (wav, log) = (wav.to_string_lossy().into_owned(), log.to_string_lossy().into_owned());
     list(e, &wav, &log)?;
     e.live_rec.noted.clear();
+    e.live_rec.noted_samples.clear();
     e.live_rec.then = then;
     e.live_rec.status = LiveRecStatus { recording: true, wav: Some(wav.clone()), log: Some(log.clone()), ..LiveRecStatus::default() };
     e.transport_requests.push(TransportRequest::LiveRecord(LiveRecordRequest::Start { wav: wav.clone(), log: log.clone(), started }));

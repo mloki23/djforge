@@ -46,8 +46,8 @@ pub use midi_in::{CONTROL_PORTS, Control as MidiControl, KEYBOARD_SOURCE, MIDI_S
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
 use soundcraft_midi_io::{MidiClock, MidiMessage, PortId, Subscriber};
 use soundcraft_mix::{
-    ColumnPlay, DeckCmd, DeckId, DecksState, LiveCmd, LiveEvent, MAX_CHANNELS, MixEngine, PlayerStem, PreparedDeck, PreparedInstance, PreparedWarp,
-    StripMeter, WarpPlayer, WarpRoom, itu_stereo_fold, main_channels,
+    ColumnPlay, DeckCmd, DeckId, DecksState, LiveCmd, LiveEvent, MAX_CHANNELS, MixEngine, PlayerStem, PreparedDeck, PreparedInstance, PreparedSample,
+    PreparedWarp, StripMeter, WarpPlayer, WarpRoom, itu_stereo_fold, main_channels,
 };
 use soundcraft_model::{MAX_LIVE_COLUMNS, Session, SourceId, TrackId};
 use soundcraft_time::{Range, Samples};
@@ -122,6 +122,9 @@ enum Cmd {
     /// A track for a deck, prepared off the audio thread; the one it replaces comes back to be
     /// dropped on the UI thread.
     DeckLoad(DeckId, Box<PreparedDeck>),
+    /// A sample for a sampler slot (0-based; `None` clears it), prepared off the audio thread;
+    /// the one it replaces comes back to be dropped on the UI thread.
+    SampleLoad(usize, Option<Box<PreparedSample>>),
     /// Start recording the live mix into this tap, or (`None`) stop (see [`live_rec`]).
     LiveRec(Option<live_rec::LiveTap>),
 }
@@ -430,6 +433,8 @@ struct AudioState {
     capture_backlog: Option<rtrb::Producer<Captured>>,
     /// A replaced deck the full `decks` channel refused, sent again on the next callback.
     deck_backlog: Option<Box<PreparedDeck>>,
+    /// A replaced sample the full `samples` channel refused, sent again on the next callback.
+    sample_backlog: Option<Box<PreparedSample>>,
     /// The live mix being recorded: each block rendered goes to it (see [`live_rec`]).
     live_rec: Option<live_rec::LiveTap>,
     /// Where the decks' headphone output plays on the device (fitted to its channels).
@@ -481,6 +486,8 @@ struct Bin {
     captures: SyncSender<rtrb::Producer<Captured>>,
     /// Replaced decks (their tracks, stretchers and buffers). Bounded: sending never allocates.
     decks: SyncSender<Box<PreparedDeck>>,
+    /// Replaced sampler samples. Bounded: sending never allocates.
+    samples: SyncSender<Box<PreparedSample>>,
 }
 
 /// The UI-thread ends of a [`Bin`].
@@ -492,10 +499,13 @@ struct BinRx {
     subs: Receiver<Subscriber>,
     captures: Receiver<rtrb::Producer<Captured>>,
     decks: Receiver<Box<PreparedDeck>>,
+    samples: Receiver<Box<PreparedSample>>,
 }
 
 /// Replaced MIDI queues in flight back to the UI thread.
 const SUBS: usize = 8;
+/// Replaced samples in flight back to the UI thread (every slot's, and their retired ones).
+const SAMPLES: usize = 2 * soundcraft_mix::sampler::SLOTS;
 
 fn bin() -> (Bin, BinRx) {
     let (ptx, prx) = channel();
@@ -505,9 +515,10 @@ fn bin() -> (Bin, BinRx) {
     let (stx, srx) = sync_channel(SUBS);
     let (ctx, crx) = sync_channel(SUBS);
     let (dtx, drx) = sync_channel(SUBS);
+    let (sptx, sprx) = sync_channel(SAMPLES);
     (
-        Bin { plugins: ptx, warps: wtx, batches: btx, rooms: rtx, subs: stx, captures: ctx, decks: dtx },
-        BinRx { plugins: prx, warps: wrx, batches: brx, rooms: rrx, subs: srx, captures: crx, decks: drx },
+        Bin { plugins: ptx, warps: wtx, batches: btx, rooms: rtx, subs: stx, captures: ctx, decks: dtx, samples: sptx },
+        BinRx { plugins: prx, warps: wrx, batches: brx, rooms: rrx, subs: srx, captures: crx, decks: drx, samples: sprx },
     )
 }
 
@@ -588,6 +599,7 @@ impl AudioState {
             capture_pass: 0,
             capture_backlog: None,
             deck_backlog: None,
+            sample_backlog: None,
             live_rec: None,
             phones_route: HeadphoneRoute::None,
             pending_phones: vec![vec![0.0; BLOCK]; 2],
@@ -630,6 +642,13 @@ impl AudioState {
                         };
                         for d in decks.into_iter().flatten() {
                             self.return_deck(d);
+                        }
+                        let samples: [Option<Box<PreparedSample>>; 2 * soundcraft_mix::sampler::SLOTS] = {
+                            let mut it = old.drain_samples();
+                            std::array::from_fn(|_| it.next())
+                        };
+                        for x in samples.into_iter().flatten() {
+                            self.return_sample(x);
                         }
                     }
                     // Place the previous batch first, so the engine's inbox is empty to adopt into
@@ -724,6 +743,11 @@ impl AudioState {
                 // The tap let go of is only an end of the rings: the writer still holds the other
                 // (it waits for this before it lets go), so nothing is freed here.
                 Cmd::LiveRec(tap) => self.live_rec = tap,
+                Cmd::SampleLoad(slot, sample) => {
+                    if let Some(old) = self.mix.sample_load(slot, sample) {
+                        self.return_sample(old);
+                    }
+                }
                 Cmd::DeckLoad(id, deck) => {
                     if let Some(old) = self.mix.deck_load(id, deck) {
                         self.return_deck(old);
@@ -909,6 +933,27 @@ impl AudioState {
         }
     }
 
+    /// Sends a replaced sample back to be dropped on the UI thread, as [`Self::return_deck`].
+    fn return_sample(&mut self, sample: Box<PreparedSample>) {
+        self.flush_samples();
+        match self.garbage.samples.try_send(sample) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(sample)) => {
+                if self.sample_backlog.is_none() {
+                    self.sample_backlog = Some(sample);
+                }
+            }
+        }
+    }
+
+    fn flush_samples(&mut self) {
+        if let Some(x) = self.sample_backlog.take()
+            && let Err(TrySendError::Full(x)) = self.garbage.samples.try_send(x)
+        {
+            self.sample_backlog = Some(x);
+        }
+    }
+
     fn flush_decks(&mut self) {
         if let Some(d) = self.deck_backlog.take()
             && let Err(TrySendError::Full(d)) = self.garbage.decks.try_send(d)
@@ -930,6 +975,12 @@ impl AudioState {
             && let Some(d) = self.mix.take_retired_deck()
         {
             self.return_deck(d);
+        }
+        self.flush_samples();
+        if self.sample_backlog.is_none()
+            && let Some(x) = self.mix.take_retired_sample()
+        {
+            self.return_sample(x);
         }
         let w = self.mix.take_retired_warps();
         if !w.is_empty() {
@@ -1239,6 +1290,7 @@ impl Side {
         self.garbage.subs.try_iter().for_each(drop);
         self.garbage.captures.try_iter().for_each(drop);
         self.garbage.decks.try_iter().for_each(drop);
+        self.garbage.samples.try_iter().for_each(drop);
         if let Some(rx) = &self.old_sessions {
             rx.try_iter().for_each(drop);
         }
@@ -1622,6 +1674,12 @@ impl Player {
     /// stopped at its first downbeat; the deck it replaces is dropped here, later.
     pub fn deck_load(&self, id: DeckId, deck: Box<PreparedDeck>) {
         let _ = self.tx.send(Cmd::DeckLoad(id, deck));
+    }
+
+    /// Puts a sample prepared off the audio thread on sampler slot `slot` (0-based; `None`
+    /// clears it); the one it replaces is dropped here, later.
+    pub fn sample_load(&self, slot: usize, sample: Option<Box<PreparedSample>>) {
+        let _ = self.tx.send(Cmd::SampleLoad(slot, sample));
     }
 
     /// Starts recording the live mix as `plan` says (both files made new, never over existing
