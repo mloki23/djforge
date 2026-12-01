@@ -16,6 +16,13 @@
 //! - **Automation:** each deck track's DJ Channel insert (slot b: trim, the isolator EQ, the
 //!   filter, the fader's gain and the crossfader's times the master volume), from the log's mixer
 //!   moves, thinned.
+//! - **Beat FX:** each channel the Beat FX were on gets a Beat FX insert (`beat_fx`, the decks'
+//!   own effects): a deck track in slot c, after its DJ Channel, with the crossfader's gain
+//!   moved from the DJ Channel to the Beat FX's `xfade` so the effect sits between the fader and
+//!   the crossfader as on the mixer; the master track in slot a, before its Maximizer. Its lanes:
+//!   `on` (on while the FX were on that channel), `effect`, `beats` (steps) and `depth`. It times
+//!   itself by the arrangement's tempo map and bars (the master deck's), and its tails ring on
+//!   after `on` goes off as they did live.
 //! - **Transitions:** each stretch both decks were heard is a transition (`Session.dj.transitions`)
 //!   from the deck that played first: its entry bar, the hit bar where the incoming deck's low EQ
 //!   came up past the outgoing one's (else halfway), and its end; marked edited, so a recipe
@@ -32,7 +39,7 @@ use super::deck_record::{finish_files, log_head};
 use super::*;
 use crate::cmd;
 use serde_json::json;
-use soundcraft_model::{AutoParam, ChannelFormat, Insert, NudgeSource, TrackKind, Transition, TransitionStyle, WarpMap};
+use soundcraft_model::{AutoParam, ChannelFormat, Insert, NudgeSource, TrackId, TrackKind, Transition, TransitionStyle, WarpMap};
 use soundcraft_time::{SampleRate, TICKS_PER_QUARTER, TempoMap};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,6 +47,11 @@ use std::path::{Path, PathBuf};
 const CMD: &str = "decks.build_arrangement";
 /// The insert slot (b) of the DJ Channel on each deck track: slot a stays free for a recipe's EQ.
 pub const DJ_SLOT: u8 = 1;
+/// The insert slot (c) of a deck track's Beat FX, after its DJ Channel.
+pub const FX_SLOT: u8 = 2;
+/// The insert slot (a) of the master's Beat FX, before its Maximizer.
+pub const MASTER_FX_SLOT: u8 = 0;
+const FX_PLUGIN: &str = "beat_fx";
 const DJ_PLUGIN: &str = "dj_channel";
 const MAXIMIZER: &str = "maximizer";
 /// A tempo change smaller than this (bpm) is not one.
@@ -53,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Build Arrangement from Live Mix",
         [],
         None,
-        "{log?: path of a .djlive.jsonl (default: the last recording), replace?: bool (the open session has unsaved changes: replace it anyway; the app asks to save first)} — builds the live mix into a new session, \"Live mix YYYY-MM-DD HHMM\", in place of the open one: Deck A and Deck B tracks whose clips are what each deck played (beat-locked to the played path where the track has a grid; one clip per loop pass), a tempo map from the master deck, DJ Channel automation (trim, EQ, filter, fader, crossfader) on each deck, a transition for each handover, and the recorded master as a muted reference track that lines up with them. A recording cut short by a crash is finished first (as decks.recover_recording). Refuses a session with unsaved changes unless `replace`. Returns {name, tracks, clips, tempo, lanes, transitions, lead_seconds, warnings}",
+        "{log?: path of a .djlive.jsonl (default: the last recording), replace?: bool (the open session has unsaved changes: replace it anyway; the app asks to save first)} — builds the live mix into a new session, \"Live mix YYYY-MM-DD HHMM\", in place of the open one: Deck A and Deck B tracks whose clips are what each deck played (beat-locked to the played path where the track has a grid; one clip per loop pass), a tempo map from the master deck, DJ Channel automation (trim, EQ, filter, fader, crossfader) on each deck, a Beat FX insert with its on/effect/beats/depth automation on each channel the Beat FX were on (a deck after its DJ Channel, the crossfader after it; the master before its limiter), a transition for each handover, and the recorded master as a muted reference track that lines up with them. A recording cut short by a crash is finished first (as decks.recover_recording). Refuses a session with unsaved changes unless `replace`. Returns {name, tracks, clips, tempo, lanes, fx: {tracks}, transitions, lead_seconds, warnings}",
         always,
         build
     )]
@@ -68,6 +80,18 @@ struct Mix {
     filter: f64,
     fader: f64,
     xfade: f64,
+}
+
+/// An `fx` line: the Beat FX as from `t`.
+#[derive(Debug, Clone, Copy)]
+struct FxLine {
+    t: i64,
+    effect: usize,
+    beats: f64,
+    /// 0 Deck A, 1 Deck B, 2 the master.
+    channel: usize,
+    depth: f64,
+    on: bool,
 }
 
 /// A deck line: (t, bpm, master).
@@ -132,6 +156,7 @@ struct Log {
     segments: [Vec<Segment>; 2],
     mix: [Vec<Mix>; 2],
     decks: [Vec<DeckLine>; 2],
+    fx: Vec<FxLine>,
 }
 
 fn deck_of(v: &Value) -> Option<usize> {
@@ -180,6 +205,20 @@ fn parse(text: &str, log_path: &Path) -> std::result::Result<Log, String> {
                 }
             }
             "end" => log.end = t_of(&v).unwrap_or(last_t),
+            "fx" => {
+                if let Some(t) = t_of(&v) {
+                    let effect = v.get("effect").and_then(Value::as_str).and_then(soundcraft_mix::FxKind::parse).unwrap_or_default();
+                    let channel = v.get("channel").and_then(Value::as_str).and_then(soundcraft_mix::FxChannel::parse).unwrap_or_default();
+                    log.fx.push(FxLine {
+                        t,
+                        effect: effect.index(),
+                        beats: f(&v, "beats").unwrap_or(1.0),
+                        channel: channel.index(),
+                        depth: f(&v, "depth").unwrap_or(0.5).clamp(0.0, 1.0),
+                        on: v.get("on").and_then(Value::as_bool).unwrap_or(false),
+                    });
+                }
+            }
             _ => {}
         }
         let (Some(d), Some(t)) = (deck_of(&v), t_of(&v)) else { continue };
@@ -432,6 +471,24 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
         Some(m) => m,
         None => s.add_track(TrackKind::Master, ChannelFormat::Stereo, None),
     };
+    // The Beat FX: an insert on each channel they were on (the master's before its Maximizer).
+    let fx_used: [bool; 3] = [0, 1, 2].map(|c| log.fx.iter().any(|l| l.on && l.channel == c));
+    let fx_info = super::clap::plugin_info(FX_PLUGIN).ok_or_else(|| bad(CMD, "the Beat FX plugin is missing"))?;
+    let fx_insert = || {
+        let mut ins = Insert::new(fx_info.id);
+        for pi in fx_info.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
+        ins
+    };
+    let fx_slots: [(TrackId, u8); 3] = [(decks[0], FX_SLOT), (decks[1], FX_SLOT), (master, MASTER_FX_SLOT)];
+    for ((track, slot), used) in fx_slots.iter().zip(fx_used) {
+        if let (true, Some(t)) = (used, s.track_mut(*track))
+            && let Some(x) = t.mixer.inserts.get_mut(usize::from(*slot))
+        {
+            *x = Some(fx_insert());
+        }
+    }
     if let Some(max) = super::clap::plugin_info(MAXIMIZER) {
         let mut ins = Insert::new(max.id);
         for pi in max.params {
@@ -554,7 +611,9 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
         let s = e.session_mut();
         let Some(t) = s.track_mut(track) else { continue };
         for (param, tol, value) in params {
-            let lane = t.lane_mut(&AutoParam::Plugin { slot: DJ_SLOT, param: param.to_string() });
+            // With a Beat FX on the deck, the crossfader comes after it (its `xfade`).
+            let slot = if param == "xfade" && fx_used.get(d).copied().unwrap_or(false) { FX_SLOT } else { DJ_SLOT };
+            let lane = t.lane_mut(&AutoParam::Plugin { slot, param: param.to_string() });
             for m in moves {
                 let v = value(m);
                 let v = match param {
@@ -572,6 +631,49 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
             }
             lanes.push(json!({"deck": if d == 0 { "a" } else { "b" }, "param": param, "points": lane.points.len()}));
         }
+    }
+    let mut fx_tracks = Vec::new();
+    for (c, ((track, slot), used)) in fx_slots.iter().zip(fx_used).enumerate() {
+        if !used {
+            continue;
+        }
+        let Some(t) = e.session_mut().track_mut(*track) else { continue };
+        let name = t.name.clone();
+        fx_tracks.push(name.clone());
+        type Of = fn(&FxLine, usize) -> f32;
+        let discrete: [(&str, f32, Of); 3] = [
+            ("on", 0.0, |l, c| if l.on && l.channel == c { 1.0 } else { 0.0 }),
+            ("effect", 0.0, |l, _| l.effect as f32),
+            ("beats", 4.0, |l, _| soundcraft_dsp::plugins::beat_fx::beats_choice(l.beats) as f32),
+        ];
+        for (param, default, of) in discrete {
+            // Steps: the old value up to the frame before each change.
+            let lane = t.lane_mut(&AutoParam::Plugin { slot: *slot, param: param.to_string() });
+            lane.set_point(0, default);
+            let mut prev = default;
+            for l in &log.fx {
+                let v = of(l, c);
+                if v != prev {
+                    lane.set_point(l.t + lead - 1, prev);
+                    lane.set_point(l.t + lead, v);
+                    prev = v;
+                }
+            }
+            lanes.push(json!({"fx": name, "param": param, "points": lane.points.len()}));
+        }
+        let lane = t.lane_mut(&AutoParam::Plugin { slot: *slot, param: "depth".to_string() });
+        lane.set_point(0, soundcraft_dsp::beat_fx::DEFAULT_DEPTH);
+        let mut prev: (i64, f64) = (0, f64::from(soundcraft_dsp::beat_fx::DEFAULT_DEPTH));
+        for l in &log.fx {
+            // A move after a steady spell starts where it began.
+            if l.t + lead - prev.0 > 1_024 {
+                lane.set_point(l.t + lead - 1, prev.1 as f32);
+            }
+            lane.set_point(l.t + lead, l.depth as f32);
+            prev = (l.t + lead, l.depth);
+        }
+        lane.thin(0.002);
+        lanes.push(json!({"fx": name, "param": "depth", "points": lane.points.len()}));
     }
 
     // Transitions: each stretch both decks were heard.
@@ -638,6 +740,7 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
         "clips": {"a": clip_counts.first(), "b": clip_counts.get(1), "reference": reference_clip},
         "tempo": {"start_bpm": b0, "changes": changes},
         "lanes": lanes,
+        "fx": {"tracks": fx_tracks},
         "transitions": transitions,
         "lead_seconds": lead as f64 / rate,
         "lead": lead,

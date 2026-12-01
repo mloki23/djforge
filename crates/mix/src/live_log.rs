@@ -27,11 +27,16 @@
 //! - `deck` {t, deck, bpm, synced, master, key_lock, loop: [in, out] | null}: on change (the bpm
 //!   when it moves more than [`BPM_TOLERANCE`]).
 //! - `latency` {t, frames}: how far the WAV lags `t` (on change).
+//! - `fx` {t, effect, beats, channel: a|b|master, depth, on}: the Beat FX, as from `t` (they
+//!   change at a block's start): written when the effect, beats, channel or ON change, and
+//!   for a depth move at most every [`MIX_EVERY_S`] (the last move of a turn too). The first is
+//!   written once they differ from the decks' defaults (Echo, 1 beat, Deck A, depth ½, off).
 //! - `gap` {t, frames}: blocks lost (the writer fell behind); decks playing then restart after it.
 //! - `end` {t, lost_audio, lost_blocks}: the recording stopped cleanly (a log without it was cut
 //!   short by a crash: everything before its last whole line holds).
 
-use crate::decks::{DECKS, DeckBlock, DeckId, DecksBlock};
+use crate::decks::{DECKS, DeckBlock, DeckId, DecksBlock, FxChannel, FxState};
+use soundcraft_dsp::beat_fx::FxKind;
 use std::fmt::Write as _;
 
 /// The log format's version.
@@ -146,6 +151,39 @@ struct DeckFlags {
     lp: Option<(f64, f64)>,
 }
 
+/// The Beat FX settings an `fx` line holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Fx {
+    effect: FxKind,
+    beats: f64,
+    channel: FxChannel,
+    depth: f32,
+    on: bool,
+}
+
+impl Fx {
+    fn of(f: &FxState) -> Fx {
+        Fx { effect: f.effect, beats: f.beats, channel: f.channel, depth: f.depth, on: f.on }
+    }
+
+    /// Whether the effect, beats, channel or ON differ (not the depth).
+    fn switched(&self, o: &Fx) -> bool {
+        self.effect != o.effect || (self.beats - o.beats).abs() > 1e-9 || self.channel != o.channel || self.on != o.on
+    }
+
+    fn line(&self, t: u64, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "{{\"type\":\"fx\",\"t\":{t},\"effect\":\"{}\",\"beats\":{},\"channel\":\"{}\",\"depth\":{},\"on\":{}}}",
+            self.effect.id(),
+            num(self.beats),
+            self.channel.id(),
+            num32(self.depth),
+            self.on
+        );
+    }
+}
+
 /// One deck's trace in the encoder.
 #[derive(Debug, Clone, Copy, Default)]
 struct Trace {
@@ -177,12 +215,27 @@ pub struct LogEncoder {
     decks: [Trace; DECKS],
     latency: Option<u32>,
     lost_jumps: u64,
+    /// The Beat FX as the last `fx` line put them (the defaults before one), when it was written,
+    /// and whether a depth move waits for its turn.
+    fx: Fx,
+    fx_t: u64,
+    fx_dirty: bool,
 }
 
 impl LogEncoder {
     /// An encoder for a recording at `rate` whose jumps crossfade over `xfade` frames.
     pub fn new(rate: u32, xfade: u32) -> LogEncoder {
-        LogEncoder { rate: f64::from(rate.max(1)), xfade, t: 0, decks: [Trace::default(); DECKS], latency: None, lost_jumps: 0 }
+        LogEncoder {
+            rate: f64::from(rate.max(1)),
+            xfade,
+            t: 0,
+            decks: [Trace::default(); DECKS],
+            latency: None,
+            lost_jumps: 0,
+            fx: Fx::of(&FxState::default()),
+            fx_t: 0,
+            fx_dirty: false,
+        }
     }
 
     /// Frames encoded so far.
@@ -382,6 +435,16 @@ impl LogEncoder {
                 Some(_) => {}
             }
         }
+        // The Beat FX: a switch at once, a depth move at most every MIX_EVERY_S.
+        let f = Fx::of(&b.fx);
+        let switched = f.switched(&self.fx);
+        let moved = (f.depth - self.fx.depth).abs() > 1e-4 || !(f.depth.is_finite() == self.fx.depth.is_finite());
+        if switched || ((moved || self.fx_dirty) && t0.saturating_sub(self.fx_t) >= mix_every) {
+            f.line(t0, out);
+            (self.fx, self.fx_t, self.fx_dirty) = (f, t0, false);
+        } else if moved {
+            self.fx_dirty = true;
+        }
         self.t = t1;
     }
 }
@@ -450,6 +513,38 @@ mod tests {
             d.render(&mut main, BLOCK);
             enc.block(d.block(), log);
         }
+    }
+
+    #[test]
+    fn beat_fx_changes_are_logged_and_a_depth_turn_is_thinned() {
+        use crate::decks::{FxChannel, FxCmd};
+        let mut d = Decks::new(SR as f32, BLOCK);
+        let mut enc = LogEncoder::new(48_000, 96);
+        let mut out = String::new();
+        let mut main = vec![vec![0.0f32; BLOCK]; 2];
+        let mut step = |d: &mut Decks, enc: &mut LogEncoder, out: &mut String| {
+            d.render(&mut main, 128);
+            enc.block(d.block(), out);
+        };
+        step(&mut d, &mut enc, &mut out);
+        assert!(!out.contains("\"fx\""), "the defaults: no line");
+        d.apply(DeckCmd::Fx(FxCmd::Select(crate::FxKind::Roll)));
+        d.apply(DeckCmd::Fx(FxCmd::Beats(0.5)));
+        d.apply(DeckCmd::Fx(FxCmd::Channel(FxChannel::Master)));
+        d.apply(DeckCmd::Fx(FxCmd::On(true)));
+        step(&mut d, &mut enc, &mut out);
+        // A knob turned over 40 blocks of 128 frames (107 ms): a line at most every 10 ms, and the last.
+        for k in 0..40 {
+            d.apply(DeckCmd::Fx(FxCmd::Depth(0.5 + k as f32 * 0.01)));
+            step(&mut d, &mut enc, &mut out);
+        }
+        for _ in 0..5 {
+            step(&mut d, &mut enc, &mut out);
+        }
+        let lines: Vec<&str> = out.lines().filter(|l| l.contains("\"fx\"")).collect();
+        assert_eq!(lines[0], "{\"type\":\"fx\",\"t\":128,\"effect\":\"roll\",\"beats\":0.5,\"channel\":\"master\",\"depth\":0.5,\"on\":true}");
+        assert!(lines.len() > 5 && lines.len() < 20, "{}", lines.len());
+        assert!(lines.last().unwrap().contains("\"depth\":0.89"), "the turn's end: {:?}", lines.last());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! The built-in plugins and their registry.
 
+pub mod beat_fx;
 pub mod dj_channel;
 pub mod drums;
 pub mod dynamics;
@@ -25,6 +26,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &dynamics::MAX_INFO,
     &strip::STRIP_INFO,
     &dj_channel::DJ_CHANNEL_INFO,
+    &beat_fx::BEAT_FX_INFO,
     &reverb::ROOM_INFO,
     &reverb::PLATE_INFO,
     &modulation::DELAY_INFO,
@@ -58,6 +60,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "maximizer" => Box::new(dynamics::Maximizer::new()),
         "channel_strip" => Box::new(strip::ChannelStrip::new()),
         "dj_channel" => Box::new(dj_channel::DjChannel::new()),
+        "beat_fx" => Box::new(beat_fx::BeatFxPlugin::new()),
         "room_reverb" => Box::new(reverb::Reverb::room()),
         "plate_reverb" => Box::new(reverb::Reverb::plate()),
         "mod_delay" => Box::new(modulation::ModDelay::new()),

@@ -394,3 +394,108 @@ fn a_name_taken_meanwhile_records_under_the_next_free_one() {
     assert_eq!(lines(&done.log)[0]["wav"], "Live mix 2026-11-27 1530 (2).wav");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_set_with_an_echo_throw_and_a_roll_builds_into_beat_fx_automation_that_sounds_like_the_recording() {
+    use soundcraft_mix::{FxChannel, FxCmd, FxKind};
+    let dir = folder("fx");
+    let mut r = rig();
+    let ta = click_file(&dir, "a.wav", 128.0, 2_000.0, 30.0);
+    let pa = Box::new(PreparedDeck::new(Arc::clone(&ta), SR as f32));
+    let la = pa.load();
+    r.deck_load(DeckId::A, pa);
+    r.callback();
+    let mut p = plan(&dir, Duration::from_millis(200));
+    p.tracks = vec![live_track(&ta, la, DeckId::A)];
+    let mut rec = r.start_live(p).unwrap();
+    let cb = |s: f64| (s * SR / 256.0) as usize;
+    let fx = |c: FxCmd| DeckCmd::Fx(c);
+    let script: Vec<(usize, Vec<DeckCmd>)> = vec![
+        (cb(0.2), vec![DeckCmd::Play(DeckId::A)]),
+        // The echo throw: on, the fader pulled, off; the tail rings out.
+        (cb(2.0), vec![fx(FxCmd::Select(FxKind::Echo)), fx(FxCmd::Beats(0.5)), fx(FxCmd::Depth(0.8)), fx(FxCmd::On(true))]),
+        (cb(2.5), vec![DeckCmd::Fader { deck: DeckId::A, value: 0.0, curve: None }]),
+        (cb(3.0), vec![fx(FxCmd::On(false))]),
+        (cb(5.0), vec![DeckCmd::Fader { deck: DeckId::A, value: 1.0, curve: None }]),
+        // A roll on the master.
+        (
+            cb(7.0),
+            vec![
+                fx(FxCmd::Channel(FxChannel::Master)),
+                fx(FxCmd::Select(FxKind::Roll)),
+                fx(FxCmd::Beats(0.75)),
+                fx(FxCmd::Depth(1.0)),
+                fx(FxCmd::On(true)),
+            ],
+        ),
+        (cb(9.0), vec![fx(FxCmd::On(false))]),
+    ];
+    let total = cb(12.0);
+    for k in 0..total {
+        for (at, cmds) in &script {
+            if *at == k {
+                for c in cmds {
+                    r.deck(*c);
+                }
+            }
+        }
+        r.callback();
+    }
+    rec.request_stop();
+    r.callback();
+    let done = rec.finish();
+    assert_eq!(done.error, None);
+    let log = lines(&done.log);
+    let fxl = of_type(&log, "fx");
+    assert!(fxl.iter().any(|l| l["effect"] == "echo" && l["on"] == true && l["channel"] == "a"), "{fxl:?}");
+    assert!(fxl.iter().any(|l| l["effect"] == "roll" && l["on"] == true && l["channel"] == "master" && l["beats"] == 0.75), "{fxl:?}");
+
+    let mut e = soundcraft_engine::Engine::default();
+    let report = e.execute("decks.build_arrangement", &serde_json::json!({"log": done.log})).unwrap();
+    let s = e.session();
+    let a = s.track_by_name("Deck A").unwrap();
+    assert_eq!(report["fx"]["tracks"].as_array().map(Vec::len), Some(2), "{report}");
+    assert_eq!(a.mixer.inserts[2].as_ref().unwrap().plugin, "beat_fx");
+    let m = s.master().unwrap();
+    assert_eq!(m.mixer.inserts[0].as_ref().unwrap().plugin, "beat_fx", "the master's before its limiter");
+    assert_eq!(m.mixer.inserts[1].as_ref().unwrap().plugin, "maximizer");
+    let lead = report["lead"].as_i64().unwrap();
+    let at = |x: f64| (x * SR) as i64 + lead;
+    let lane =
+        |t: &soundcraft_model::Track, slot: u8, param: &str| t.lane(&soundcraft_model::AutoParam::Plugin { slot, param: param.into() }).cloned();
+    let on_a = lane(a, 2, "on").unwrap();
+    assert!(on_a.value_at(at(1.9), 0.0) < 0.5 && on_a.value_at(at(2.1), 0.0) > 0.5 && on_a.value_at(at(3.1), 1.0) < 0.5);
+    assert!(lane(a, 1, "xfade").is_none(), "the crossfader moved after the Beat FX");
+    assert!(lane(a, 2, "xfade").is_some());
+    let on_m = lane(m, 0, "on").unwrap();
+    assert!(on_m.value_at(at(6.9), 0.0) < 0.5 && on_m.value_at(at(8.0), 0.0) > 0.5 && on_m.value_at(at(9.1), 1.0) < 0.5);
+    assert_eq!(lane(m, 0, "effect").unwrap().value_at(at(8.0), 0.0), 6.0, "Roll");
+    assert_eq!(lane(m, 0, "beats").unwrap().value_at(at(8.0), 0.0), 3.0, "3/4");
+
+    // Offline, the effects sound as they did: the echo's tail with the fader down, the roll.
+    let latency = report["latency"].as_i64().unwrap();
+    let wavd = wav(&done.wav);
+    let render = soundcraft_mix::render_range(s, soundcraft_time::Range::new(0, lead + (total * 256) as i64), 256);
+    let mut lags = Vec::new();
+    for (from, to) in [(1.0, 2.0), (2.6, 4.5), (7.1, 9.0), (9.6, 11.5)] {
+        let (t0, t1) = ((from * SR) as usize, (to * SR) as usize);
+        let heard = &wavd[0][t0 + latency as usize..t1 + latency as usize];
+        let arr = &render[0][t0 + lead as usize..t1 + lead as usize];
+        assert!(heard.iter().any(|v| v.abs() > 0.02), "{from} s: something to hear");
+        let (lag, corr) = best_lag(heard, arr, 20);
+        lags.push((from, lag, corr));
+        assert!(lag.abs() <= 12 && corr > 0.7, "{from} to {to} s: lag {lag} ms, correlation {corr:.3}");
+    }
+    // The roll was heard (and rendered): a click every 3/4 beat (35 ms × 10), not every beat.
+    let (r0, r1) = ((7.3 * SR) as usize, (8.9 * SR) as usize);
+    let onsets = |x: &[f32]| {
+        let loud: Vec<bool> = x.chunks(480).map(|c| c.iter().any(|v| v.abs() > 0.05)).collect();
+        (1..loud.len()).filter(|&i| loud[i] && !loud[i - 1]).collect::<Vec<usize>>()
+    };
+    for x in [&wavd[0][r0 + latency as usize..r1 + latency as usize], &render[0][r0 + lead as usize..r1 + lead as usize]] {
+        let o = onsets(x);
+        assert!(o.len() >= 3 && o.windows(2).all(|w| (w[1] as i64 - w[0] as i64 - 35).abs() <= 1), "rolled at 3/4: {o:?}");
+    }
+    eprintln!("Beat FX: render vs recording (from s, lag ms, envelope correlation): {lags:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
