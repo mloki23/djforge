@@ -636,3 +636,62 @@ fn headphone_commands_queue_the_mix_level_and_master_cue_and_decks_state_reports
     e.headphone_output = Some("outputs 3-4".into());
     assert_eq!(run(&mut e, "decks.state", json!({}))["headphones"]["output"], "outputs 3-4");
 }
+
+#[test]
+fn beat_fx_commands_queue_their_controls_and_refuse_bad_values() {
+    use soundcraft_mix::{FxChannel, FxCmd, FxKind};
+    let mut e = engine();
+    run(&mut e, "deck.fx_select", json!({"effect": "spiral"}));
+    run(&mut e, "deck.fx_select", json!({"step": "prev"}));
+    run(&mut e, "deck.fx_beat", json!({"beats": "3/4"}));
+    run(&mut e, "deck.fx_beat", json!({"beats": 16}));
+    run(&mut e, "deck.fx_beat", json!({"step": "next"}));
+    run(&mut e, "deck.fx_channel", json!({"channel": "master"}));
+    run(&mut e, "deck.fx_channel", json!({"step": "next"}));
+    run(&mut e, "deck.fx_depth", json!({"value": 0.8}));
+    run(&mut e, "deck.fx_on", json!({}));
+    run(&mut e, "deck.fx_on", json!({"on": false}));
+    assert_eq!(
+        deck_cmds(&mut e),
+        vec![
+            DeckCmd::Fx(FxCmd::Select(FxKind::Spiral)),
+            DeckCmd::Fx(FxCmd::Step(-1)),
+            DeckCmd::Fx(FxCmd::Beats(0.75)),
+            DeckCmd::Fx(FxCmd::Beats(16.0)),
+            DeckCmd::Fx(FxCmd::BeatStep(1)),
+            DeckCmd::Fx(FxCmd::Channel(FxChannel::Master)),
+            DeckCmd::Fx(FxCmd::ChannelStep),
+            DeckCmd::Fx(FxCmd::Depth(0.8)),
+            DeckCmd::Fx(FxCmd::Toggle),
+            DeckCmd::Fx(FxCmd::On(false)),
+        ]
+    );
+    for (cmd, p, why) in [
+        ("deck.fx_select", json!({"effect": "wah"}), "`effect` must be one of echo"),
+        ("deck.fx_select", json!({}), "give one of"),
+        ("deck.fx_select", json!({"effect": "echo", "step": 1}), "give one of"),
+        ("deck.fx_beat", json!({"beats": 3}), "`beats` must be"),
+        ("deck.fx_beat", json!({"beats": "1/0"}), "`beats` must be"),
+        ("deck.fx_beat", json!({"step": 0}), "`step` must be"),
+        ("deck.fx_channel", json!({"channel": "c"}), "`channel` must be"),
+        ("deck.fx_depth", json!({"value": 1.5}), "`value` must be"),
+        ("deck.fx_on", json!({"on": "yes"}), "`on` must be"),
+    ] {
+        let m = err(&mut e, cmd, p.clone());
+        assert!(m.contains(why), "{cmd} {p}: {m}");
+    }
+    assert!(deck_cmds(&mut e).is_empty());
+    // decks.state reports the unit as the audio engine published it.
+    e.deck_status.fx =
+        soundcraft_mix::FxState { effect: FxKind::Roll, beats: 0.5, channel: FxChannel::B, depth: 0.7, on: true, bpm: 128.0, ringing: false };
+    let st = run(&mut e, "decks.state", json!({}));
+    let fx = &st["fx"];
+    assert_eq!(
+        (fx["effect"].as_str(), fx["beat_label"].as_str(), fx["channel"].as_str(), fx["on"].as_bool()),
+        (Some("roll"), Some("1/2"), Some("b"), Some(true))
+    );
+    assert_eq!((fx["bpm"].as_f64(), fx["tail"].as_bool()), (Some(128.0), Some(false)));
+    // Without the app's audio engine they are refused.
+    let mut off = Engine::default();
+    assert!(off.execute("deck.fx_on", &json!({})).is_err());
+}

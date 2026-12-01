@@ -12,8 +12,8 @@ use super::*;
 use crate::{DeckRequest, TransportRequest, cmd};
 use serde_json::json;
 use soundcraft_mix::{
-    BeatGrid, DeckCmd, DeckId, DeckTrack, EqBand, FaderCurve, HOT_CUES, HotCueAction, JogMode, LoopAction, PITCH_RANGES, PreparedDeck, XfadeCurve,
-    XfadeSide,
+    BeatGrid, DeckCmd, DeckId, DeckTrack, EqBand, FaderCurve, FxChannel, FxCmd, FxKind, HOT_CUES, HotCueAction, JogMode, LoopAction, PITCH_RANGES,
+    PreparedDeck, XfadeCurve, XfadeSide, beat_fx,
 };
 use soundcraft_model::SourceAudio;
 use std::sync::Arc;
@@ -136,11 +136,56 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "deck.master_volume", "Deck Master Volume", [], None, "{db: -60..=0} — the decks' master volume, into the Maximizer at -1 dBTP and the master bus", always, |e, p| mixer(e, p, "deck.master_volume")),
         cmd!(noundo "deck.quantise", "Deck Quantise", [], None, "{on: bool} — quantise for cues, hot cues and loops (on by default)", always, |e, p| mixer(e, p, "deck.quantise")),
         cmd!(
+            noundo "deck.fx_select",
+            "Beat FX Select",
+            [],
+            None,
+            "{effect?: echo|reverb|delay|flanger|phaser|filter|roll|trans|spiral|noise, step?: next|prev|±n} — FX SELECT: the Beat FX's effect (one of `effect` or `step`; `step` wraps). While FX is on the old effect ramps out (a tail rings on) and the new one in. The beat length moves to the nearest the effect offers. Reported as `fx.effect` in decks.state",
+            always,
+            |e, p| fx(e, p, "deck.fx_select")
+        ),
+        cmd!(
+            noundo "deck.fx_beat",
+            "Beat FX Beat",
+            [],
+            None,
+            "{beats?: 1/8|1/4|1/2|3/4|1|2|4|8|16 (a number, or \"1/8\" \"3/4\"…), step?: next|prev|±n} — BEAT ◀ ▶: the beat length (the delay, LFO period, slice or chop; Reverb's decay; Noise's rise). Snapped to the nearest the effect offers (Echo, Delay, Roll 1/8–4; Spiral, Trans 1/8–1; Reverb, Flanger, Phaser, Filter 1/4–16; Noise 1–16); `step` is held at the ends. Reported as `fx.beats`",
+            always,
+            |e, p| fx(e, p, "deck.fx_beat")
+        ),
+        cmd!(
+            noundo "deck.fx_channel",
+            "Beat FX Channel",
+            [],
+            None,
+            "{channel?: a|b|master, step?: next} — CH SELECT: the channel the Beat FX are on. A deck's FX are post-fader, before the crossfader; the master's after the crossfader and master volume, before the limiter. FX ON moves with it; a tail on the old channel rings on there. Reported as `fx.channel`",
+            always,
+            |e, p| fx(e, p, "deck.fx_channel")
+        ),
+        cmd!(
+            noundo "deck.fx_depth",
+            "Beat FX Level/Depth",
+            [],
+            None,
+            "{value: 0..=1} — LEVEL/DEPTH: Echo, Delay, Reverb, Spiral: the wet level; Flanger, Phaser, Roll: wet/dry; Filter: sweep range and resonance; Trans: how deep the chop cuts; Noise: its cutoff and level. Smoothed. Reported as `fx.depth`",
+            always,
+            |e, p| fx(e, p, "deck.fx_depth")
+        ),
+        cmd!(
+            noundo "deck.fx_on",
+            "Beat FX On/Off",
+            [],
+            None,
+            "{on?: bool (default: toggles)} — FX ON/OFF on the selected channel (a 10 ms ramp). After OFF Echo, Delay, Reverb and Spiral ring out; the others return the dry. Reported as `fx.on` (and `fx.ringing` while a tail rings with FX off)",
+            always,
+            |e, p| fx(e, p, "deck.fx_on")
+        ),
+        cmd!(
             query "decks.state",
             "Decks State",
             [],
             None,
-            "{} — per deck: its track (title, artist, path, key, bpm, grid, length, sections), playing, previewing, position (seconds and samples), bpm now, rate, pitch and range (percent), master tempo, synced, master, phase error (beats and ms), cue, hot cues, loop and levels, plus its mixer channel; and the crossfader, master volume, master level and quantise; and `headphones` {mix, level_db, master_cue, level: the headphone output's peaks (L, R), output: where the headphones play (e.g. \"outputs 3-4\", \"split\"), or null with no headphone output}, as the audio engine last reported",
+            "{} — per deck: its track (title, artist, path, key, bpm, grid, length, sections), playing, previewing, position (seconds and samples), bpm now, rate, pitch and range (percent), master tempo, synced, master, phase error (beats and ms), cue, hot cues, loop and levels, plus its mixer channel; and the crossfader, master volume, master level and quantise; and `headphones` {mix, level_db, master_cue, level: the headphone output's peaks (L, R), output: where the headphones play (e.g. \"outputs 3-4\", \"split\"), or null with no headphone output}; and `fx` (the Beat FX) {effect, name, beats, beat_label, beats_offered, channel: a|b|master, depth, on, bpm (the tempo it follows), ringing (a tail rings with FX off), tail (the effect rings after OFF)}, as the audio engine last reported",
             always,
             state
         ),
@@ -384,6 +429,89 @@ fn mixer(e: &mut Engine, p: &Value, cmd: &str) -> Result<Value> {
         _ => return Err(bad(cmd, "not a deck mixer command")),
     };
     Ok(send(e, c))
+}
+
+/// A step: `next` (+1), `prev` (−1) or a whole number (±1..=16).
+fn step_param(cmd: &str, p: &Value) -> Result<Option<i64>> {
+    match p.get("step") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s == "next" => Ok(Some(1)),
+        Some(Value::String(s)) if s == "prev" || s == "previous" => Ok(Some(-1)),
+        Some(v) => {
+            v.as_i64().filter(|n| *n != 0 && n.abs() <= 16).map(Some).ok_or_else(|| bad(cmd, "`step` must be next, prev or a whole number ±1..=16"))
+        }
+    }
+}
+
+/// A beat length: a number or a fraction ("1/8", "3/4").
+fn beats_param(cmd: &str, p: &Value) -> Result<Option<f64>> {
+    let err = || bad(cmd, "`beats` must be 1/8, 1/4, 1/2, 3/4, 1, 2, 4, 8 or 16");
+    let v = match p.get("beats") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) => match s.split_once('/') {
+            Some((a, b)) => {
+                let (a, b) = (a.trim().parse::<f64>().map_err(|_| err())?, b.trim().parse::<f64>().map_err(|_| err())?);
+                if b == 0.0 {
+                    return Err(err());
+                }
+                a / b
+            }
+            None => s.trim().parse::<f64>().map_err(|_| err())?,
+        },
+        Some(v) => v.as_f64().ok_or_else(err)?,
+    };
+    if beat_fx::BEATS.iter().any(|b| (b - v).abs() < 1e-9) { Ok(Some(v)) } else { Err(err()) }
+}
+
+/// The Beat FX commands.
+fn fx(e: &mut Engine, p: &Value, cmd: &str) -> Result<Value> {
+    need_audio(e, cmd)?;
+    let one_of = |a: bool, b: bool, what: &str| if a == b { Err(bad(cmd, format!("give one of {what}"))) } else { Ok(()) };
+    let c = match cmd {
+        "deck.fx_select" => {
+            let effect = match str_param(p, "effect") {
+                None => None,
+                Some(s) => Some(FxKind::parse(s).ok_or_else(|| {
+                    bad(cmd, format!("`effect` must be one of {}", FxKind::ALL.iter().map(|k| k.id()).collect::<Vec<_>>().join(", ")))
+                })?),
+            };
+            let step = step_param(cmd, p)?;
+            one_of(effect.is_some(), step.is_some(), "`effect` or `step`")?;
+            match (effect, step) {
+                (Some(k), _) => FxCmd::Select(k),
+                (None, n) => FxCmd::Step(n.unwrap_or(1)),
+            }
+        }
+        "deck.fx_beat" => {
+            let beats = beats_param(cmd, p)?;
+            let step = step_param(cmd, p)?;
+            one_of(beats.is_some(), step.is_some(), "`beats` or `step`")?;
+            match (beats, step) {
+                (Some(b), _) => FxCmd::Beats(b),
+                (None, n) => FxCmd::BeatStep(n.unwrap_or(1)),
+            }
+        }
+        "deck.fx_channel" => {
+            let channel = match str_param(p, "channel") {
+                None => None,
+                Some(s) => Some(FxChannel::parse(s).ok_or_else(|| bad(cmd, "`channel` must be a, b or master"))?),
+            };
+            let step = match str_param(p, "step") {
+                None => false,
+                Some("next") => true,
+                Some(_) => return Err(bad(cmd, "`step` must be next")),
+            };
+            one_of(channel.is_some(), step, "`channel` or `step`")?;
+            channel.map_or(FxCmd::ChannelStep, FxCmd::Channel)
+        }
+        "deck.fx_depth" => FxCmd::Depth(need_num(cmd, p, "value", 0.0..=1.0)? as f32),
+        "deck.fx_on" => match p.get("on") {
+            None | Some(Value::Null) => FxCmd::Toggle,
+            _ => FxCmd::On(bool_param(cmd, p, "on", None)?),
+        },
+        _ => return Err(bad(cmd, "not a Beat FX command")),
+    };
+    Ok(send(e, DeckCmd::Fx(c)))
 }
 
 // ---- loading -------------------------------------------------------------------------------
@@ -749,7 +877,12 @@ fn state(e: &mut Engine, _: &Value) -> Result<Value> {
             })
         })
         .collect();
+    let f = st.fx;
+    let fx = json!({"effect": f.effect.id(), "name": f.effect.name(), "beats": f.beats, "beat_label": beat_fx::beat_label(f.beats),
+        "beats_offered": f.effect.beats(), "channel": f.channel.id(), "depth": f.depth, "on": f.on, "bpm": f.bpm, "ringing": f.ringing,
+        "tail": f.effect.tail()});
     Ok(json!({"audio": e.live_audio, "decks": decks, "xfader": st.xfader, "xfader_curve": st.xfader_curve.id(), "master_db": st.master_db,
         "master_level": st.master_level, "quantise": st.quantise, "arrangement_playing": e.transport.playing,
-        "headphones": {"mix": st.headphone_mix, "level_db": st.headphone_db, "master_cue": st.master_cue, "level": st.cue_level, "output": e.headphone_output}}))
+        "headphones": {"mix": st.headphone_mix, "level_db": st.headphone_db, "master_cue": st.master_cue, "level": st.cue_level, "output": e.headphone_output},
+        "fx": fx}))
 }

@@ -69,14 +69,15 @@ mod live_in;
 pub mod live_log;
 mod warp;
 pub use decks::{
-    BLOCK_JUMPS, BeatGrid, DeckBlock, DeckCmd, DeckId, DeckJump, DeckState, DeckTrack, Decks, DecksBlock, DecksState, HEADPHONE_DB,
-    HEADPHONE_DEFAULT_DB, HOT_CUES, HotCueAction, JogMode, LoopAction, PITCH_RANGES, PreparedDeck, Section, headphone_gains,
+    BLOCK_JUMPS, BeatGrid, DeckBlock, DeckCmd, DeckId, DeckJump, DeckState, DeckTrack, Decks, DecksBlock, DecksState, FxChannel, FxCmd, FxState,
+    HEADPHONE_DB, HEADPHONE_DEFAULT_DB, HOT_CUES, HotCueAction, JogMode, LoopAction, PITCH_RANGES, PreparedDeck, Section, headphone_gains,
 };
 pub use dj_strip::{EqBand, FaderCurve, XfadeCurve, XfadeSide};
 pub use live::{
     ColumnPlay, LiveCmd, LivePlaying, LiveQueued, LiveStore, XFADE_S, column_of, pool_needs, pool_player_plays, slot_loops, slot_sources,
 };
 pub use live_in::{LIVE_INBOX, LiveEvent};
+pub use soundcraft_dsp::beat_fx::{self, FxKind};
 use warp::WarpPlayers;
 pub use warp::{PlayerStem, PreparedWarp, SOURCE_PLAYER, WarpPlayer, WarpRoom, played_sources};
 

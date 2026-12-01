@@ -64,11 +64,24 @@
 //! Maximizer at −1 dBTP, so nothing can blast the headphones. Cue settings never touch the
 //! master.
 //!
+//! **Beat FX.** One effects unit, as a DJ mixer's ([`soundcraft_dsp::beat_fx`]): an effect, its
+//! beat length, LEVEL/DEPTH, ON/OFF and the channel it is on ([`FxChannel`]). There are three
+//! units, one a channel, all set alike; ON goes to the routed one, so a channel change leaves
+//! the old channel's tail ringing where it was. A deck's unit is post-fader, before the
+//! crossfader (Pioneer's insert point: with an echo on, pulling the fader leaves the echo
+//! ringing; the crossfader still cuts it). The master's is on the master bus after the
+//! crossfader and the master volume, before the decks' limiter. The FX follow the routed deck's
+//! tempo and beat (its grid at the playhead); the master's follow the sync master, else the
+//! deck playing (the louder of two), else Deck A. A deck's FX are heard in the headphones too:
+//! the cue bus gets what the effect adds to the deck as the master hears it (with the fader up,
+//! exactly the effected channel). The decks keep rendering while a tail rings.
+//!
 //! Nothing here allocates, locks or frees on the audio thread: the heads' buffers and
 //! stretchers come with the [`PreparedDeck`], and one taken off a deck goes back to the host to
 //! be dropped ([`Decks::load`], [`Decks::take_retired`], [`Decks::drain`]).
 
 use crate::dj_strip::{DjStrip, EqBand, FaderCurve, XfadeCurve, XfadeSide};
+use soundcraft_dsp::beat_fx::{BeatFx, DEFAULT_DEPTH, FxKind};
 use soundcraft_dsp::{Plugin, db_to_gain};
 use soundcraft_model::SourceAudio;
 use soundcraft_stretch::{Quality, Stretcher};
@@ -666,6 +679,111 @@ pub enum LoopAction {
     Reloop,
 }
 
+/// The channel the Beat FX are on (CH SELECT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FxChannel {
+    #[default]
+    A,
+    B,
+    Master,
+}
+
+impl FxChannel {
+    pub const ALL: [FxChannel; 3] = [FxChannel::A, FxChannel::B, FxChannel::Master];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            FxChannel::A => "a",
+            FxChannel::B => "b",
+            FxChannel::Master => "master",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<FxChannel> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "a" => Some(FxChannel::A),
+            "b" => Some(FxChannel::B),
+            "master" | "m" => Some(FxChannel::Master),
+            _ => None,
+        }
+    }
+
+    /// Its unit: 0 Deck A, 1 Deck B, 2 the master.
+    pub fn index(self) -> usize {
+        match self {
+            FxChannel::A => 0,
+            FxChannel::B => 1,
+            FxChannel::Master => 2,
+        }
+    }
+
+    /// The next channel, A → B → Master → A.
+    pub fn next(self) -> FxChannel {
+        match self {
+            FxChannel::A => FxChannel::B,
+            FxChannel::B => FxChannel::Master,
+            FxChannel::Master => FxChannel::A,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn from_index(i: u64) -> FxChannel {
+        match i {
+            1 => FxChannel::B,
+            2 => FxChannel::Master,
+            _ => FxChannel::A,
+        }
+    }
+}
+
+/// A Beat FX control (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FxCmd {
+    Select(FxKind),
+    /// FX SELECT: `n` effects on (−1: the one before), wrapping.
+    Step(i64),
+    /// The beat length (snapped to one the effect offers).
+    Beats(f64),
+    /// BEAT ◀ ▶: `n` lengths longer (−1: shorter), held at the ends.
+    BeatStep(i64),
+    Channel(FxChannel),
+    /// The next channel (A → B → Master).
+    ChannelStep,
+    /// LEVEL/DEPTH 0..=1.
+    Depth(f32),
+    On(bool),
+    /// FX ON/OFF pressed: toggles (on the audio thread, so presses never get lost).
+    Toggle,
+}
+
+/// The Beat FX's settings, as published (and recorded: [`DecksBlock::fx`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FxState {
+    pub effect: FxKind,
+    pub beats: f64,
+    pub channel: FxChannel,
+    pub depth: f32,
+    pub on: bool,
+    /// The tempo the routed unit follows (bpm).
+    pub bpm: f64,
+    /// A tail rings with nothing on (on any channel).
+    pub ringing: bool,
+}
+
+impl Default for FxState {
+    fn default() -> FxState {
+        FxState {
+            effect: FxKind::Echo,
+            beats: 1.0,
+            channel: FxChannel::A,
+            depth: DEFAULT_DEPTH,
+            on: false,
+            bpm: soundcraft_dsp::beat_fx::DEFAULT_BPM,
+            ringing: false,
+        }
+    }
+}
+
 /// A command for the decks (applied at the start of the next block).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DeckCmd {
@@ -771,6 +889,8 @@ pub enum DeckCmd {
     Quantise(bool),
     /// Pauses both decks (the arrangement started).
     StopAll,
+    /// A Beat FX control.
+    Fx(FxCmd),
 }
 
 /// What a deck plays, as published for the UI.
@@ -831,6 +951,8 @@ pub struct DecksState {
     pub master_cue: bool,
     /// Headphone output peaks (L, R) after its limiter, of the last block.
     pub cue_level: [f32; 2],
+    /// The Beat FX.
+    pub fx: FxState,
 }
 
 /// Jumps a [`DeckBlock`] holds; more in one block are counted in [`DeckBlock::lost_jumps`].
@@ -900,12 +1022,14 @@ pub struct DecksBlock {
     /// How far the decks' master output lags what they render (frames): their limiters'
     /// lookahead plus the master track's inserts'.
     pub latency: u32,
+    /// The Beat FX as the block ended.
+    pub fx: FxState,
 }
 
 /// Words per deck in a [`DecksState`]'s encoding.
 const DECK_WORDS: usize = 28;
 /// Words in a [`DecksState`]'s encoding (for lock-free publishing).
-pub const STATE_WORDS: usize = DECKS * DECK_WORDS + 9;
+pub const STATE_WORDS: usize = DECKS * DECK_WORDS + 13;
 
 fn opt(v: Option<f64>) -> u64 {
     v.unwrap_or(f64::NAN).to_bits()
@@ -979,6 +1103,11 @@ impl DecksState {
         for v in [f32w(self.headphone_mix), f32w(self.headphone_db), f32w(self.cue_level[0]), f32w(self.cue_level[1])] {
             put(v);
         }
+        let fx = &self.fx;
+        let flags = fx.effect.index() as u64 | (fx.channel.index() as u64) << 8 | u64::from(fx.on) << 16 | u64::from(fx.ringing) << 17;
+        for v in [flags, fx.beats.to_bits(), f32w(fx.depth), fx.bpm.to_bits()] {
+            put(v);
+        }
         w
     }
 
@@ -1038,6 +1167,16 @@ impl DecksState {
         out.headphone_mix = wf32(get());
         out.headphone_db = wf32(get());
         out.cue_level = [wf32(get()), wf32(get())];
+        let flags = get();
+        out.fx = FxState {
+            effect: FxKind::from_index(usize::try_from(flags & 0xFF).unwrap_or(0)).unwrap_or_default(),
+            channel: FxChannel::from_index((flags >> 8) & 0xFF),
+            on: flags & (1 << 16) != 0,
+            ringing: flags & (1 << 17) != 0,
+            beats: f64::from_bits(get()),
+            depth: wf32(get()),
+            bpm: f64::from_bits(get()),
+        };
         out
     }
 }
@@ -1859,6 +1998,12 @@ pub struct Decks {
     cue_level: [f32; 2],
     /// What the decks did over the last block rendered ([`Decks::block`]).
     block: DecksBlock,
+    /// The Beat FX units: Deck A's, Deck B's, the master's ([`FxChannel::index`]), and the one
+    /// ON goes to.
+    fx: [BeatFx; 3],
+    fx_channel: FxChannel,
+    /// A deck's channel before its FX, for the cue bus.
+    fx_pre: Vec<Vec<f32>>,
 }
 
 /// The headphone mix's gains (cue, master) for mix `mix` (0 cue only .. 1 master only, equal
@@ -1986,6 +2131,9 @@ impl Decks {
             phones_idle: usize::MAX,
             cue_level: [0.0; 2],
             block: DecksBlock::default(),
+            fx: [BeatFx::new(sr, max_block), BeatFx::new(sr, max_block), BeatFx::new(sr, max_block)],
+            fx_channel: FxChannel::A,
+            fx_pre: buf(),
         }
     }
 
@@ -2041,9 +2189,14 @@ impl Decks {
         self.update(0);
     }
 
-    /// True while a deck plays or its sound rings out.
+    /// True while a deck plays or its sound rings out (a Beat FX tail too).
     pub fn awake(&self) -> bool {
-        self.quiet > 0 || self.decks.iter().any(Deck::sounding)
+        self.quiet > 0 || self.live()
+    }
+
+    /// Something sounds now: a deck, or the Beat FX (on, or a tail ringing).
+    fn live(&self) -> bool {
+        self.decks.iter().any(Deck::sounding) || self.fx.iter().any(BeatFx::active)
     }
 
     /// True while a deck plays.
@@ -2292,6 +2445,96 @@ impl Decks {
                     d.pause(xf);
                 }
             }
+            DeckCmd::Fx(c) => self.fx_apply(c),
+        }
+    }
+
+    /// The unit ON goes to.
+    fn routed(&mut self) -> Option<&mut BeatFx> {
+        self.fx.get_mut(self.fx_channel.index())
+    }
+
+    /// A Beat FX control: the effect, beat and depth go to every unit (so a channel change keeps
+    /// them), ON to the routed one.
+    fn fx_apply(&mut self, c: FxCmd) {
+        let (kind, beats) = self.fx.first().map_or((FxKind::Echo, 1.0), |u| (u.kind(), u.beats()));
+        match c {
+            FxCmd::Select(k) => self.fx.iter_mut().for_each(|u| u.set_kind(k)),
+            FxCmd::Step(n) => self.fx.iter_mut().for_each(|u| u.set_kind(kind.step(n))),
+            FxCmd::Beats(b) => self.fx.iter_mut().for_each(|u| u.set_beats(b)),
+            FxCmd::BeatStep(n) => self.fx.iter_mut().for_each(|u| u.set_beats(kind.step_beats(beats, n))),
+            FxCmd::Depth(d) => self.fx.iter_mut().for_each(|u| u.set_depth(d)),
+            FxCmd::On(on) => {
+                if let Some(u) = self.routed() {
+                    u.set_on(on);
+                }
+            }
+            FxCmd::Toggle => {
+                if let Some(u) = self.routed() {
+                    let on = u.on();
+                    u.set_on(!on);
+                }
+            }
+            FxCmd::Channel(ch) => self.fx_route(ch),
+            FxCmd::ChannelStep => self.fx_route(self.fx_channel.next()),
+        }
+    }
+
+    /// Moves ON to channel `ch`: the old one goes off (its tail rings on where it was).
+    fn fx_route(&mut self, ch: FxChannel) {
+        if ch == self.fx_channel {
+            return;
+        }
+        let on = self.routed().is_some_and(|u| u.on());
+        if let Some(u) = self.routed() {
+            u.set_on(false);
+        }
+        self.fx_channel = ch;
+        if let Some(u) = self.routed() {
+            u.set_on(on);
+        }
+    }
+
+    /// Deck `k`'s tempo now (bpm, 0 without a grid) and its beat at the playhead.
+    fn deck_tempo(&self, k: usize) -> (f64, Option<f64>) {
+        let Some(d) = self.decks.get(k) else { return (0.0, None) };
+        let p = d.pos();
+        match d.grid() {
+            Some(g) => (60.0 * self.sr / g.period_at(p).max(1.0) * d.rate_now(), Some(g.beat_at(p))),
+            None => (0.0, None),
+        }
+    }
+
+    /// The tempo the master's FX follow: the sync master's, else the deck playing (the louder
+    /// of two, by fader and crossfader), else Deck A's (else B's).
+    fn master_tempo(&self, gains: (f32, f32)) -> (f64, Option<f64>) {
+        let (a, b) = (self.deck_tempo(0), self.deck_tempo(1));
+        if let Some(k) = self.decks.iter().position(|d| d.master) {
+            return if k == 0 { a } else { b };
+        }
+        let heard = |k: usize| self.strips.get(k).map_or(0.0, |s| s.fader_gain() * s.side.pick(gains));
+        let playing = |k: usize| self.decks.get(k).is_some_and(|d| d.playing);
+        match (playing(0), playing(1)) {
+            (true, false) => a,
+            (false, true) => b,
+            (true, true) if heard(1) > heard(0) => b,
+            (true, true) => a,
+            (false, false) if a.1.is_some() => a,
+            (false, false) => b,
+        }
+    }
+
+    /// The Beat FX as published.
+    fn fx_state(&self) -> FxState {
+        let Some(u) = self.fx.get(self.fx_channel.index()) else { return FxState::default() };
+        FxState {
+            effect: u.kind(),
+            beats: u.beats(),
+            channel: self.fx_channel,
+            depth: u.depth(),
+            on: u.on(),
+            bpm: u.bpm(),
+            ringing: self.fx.iter().any(BeatFx::ringing),
         }
     }
 
@@ -2419,16 +2662,43 @@ impl Decks {
         for c in self.mix.iter_mut() {
             c.iter_mut().take(n).for_each(|x| *x = 0.0);
         }
-        for (k, ((deck, strip), buf)) in self.decks.iter_mut().zip(self.strips.iter_mut()).zip(self.bufs.iter_mut()).enumerate() {
+        let tempos = [self.deck_tempo(0), self.deck_tempo(1), self.master_tempo(gains)];
+        for (u, (bpm, beat)) in self.fx.iter_mut().zip(tempos) {
+            u.set_tempo(bpm, beat);
+        }
+        let [fx_a, fx_b, fx_m] = &mut self.fx;
+        for (k, (((deck, strip), buf), unit)) in
+            self.decks.iter_mut().zip(self.strips.iter_mut()).zip(self.bufs.iter_mut()).zip([fx_a, fx_b]).enumerate()
+        {
             for c in buf.iter_mut() {
                 c.iter_mut().take(n).for_each(|x| *x = 0.0);
             }
             deck.render(buf, n, xf);
             strip.process_pre(buf, n);
-            if self.phones_on && strip.headphone_cue {
+            let cued = self.phones_on && strip.headphone_cue;
+            if cued {
                 add_into(&mut self.cue, buf, n);
             }
             strip.apply_fader(buf, n);
+            // The Beat FX, post-fader; the cue bus hears what they add.
+            if unit.active() {
+                if cued {
+                    for (p, b) in self.fx_pre.iter_mut().zip(buf.iter()) {
+                        for (x, y) in p.iter_mut().zip(b.iter()).take(n) {
+                            *x = -*y;
+                        }
+                    }
+                }
+                unit.process(buf, n);
+                if cued {
+                    for (p, b) in self.fx_pre.iter_mut().zip(buf.iter()) {
+                        for (x, y) in p.iter_mut().zip(b.iter()).take(n) {
+                            *x += *y;
+                        }
+                    }
+                    add_into(&mut self.cue, &self.fx_pre, n);
+                }
+            }
             let peaks: [f32; 2] = [0, 1].map(|c| buf.get(c).map_or(0.0, |b| b.iter().take(n).fold(0.0f32, |m, v| m.max(v.abs()))));
             if let Some(l) = self.levels.get_mut(k) {
                 *l = peaks;
@@ -2446,6 +2716,8 @@ impl Decks {
             }
         }
         self.g_master = gm;
+        // The master's Beat FX, before the limiter.
+        fx_m.process(&mut self.mix, n);
         if let Some(l) = self.limiter.as_mut() {
             l.process(&mut self.mix, n);
         }
@@ -2456,7 +2728,7 @@ impl Decks {
             add_into(main, &self.mix, n);
         }
         self.block_end(n);
-        if self.decks.iter().any(Deck::sounding) {
+        if self.live() {
             self.quiet = (QUIET_S * self.sr) as usize;
         } else {
             self.quiet = self.quiet.saturating_sub(n);
@@ -2489,6 +2761,7 @@ impl Decks {
         self.block.frames = u32::try_from(n).unwrap_or(u32::MAX);
         self.block.master_gain = db_to_gain(self.master_db);
         self.block.latency = u32::try_from(self.cue_delay.delay).unwrap_or(u32::MAX);
+        self.block.fx = self.fx_state();
         for ((b, d), s) in self.block.decks.iter_mut().zip(self.decks.iter_mut()).zip(self.strips.iter()) {
             let st = d.state(sr);
             b.load = st.load;
@@ -2529,7 +2802,7 @@ impl Decks {
     /// output, until its delay has played out; then it is reset and the output passes untouched.
     pub fn limit_output(&mut self, main: &mut [Vec<f32>], frames: usize, arrangement: bool) {
         let n = frames.min(self.max_block);
-        let (awake, sounding) = (self.awake(), self.decks.iter().any(Deck::sounding));
+        let (awake, sounding) = (self.awake(), self.live());
         let Some(l) = self.out_limiter.as_mut().filter(|_| n > 0) else { return };
         if !arrangement && awake {
             let stereo = main.len().min(2);
@@ -2647,6 +2920,7 @@ impl Decks {
             headphone_db: self.hp_db,
             master_cue: self.master_cue,
             cue_level: self.cue_level,
+            fx: self.fx_state(),
             ..DecksState::default()
         };
         for (k, o) in out.decks.iter_mut().enumerate() {
@@ -2670,11 +2944,14 @@ impl Decks {
     #[doc(hidden)]
     pub fn storage(&self) -> Vec<(usize, usize)> {
         let mut v = Vec::new();
-        for b in self.bufs.iter().chain([&self.mix, &self.cue, &self.phones]) {
+        for b in self.bufs.iter().chain([&self.mix, &self.cue, &self.phones, &self.fx_pre]) {
             v.push((b.len(), b.capacity()));
             v.extend(b.iter().map(|c| (c.len(), c.capacity())));
         }
         v.extend(self.cue_delay.ring.iter().map(|r| (r.len(), r.capacity())));
+        for u in &self.fx {
+            v.extend(u.storage());
+        }
         v
     }
 
@@ -3706,5 +3983,244 @@ mod tests {
         assert_eq!(now, incoming_storage);
         assert!(d.take_retired().is_some());
         assert_eq!(d.storage(), mixer);
+    }
+
+    // ---- Beat FX ----------------------------------------------------------------------------
+
+    /// 2 ms of 1 kHz at 0.5 from sample `at`.
+    fn burst_at(at: usize) -> impl Fn(usize) -> f32 {
+        move |i| if (at..at + 96).contains(&i) { (std::f32::consts::TAU * 1_000.0 * (i - at) as f32 / SR as f32).sin() * 0.5 } else { 0.0 }
+    }
+
+    fn fx(c: FxCmd) -> DeckCmd {
+        DeckCmd::Fx(c)
+    }
+
+    /// The main output (left) of `blocks` blocks, `each` before each block with its index.
+    fn mains(d: &mut Decks, blocks: usize, mut each: impl FnMut(&mut Decks, usize)) -> Vec<f32> {
+        let mut out = Vec::with_capacity(blocks * BLOCK);
+        let mut main = vec![vec![0.0f32; BLOCK]; 2];
+        for b in 0..blocks {
+            each(d, b);
+            main.iter_mut().for_each(|c| c.fill(0.0));
+            d.render(&mut main, BLOCK);
+            out.extend_from_slice(&main[0]);
+        }
+        out
+    }
+
+    #[test]
+    fn a_deck_echo_is_post_fader_rings_after_the_fader_is_pulled_and_the_crossfader_cuts_it() {
+        // One click at 0.5 s on Deck A (120 bpm: a beat is 24 000 frames), echoed at a beat.
+        let t = track(8.0, 120.0, 0.0, burst_at(24_000));
+        let mut d = decks();
+        load(&mut d, DeckId::A, &t);
+        d.apply(fx(FxCmd::Select(FxKind::Echo)));
+        d.apply(fx(FxCmd::Beats(1.0)));
+        d.apply(fx(FxCmd::Depth(1.0)));
+        d.apply(fx(FxCmd::On(true)));
+        d.apply(DeckCmd::Play(DeckId::A));
+        let st = d.state();
+        assert_eq!((st.fx.effect, st.fx.channel, st.fx.on, st.fx.beats), (FxKind::Echo, FxChannel::A, true, 1.0));
+        // The fader comes down right after the click; the tail rings on.
+        let out = mains(&mut d, 400, |d, b| {
+            if b == 50 {
+                d.apply(DeckCmd::Fader { deck: DeckId::A, value: 0.0, curve: None });
+            }
+        });
+        let lat = d.block().latency as usize;
+        let near = |at: usize| out[at + lat - 200..at + lat + 200].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let click = near(24_000);
+        assert!(click > 0.25, "the click: {click}");
+        assert!(near(48_000) > 0.7 * click, "the first repeat, a beat on, after the fader went down: {}", near(48_000));
+        assert!(near(72_000) > 0.2 * click, "and the next: {}", near(72_000));
+        assert!((d.state().decks[0].bpm - 120.0).abs() < 1e-6 && (d.state().fx.bpm - 120.0).abs() < 1e-6, "it follows the deck");
+        // The crossfader cuts the deck's FX too (they are before it).
+        let mut d2 = decks();
+        load(&mut d2, DeckId::A, &t);
+        d2.apply(fx(FxCmd::Depth(1.0)));
+        d2.apply(fx(FxCmd::On(true)));
+        d2.apply(DeckCmd::Play(DeckId::A));
+        let out = mains(&mut d2, 200, |d, b| {
+            if b == 50 {
+                d.apply(DeckCmd::Crossfader { value: 1.0, curve: None });
+            }
+        });
+        assert!(out[40_000..].iter().all(|v| v.abs() < 1e-4), "A cut by the crossfader, its echo too");
+    }
+
+    #[test]
+    fn switching_channel_leaves_the_old_tail_ringing_and_the_master_unit_sits_before_the_limiter() {
+        let t = track(8.0, 120.0, 0.0, burst_at(24_000));
+        let mut d = decks();
+        load(&mut d, DeckId::A, &t);
+        d.apply(fx(FxCmd::Depth(1.0)));
+        d.apply(fx(FxCmd::On(true)));
+        d.apply(DeckCmd::Play(DeckId::A));
+        let out = mains(&mut d, 200, |d, b| {
+            if b == 60 {
+                d.apply(fx(FxCmd::ChannelStep));
+            }
+        });
+        let st = d.state();
+        assert_eq!((st.fx.channel, st.fx.on), (FxChannel::B, true), "ON moved with the channel");
+        let lat = d.block().latency as usize;
+        assert!(out[48_000 + lat - 100..48_000 + lat + 100].iter().any(|v| v.abs() > 0.3), "A's echo rings on");
+        assert!(d.state().fx.ringing || d.fx[0].active(), "A's unit still rings");
+        d.apply(fx(FxCmd::Channel(FxChannel::Master)));
+        assert_eq!(d.state().fx.channel, FxChannel::Master);
+    }
+
+    #[test]
+    fn a_cued_deck_hears_its_fx() {
+        let t = track(6.0, 120.0, 0.0, burst_at(24_000));
+        let mut d = decks();
+        load(&mut d, DeckId::A, &t);
+        d.set_headphones(true);
+        d.apply(DeckCmd::HeadphoneCue { deck: DeckId::A, on: true });
+        d.apply(fx(FxCmd::Depth(1.0)));
+        d.apply(fx(FxCmd::On(true)));
+        d.apply(DeckCmd::Play(DeckId::A));
+        let mut cue = Vec::new();
+        for _ in 0..150 {
+            cue.extend(phones_block(&mut d).1);
+        }
+        assert!(cue[48_000 - 50..48_000 + 50].iter().any(|v| v.abs() > 0.4), "the echo's repeat is on the cue bus");
+    }
+
+    #[test]
+    fn the_master_path_is_bit_identical_with_the_fx_off_and_their_tails_died() {
+        let t = track(20.0, 124.0, 0.0, |i| (i as f32 * 0.013).sin() * 0.1);
+        let run = |used: bool| {
+            let mut d = decks();
+            load(&mut d, DeckId::A, &t);
+            d.apply(DeckCmd::Play(DeckId::A));
+            // Set up but never on: nothing changes.
+            d.apply(fx(FxCmd::Select(FxKind::Spiral)));
+            d.apply(fx(FxCmd::BeatStep(-1)));
+            d.apply(fx(FxCmd::Channel(FxChannel::Master)));
+            mains(&mut d, 1_500, |d, b| {
+                if used && b == 10 {
+                    d.apply(fx(FxCmd::Select(FxKind::Echo)));
+                    d.apply(fx(FxCmd::Beats(0.25)));
+                    d.apply(fx(FxCmd::On(true)));
+                }
+                if used && b == 30 {
+                    d.apply(fx(FxCmd::Toggle));
+                }
+            })
+        };
+        let (plain, used) = (run(false), run(true));
+        assert!(plain[20 * BLOCK..30 * BLOCK] != used[20 * BLOCK..30 * BLOCK], "the echo was heard");
+        // Its tail dies (well within 10 s), then the master is the same, bit for bit.
+        let from = 1_000 * BLOCK;
+        assert_eq!(plain[from..], used[from..]);
+    }
+
+    #[test]
+    fn the_limiter_still_caps_true_peak_with_the_fx_on() {
+        let loud = |hz: f64| move |i: usize| if (hz * i as f64 / SR).fract() < 0.5 { 1.0 } else { -1.0 };
+        let (ta, tb) = (track(5.0, 128.0, 0.0, loud(97.0)), track(5.0, 128.0, 0.0, loud(1_313.0)));
+        for ch in [FxChannel::A, FxChannel::Master] {
+            let mut d = decks();
+            load(&mut d, DeckId::A, &ta);
+            load(&mut d, DeckId::B, &tb);
+            for id in DeckId::ALL {
+                d.apply(DeckCmd::Trim { deck: id, db: 12.0 });
+                d.apply(DeckCmd::Assign { deck: id, side: XfadeSide::Thru });
+                d.apply(DeckCmd::Play(id));
+            }
+            d.apply(fx(FxCmd::Channel(ch)));
+            d.apply(fx(FxCmd::Select(FxKind::Echo)));
+            d.apply(fx(FxCmd::Beats(0.125)));
+            d.apply(fx(FxCmd::Depth(1.0)));
+            d.apply(fx(FxCmd::On(true)));
+            let mut meter = soundcraft_dsp::meter::LoudnessMeter::new(SR as f32, 2);
+            let mut main = vec![vec![0.0f32; BLOCK]; 2];
+            for _ in 0..300 {
+                main.iter_mut().for_each(|c| c.fill(0.0));
+                d.render(&mut main, BLOCK);
+                meter.process(&main, BLOCK);
+            }
+            let tp = meter.true_peak_db();
+            assert!(tp <= CEILING_DB + 0.05 && tp > -6.0, "{ch:?}: true peak {tp} dBTP");
+        }
+    }
+
+    #[test]
+    fn a_tail_keeps_the_decks_awake_after_the_deck_stops() {
+        let t = track(4.0, 120.0, 0.0, |i| if i < 2_400 { (i as f32 * 0.05).sin() * 0.5 } else { 0.0 });
+        let mut d = decks();
+        load(&mut d, DeckId::A, &t);
+        d.apply(fx(FxCmd::Select(FxKind::Reverb)));
+        d.apply(fx(FxCmd::Beats(8.0)));
+        d.apply(fx(FxCmd::Depth(1.0)));
+        d.apply(fx(FxCmd::On(true)));
+        d.apply(DeckCmd::Play(DeckId::A));
+        let out = mains(&mut d, 140, |d, b| {
+            if b == 10 {
+                d.apply(DeckCmd::Pause(DeckId::A));
+                d.apply(fx(FxCmd::On(false)));
+            }
+        });
+        // Paused at 0.1 s; the reverb (4 s at 120 bpm) still sounds a second later.
+        assert!(out[48_000..60_000].iter().any(|v| v.abs() > 1e-3), "the tail rings with the deck stopped");
+        assert!(d.awake() && d.state().fx.ringing);
+    }
+
+    #[test]
+    fn fx_commands_step_wrap_toggle_and_survive_publishing() {
+        let mut d = decks();
+        d.apply(fx(FxCmd::Step(-1)));
+        assert_eq!(d.state().fx.effect, FxKind::Noise, "FX SELECT wraps backwards");
+        d.apply(fx(FxCmd::Step(1)));
+        d.apply(fx(FxCmd::Step(1)));
+        assert_eq!(d.state().fx.effect, FxKind::Reverb);
+        d.apply(fx(FxCmd::BeatStep(1)));
+        d.apply(fx(FxCmd::BeatStep(1)));
+        assert_eq!(d.state().fx.beats, 4.0, "1 → 2 → 4 beats");
+        d.apply(fx(FxCmd::Select(FxKind::Trans)));
+        assert_eq!(d.state().fx.beats, 1.0, "Trans goes to 1 beat at most");
+        d.apply(fx(FxCmd::Toggle));
+        d.apply(fx(FxCmd::Toggle));
+        d.apply(fx(FxCmd::Toggle));
+        d.apply(fx(FxCmd::Depth(0.25)));
+        d.apply(fx(FxCmd::ChannelStep));
+        d.apply(fx(FxCmd::ChannelStep));
+        let st = d.state();
+        assert_eq!((st.fx.on, st.fx.channel, st.fx.depth), (true, FxChannel::Master, 0.25));
+        assert_eq!(DecksState::decode(&st.encode()), st, "survives the lock-free publishing");
+        d.apply(fx(FxCmd::Depth(f32::NAN)));
+        assert_eq!(d.state().fx.depth, 0.25, "a NaN is ignored");
+        d.render(&mut [vec![0.0; BLOCK], vec![0.0; BLOCK]], BLOCK);
+        assert_eq!(d.block().fx.channel, FxChannel::Master, "the block records the FX");
+    }
+
+    #[test]
+    fn the_fx_never_grow_or_reallocate_storage() {
+        let t = track(10.0, 128.0, 0.0, |i| (i as f32 * 0.01).sin() * 0.3);
+        let mut d = decks();
+        load(&mut d, DeckId::A, &t);
+        load(&mut d, DeckId::B, &t);
+        let before = d.storage();
+        d.set_headphones(true);
+        d.apply(DeckCmd::HeadphoneCue { deck: DeckId::A, on: true });
+        d.apply(DeckCmd::Play(DeckId::A));
+        d.apply(DeckCmd::Play(DeckId::B));
+        let mut main = vec![vec![0.0f32; BLOCK]; 2];
+        for k in FxKind::ALL {
+            d.apply(fx(FxCmd::Select(k)));
+            d.apply(fx(FxCmd::Toggle));
+            for _ in 0..10 {
+                d.render(&mut main, BLOCK);
+                d.headphones(&main, BLOCK);
+            }
+            d.apply(fx(FxCmd::ChannelStep));
+            d.apply(fx(FxCmd::BeatStep(1)));
+            for _ in 0..10 {
+                d.render(&mut main, BLOCK);
+            }
+        }
+        assert_eq!(d.storage(), before);
     }
 }
