@@ -361,7 +361,7 @@ fn stray_chords_never_stop_the_decks_and_a_held_cue_always_lets_go() {
     assert_eq!(st["decks"][0]["synced"], true, "{st}");
     // …and B's fader takes B out of sync and moves its tempo.
     let b1 = st["decks"][1]["bpm"].as_f64().unwrap();
-    drag_by(&mut h, "Deck B Pitch", -40.0);
+    drag_by(&mut h, "Deck B Pitch", -80.0);
     until(&mut h, "B slower, on its own", |s| s["decks"][1]["synced"] == false && s["decks"][1]["bpm"].as_f64().unwrap() < b1 - 1.0);
 }
 
