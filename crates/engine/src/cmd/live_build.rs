@@ -25,6 +25,10 @@
 //!   arrangement's), `phase` (its beat, a ramp at that tempo) and `fader` (Noise's level). It times
 //!   itself by the arrangement's tempo map and bars (the master deck's), and its tails ring on
 //!   after `on` goes off as they did live.
+//! - **Sampler:** a track for each pad played ("Pad 3 – Air horn"), a clip for each hit: a
+//!   one-shot its sample as it is; a loop one clip a pass, beat-locked when it followed a deck
+//!   (so it keeps the tempo map), else its file as it is. Each clip has its slot's gain; the
+//!   sampler's volume times the master's is the track's volume automation.
 //! - **Transitions:** each stretch both decks were heard is a transition (`Session.dj.transitions`)
 //!   from the deck that played first: its entry bar, the hit bar where the incoming deck's low EQ
 //!   came up past the outgoing one's (else halfway), and its end; marked edited, so a recipe
@@ -67,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Build Arrangement from Live Mix",
         [],
         None,
-        "{log?: path of a .djlive.jsonl (default: the last recording), replace?: bool (the open session has unsaved changes: replace it anyway; the app asks to save first)} — builds the live mix into a new session, \"Live mix YYYY-MM-DD HHMM\", in place of the open one: Deck A and Deck B tracks whose clips are what each deck played (beat-locked to the played path where the track has a grid; one clip per loop pass), a tempo map from the master deck, DJ Channel automation (trim, EQ, filter, fader, crossfader) on each deck, a Beat FX insert with its on/effect/beats/depth automation on each channel the Beat FX were on (a deck after its DJ Channel, the crossfader after it; the master before its limiter), a transition for each handover, and the recorded master as a muted reference track that lines up with them. A recording cut short by a crash is finished first (as decks.recover_recording). Refuses a session with unsaved changes unless `replace`. Returns {name, tracks, clips, tempo, lanes, fx: {tracks}, transitions, lead_seconds, warnings}",
+        "{log?: path of a .djlive.jsonl (default: the last recording), replace?: bool (the open session has unsaved changes: replace it anyway; the app asks to save first)} — builds the live mix into a new session, \"Live mix YYYY-MM-DD HHMM\", in place of the open one: Deck A and Deck B tracks whose clips are what each deck played (beat-locked to the played path where the track has a grid; one clip per loop pass), a tempo map from the master deck, DJ Channel automation (trim, EQ, filter, fader, crossfader) on each deck, a Beat FX insert with its on/effect/beats/depth automation on each channel the Beat FX were on (a deck after its DJ Channel, the crossfader after it; the master before its limiter), a track for each sampler pad played with a clip for each hit (a loop one a pass, beat-locked when it followed a deck) and the sampler and master volumes as its volume automation, a transition for each handover, and the recorded master as a muted reference track that lines up with them. A recording cut short by a crash is finished first (as decks.recover_recording). Refuses a session with unsaved changes unless `replace`. Returns {name, tracks, clips, tempo, lanes, fx: {tracks}, sampler: {tracks: [{pad, track}], clips, hits} | null, transitions, lead_seconds, warnings}",
         always,
         build
     )]
@@ -144,6 +148,30 @@ struct TrackLine {
     beats: Vec<f64>,
 }
 
+/// A sample a sampler slot held.
+#[derive(Debug, Clone, Default)]
+struct SampleLine {
+    path: String,
+    title: String,
+    frames: i64,
+}
+
+/// A sampler slot's sound: from its `hit` to its stop (or the next hit, or the end).
+#[derive(Debug, Clone)]
+struct Hit {
+    t: i64,
+    end: i64,
+    slot: u64,
+    load: u64,
+    pos: f64,
+    looped: bool,
+    beats: f64,
+    gain_db: f64,
+    synced: bool,
+    /// Frames it fades out over at its end (0: a cut, or it ended).
+    fade: i64,
+}
+
 /// A live-mix log read.
 #[derive(Debug, Default)]
 struct Log {
@@ -159,6 +187,10 @@ struct Log {
     mix: [Vec<Mix>; 2],
     decks: [Vec<DeckLine>; 2],
     fx: Vec<FxLine>,
+    samples: HashMap<u64, SampleLine>,
+    hits: Vec<Hit>,
+    /// The sampler's gain (its volume times the master's) as from each time.
+    sampler_gain: Vec<(i64, f64)>,
 }
 
 fn deck_of(v: &Value) -> Option<usize> {
@@ -183,6 +215,7 @@ fn parse(text: &str, log_path: &Path) -> std::result::Result<Log, String> {
     let wav = super::deck_record::wav_beside(CMD, log_path, &wav).map_err(|e| e.to_string())?;
     let mut log = Log { rate, channels, wav, ..Log::default() };
     let mut open: [Option<Segment>; 2] = [None, None];
+    let mut sounding: HashMap<u64, Hit> = HashMap::new();
     let mut last_t = 0i64;
     for line in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
@@ -207,6 +240,41 @@ fn parse(text: &str, log_path: &Path) -> std::result::Result<Log, String> {
                 }
             }
             "end" => log.end = t_of(&v).unwrap_or(last_t),
+            "sample" => {
+                let Some(load) = v.get("load").and_then(Value::as_u64) else { continue };
+                let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let frames = v.get("frames").and_then(Value::as_i64).unwrap_or(0).max(0);
+                log.samples.insert(load, SampleLine { path: s("path"), title: s("title"), frames });
+            }
+            "hit" | "hit_stop" => {
+                let (Some(t), Some(slot)) = (t_of(&v), v.get("slot").and_then(Value::as_u64)) else { continue };
+                // A hit while the slot sounds cuts what it played (faded, as the sampler does).
+                if let Some(mut h) = sounding.remove(&slot) {
+                    h.end = t;
+                    h.fade = if ty == "hit" { log.xfade } else { v.get("fade").and_then(Value::as_i64).unwrap_or(0).max(0) };
+                    log.hits.push(h);
+                }
+                if ty == "hit" {
+                    let hit = Hit {
+                        t,
+                        end: t,
+                        slot,
+                        load: v.get("load").and_then(Value::as_u64).unwrap_or(0),
+                        pos: f(&v, "pos").unwrap_or(0.0).max(0.0),
+                        looped: v.get("mode").and_then(Value::as_str) == Some("loop"),
+                        beats: f(&v, "beats").unwrap_or(4.0).max(0.25),
+                        gain_db: f(&v, "gain").unwrap_or(0.0),
+                        synced: v.get("synced").and_then(Value::as_bool).unwrap_or(false),
+                        fade: 0,
+                    };
+                    sounding.insert(slot, hit);
+                }
+            }
+            "sampler" => {
+                if let Some(t) = t_of(&v) {
+                    log.sampler_gain.push((t, f(&v, "gain").unwrap_or(1.0).max(0.0)));
+                }
+            }
             "fx" => {
                 if let Some(t) = t_of(&v) {
                     let effect = v.get("effect").and_then(Value::as_str).and_then(soundcraft_mix::FxKind::parse).unwrap_or_default();
@@ -295,6 +363,23 @@ fn parse(text: &str, log_path: &Path) -> std::result::Result<Log, String> {
         log.end = last_t;
     }
     let end = log.end;
+    let mut left: Vec<Hit> = sounding.into_values().collect();
+    left.sort_by_key(|h| h.t);
+    for mut h in left {
+        h.end = end;
+        log.hits.push(h);
+    }
+    // A one-shot ends with its sample.
+    for h in log.hits.iter_mut().filter(|h| !h.looped) {
+        if let Some(x) = log.samples.get(&h.load) {
+            let rest = (x.frames as f64 - h.pos).max(0.0) as i64;
+            if h.t + rest < h.end {
+                (h.end, h.fade) = (h.t + rest, 0);
+            }
+        }
+    }
+    log.hits.retain(|h| h.end > h.t);
+    log.hits.sort_by_key(|h| (h.t, h.slot));
     for (seg, done) in open.iter_mut().zip(log.segments.iter_mut()) {
         if let Some(mut s) = seg.take() {
             if s.t1() < end {
@@ -803,6 +888,7 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
             "entry_seconds": (a + lead) as f64 / rate, "swap_seconds": (swap + lead) as f64 / rate}));
         e.session_mut().dj.transitions.push(tr);
     }
+    let sampler = sampler_track(e, log, lead, &mut warnings)?;
     let clip_counts: Vec<usize> = clips.iter().map(Vec::len).collect();
     Ok(json!({
         "name": name,
@@ -811,6 +897,7 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
         "tempo": {"start_bpm": b0, "changes": changes},
         "lanes": lanes,
         "fx": {"tracks": fx_tracks},
+        "sampler": sampler,
         "transitions": transitions,
         "lead_seconds": lead as f64 / rate,
         "lead": lead,
@@ -819,6 +906,123 @@ fn arrange(e: &mut Engine, log: &Log, name: &str) -> Result<Value> {
         "started": log.started,
         "warnings": warnings,
     }))
+}
+
+/// The sampler's hits as clips on a "Sampler" track: a one-shot (or a loop that followed no
+/// deck) plays its file as it is, one clip a pass; a loop that followed a deck is beat-locked,
+/// one clip a pass, so it keeps the tempo map. Each clip has its slot's gain; the sampler and
+/// master volumes are the track's volume automation. No hits: no track (`null`).
+fn sampler_track(e: &mut Engine, log: &Log, lead: i64, warnings: &mut Vec<String>) -> Result<Value> {
+    if log.hits.is_empty() {
+        return Ok(Value::Null);
+    }
+    let tpq = TICKS_PER_QUARTER as f64;
+    let mut sources: HashMap<String, soundcraft_model::SourceId> = HashMap::new();
+    let mut missing = 0usize;
+    for h in &log.hits {
+        let Some(x) = log.samples.get(&h.load) else { continue };
+        if sources.contains_key(&x.path) {
+            continue;
+        }
+        match crate::io::read_file(&x.path) {
+            Ok(bytes) => {
+                let file = Path::new(&x.path).file_name().and_then(|n| n.to_str()).unwrap_or("Sample").to_string();
+                let (src, _, _) = crate::io::import_source_bytes(e, &file, &bytes, Some(&x.path))?;
+                sources.insert(x.path.clone(), src);
+            }
+            Err(_) => missing += 1,
+        }
+    }
+    if missing > 0 {
+        warnings.push(format!("{missing} sample file(s) the sampler played could not be read: their hits are left out"));
+    }
+    // A track a pad (hits on one track would cut each other), in pad order.
+    let mut pads: Vec<u64> = log.hits.iter().map(|h| h.slot).collect();
+    pads.sort_unstable();
+    pads.dedup();
+    let mut tracks: HashMap<u64, TrackId> = HashMap::new();
+    for pad in &pads {
+        let title = log.hits.iter().find(|h| h.slot == *pad).and_then(|h| log.samples.get(&h.load)).map_or("Sample", |x| x.title.as_str());
+        let name = format!("Pad {pad} – {title}");
+        tracks.insert(*pad, e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, Some(&name)));
+    }
+    let mut n = 0usize;
+    for h in &log.hits {
+        let Some(&track) = tracks.get(&h.slot) else { continue };
+        let Some(x) = log.samples.get(&h.load) else { continue };
+        let Some(&src) = sources.get(&x.path) else { continue };
+        let frames = x.frames.max(1);
+        let title = if x.title.is_empty() { "Sample".to_string() } else { x.title.clone() };
+        let (start, end) = (h.t + lead, h.end + lead);
+        // Each pass: (clip start, length, source offset, warp).
+        let mut passes: Vec<(i64, i64, i64, Option<WarpMap>)> = Vec::new();
+        if h.looped && h.synced {
+            let s = e.session();
+            let (tm, sr) = (&s.tempo, s.sample_rate);
+            let beat = |x: i64| tm.samples_to_ticks_f(x, sr) / tpq;
+            let at = |b: f64| tm.tick_to_samples((b * tpq).round() as i64, sr);
+            let spb = frames as f64 / h.beats;
+            // The session beat the loop's start falls on.
+            let b0 = beat(start) - h.pos / spb;
+            let mut k = 0.0f64;
+            while passes.len() < 100_000 {
+                let (pa, pb) = (b0 + k * h.beats, b0 + (k + 1.0) * h.beats);
+                let (ca, cb) = (at(pa).max(start), at(pb).min(end));
+                if ca >= end {
+                    break;
+                }
+                if cb > ca {
+                    let (ba, bb) = (beat(ca), beat(cb));
+                    let (i0, i1) = (ba.floor() as i64 - 1, bb.ceil() as i64 + 1);
+                    let beats: Vec<f64> = (i0..=i1).map(|i| (i as f64 - pa) * spb).collect();
+                    passes.push((ca, cb - ca, 0, WarpMap::new(beats, ba - i0 as f64)));
+                }
+                k += 1.0;
+            }
+        } else if h.looped {
+            let (mut a, mut off) = (start, (h.pos.round() as i64).rem_euclid(frames));
+            while a < end && passes.len() < 100_000 {
+                let len = (frames - off).min(end - a);
+                passes.push((a, len, off, None));
+                a += len;
+                off = 0;
+            }
+        } else {
+            passes.push((start, end - start, h.pos.round() as i64, None));
+        }
+        let last = passes.len().saturating_sub(1);
+        for (i, (at, len, off, warp)) in passes.into_iter().enumerate() {
+            if len <= 0 {
+                continue;
+            }
+            let s = e.session_mut();
+            let id = s.new_clip_id();
+            let mut c = soundcraft_model::Clip::audio(id, title.clone(), src, off, at, len);
+            c.warp = warp;
+            c.gain_db = h.gain_db as f32;
+            if i == last && h.fade > 0 {
+                c.fade_out = soundcraft_model::Fade { len: h.fade.min(len), shape: soundcraft_model::FadeShape::EqualPower, curvature: 0.0 };
+            }
+            crate::edit::place_clip(s, track, c);
+            n += 1;
+        }
+    }
+    // Each pad's volume: the sampler's times the master's, in dB.
+    for track in tracks.values() {
+        if let Some(t) = e.session_mut().track_mut(*track) {
+            let lane = t.lane_mut(&AutoParam::Volume);
+            for (at, g) in &log.sampler_gain {
+                let db = if *g > 1e-4 { 20.0 * g.log10() } else { -80.0 };
+                lane.set_point(at + lead, db.clamp(-80.0, 6.0) as f32);
+            }
+            lane.thin(0.05);
+            if lane.points.windows(2).all(|w| w.first().map(|a| a.value) == w.get(1).map(|b| b.value)) {
+                lane.points.truncate(1);
+            }
+        }
+    }
+    let tracks: Vec<Value> = pads.iter().filter_map(|p| tracks.get(p).map(|t| json!({"pad": p, "track": t}))).collect();
+    Ok(json!({"tracks": tracks, "clips": n, "hits": log.hits.len()}))
 }
 
 #[cfg(test)]

@@ -238,3 +238,62 @@ fn building_a_recording_cut_short_finishes_and_unlists_it() {
     assert_eq!(reference.clips().len(), 1, "the recorded master, read from its file");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_samplers_hits_become_clips_on_a_sampler_track() {
+    let dir = folder("sampler");
+    let horn = dir.join("Horn.wav");
+    float_wav(&horn, 4800, 4800);
+    let log = dir.join("Live mix 2026-11-27 1530.djlive.jsonl");
+    let head =
+        "{\"type\":\"header\",\"version\":1,\"rate\":48000,\"channels\":2,\"xfade\":96,\"wav\":\"Live mix 2026-11-27 1530.wav\",\"started\":\"x\"}";
+    let sample = format!("{{\"type\":\"sample\",\"load\":7,\"slot\":1,\"path\":{},\"title\":\"Horn\",\"frames\":4800}}", json!(horn));
+    let lines = [
+        head.to_string(),
+        sample,
+        "{\"type\":\"sampler\",\"t\":0,\"gain\":0.5}".into(),
+        // A loop that followed no deck: three passes until its stop.
+        "{\"type\":\"hit\",\"t\":0,\"slot\":2,\"load\":7,\"pos\":0,\"mode\":\"loop\",\"beats\":4,\"gain\":-3,\"synced\":false}".into(),
+        "{\"type\":\"hit\",\"t\":1000,\"slot\":1,\"load\":7,\"pos\":0,\"mode\":\"oneshot\",\"beats\":4,\"gain\":0,\"synced\":false}".into(),
+        "{\"type\":\"hit_stop\",\"t\":12000,\"slot\":2,\"load\":7,\"fade\":96}".into(),
+        "{\"type\":\"end\",\"t\":20000,\"lost_audio\":0,\"lost_blocks\":0}".into(),
+    ];
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let mut e = engine(&dir);
+    let v = e.execute("decks.build_arrangement", &json!({"log": log})).unwrap();
+    assert_eq!(v["sampler"]["hits"], 2, "{v}");
+    let pad = |n: &str| e.session().track_by_name(n).unwrap();
+    let one: Vec<_> = pad("Pad 1 – Horn").clips().iter().map(|c| c.length).collect();
+    assert_eq!(one, [4800], "the one-shot: its whole sample");
+    let t = pad("Pad 2 – Horn");
+    let clips: Vec<_> = t.clips().iter().map(|c| (c.length, c.gain_db, c.fade_out.len)).collect();
+    // The loop: two whole passes, then 2400 frames fading out at its stop.
+    assert_eq!(clips, [(4800, -3.0, 0), (4800, -3.0, 0), (2400, -3.0, 96)]);
+    let vol = t.automation.iter().find(|l| l.param == soundcraft_model::AutoParam::Volume).unwrap();
+    assert!((vol.points[0].value + 6.02).abs() < 0.05, "half gain: -6 dB");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_loop_that_followed_a_deck_is_beat_locked_a_clip_a_pass() {
+    let dir = folder("sampler-sync");
+    let bar = dir.join("Bar loop.wav");
+    float_wav(&bar, 96_000, 96_000);
+    let log = dir.join("Live mix 2026-11-27 1530.djlive.jsonl");
+    let head =
+        "{\"type\":\"header\",\"version\":1,\"rate\":48000,\"channels\":2,\"xfade\":96,\"wav\":\"Live mix 2026-11-27 1530.wav\",\"started\":\"x\"}";
+    let lines = [
+        head.to_string(),
+        format!("{{\"type\":\"sample\",\"load\":3,\"slot\":9,\"path\":{},\"title\":\"Bar loop\",\"frames\":96000}}", json!(bar)),
+        "{\"type\":\"hit\",\"t\":0,\"slot\":9,\"load\":3,\"pos\":0,\"mode\":\"loop\",\"beats\":4,\"gain\":0,\"synced\":true}".into(),
+        "{\"type\":\"end\",\"t\":192000,\"lost_audio\":0,\"lost_blocks\":0}".into(),
+    ];
+    std::fs::write(&log, lines.join("\n") + "\n").unwrap();
+    let mut e = engine(&dir);
+    e.execute("decks.build_arrangement", &json!({"log": log})).unwrap();
+    let t = e.session().track_by_name("Pad 9 – Bar loop").unwrap();
+    let clips: Vec<_> = t.clips().iter().map(|c| (c.length, c.warp.is_some())).collect();
+    // 120 bpm (no deck played): a bar is 96 000 frames.
+    assert_eq!(clips, [(96_000, true), (96_000, true)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
