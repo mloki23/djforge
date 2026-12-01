@@ -675,6 +675,10 @@ pub enum MixerControl {
     FxBeatUp,
     /// Beat FX: CH SELECT, the next channel (A → B → Master).
     FxChannel,
+    /// Beat FX: CH SELECT to Deck A, Deck B or the master.
+    FxChannelA,
+    FxChannelB,
+    FxChannelMaster,
     /// Beat FX: LEVEL/DEPTH.
     FxDepth,
     /// Beat FX: FX ON/OFF (toggles).
@@ -702,6 +706,9 @@ impl MixerControl {
             MixerControl::FxBeatDown => FxButton::Beat(-1),
             MixerControl::FxBeatUp => FxButton::Beat(1),
             MixerControl::FxChannel => FxButton::NextChannel,
+            MixerControl::FxChannelA => FxButton::Channel(FxChannel::A),
+            MixerControl::FxChannelB => FxButton::Channel(FxChannel::B),
+            MixerControl::FxChannelMaster => FxButton::Channel(FxChannel::Master),
             MixerControl::FxOn => FxButton::On,
             _ => return None,
         })
@@ -719,7 +726,10 @@ impl MixerControl {
             MixerControl::FxSelectPrev => "Beat FX Select Previous",
             MixerControl::FxBeatDown => "Beat FX Beat ◀",
             MixerControl::FxBeatUp => "Beat FX Beat ▶",
-            MixerControl::FxChannel => "Beat FX Channel",
+            MixerControl::FxChannel => "Beat FX Next Channel",
+            MixerControl::FxChannelA => "Beat FX Channel A",
+            MixerControl::FxChannelB => "Beat FX Channel B",
+            MixerControl::FxChannelMaster => "Beat FX Channel Master",
             MixerControl::FxDepth => "Beat FX Level/Depth",
             MixerControl::FxOn => "Beat FX On/Off",
         }

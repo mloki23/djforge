@@ -36,9 +36,10 @@ pub fn beats_choice(beats: f64) -> usize {
 }
 
 /// The Beat FX insert (see the module docs). `xfade` is a gain (0..=1), ramped over each block.
+/// Its unit is built by `prepare` (unprepared, it passes the audio through).
 pub struct BeatFxPlugin {
     p: Params,
-    fx: BeatFx,
+    fx: Option<BeatFx>,
     gain: f32,
 }
 
@@ -50,17 +51,17 @@ impl Default for BeatFxPlugin {
 
 impl BeatFxPlugin {
     pub fn new() -> Self {
-        let mut b = Self { p: Params::new(&BEAT_FX_PARAMS), fx: BeatFx::new(48_000.0, 512), gain: 1.0 };
-        b.update();
-        b.gain = b.p.v(4);
-        b
+        let p = Params::new(&BEAT_FX_PARAMS);
+        let gain = p.v(4);
+        Self { p, fx: None, gain }
     }
 
     fn update(&mut self) {
-        self.fx.set_kind(FxKind::from_index(self.p.choice(1)).unwrap_or_default());
-        self.fx.set_beats(BEATS.get(self.p.choice(2)).copied().unwrap_or(1.0));
-        self.fx.set_depth(self.p.v(3));
-        self.fx.set_on(self.p.on(0));
+        let Some(fx) = self.fx.as_mut() else { return };
+        fx.set_kind(FxKind::from_index(self.p.choice(1)).unwrap_or_default());
+        fx.set_beats(BEATS.get(self.p.choice(2)).copied().unwrap_or(1.0));
+        fx.set_depth(self.p.v(3));
+        fx.set_on(self.p.on(0));
     }
 }
 
@@ -68,23 +69,29 @@ impl Plugin for BeatFxPlugin {
     param_plumbing!(BEAT_FX_INFO);
 
     fn prepare(&mut self, sample_rate: f32, max_block: usize, _channels: usize) {
-        self.fx = BeatFx::new(sane_sr(sample_rate), max_block);
+        self.fx = Some(BeatFx::new(sane_sr(sample_rate), max_block));
         self.update();
         self.gain = self.p.v(4);
     }
 
     fn reset(&mut self) {
-        self.fx.reset();
+        if let Some(fx) = self.fx.as_mut() {
+            fx.reset();
+        }
         self.gain = self.p.v(4);
     }
 
     fn set_transport(&mut self, t: &Transport) {
-        self.fx.set_tempo(t.tempo, Some(t.quarters));
+        if let Some(fx) = self.fx.as_mut() {
+            fx.set_tempo(t.tempo, Some(t.quarters));
+        }
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let n = frames_in(io, frames, 2);
-        self.fx.process(io, n);
+        if let Some(fx) = self.fx.as_mut() {
+            fx.process(io, n);
+        }
         let (g0, g1) = (self.gain, self.p.v(4).clamp(0.0, 1.0));
         if g0 != 1.0 || g1 != 1.0 {
             for c in io.iter_mut().take(2) {
@@ -97,7 +104,7 @@ impl Plugin for BeatFxPlugin {
     }
 
     fn tail_samples(&self) -> usize {
-        self.fx.tail_frames()
+        self.fx.as_ref().map_or(0, BeatFx::tail_frames)
     }
 }
 
@@ -136,5 +143,30 @@ mod tests {
         p.process(&mut io, 512);
         assert!(io[0].iter().all(|v| v.abs() < 1e-6), "the crossfader closed");
         assert_eq!((beats_choice(0.75), beats_choice(16.0), beats_choice(3.0)), (3, 8, 6));
+    }
+
+    #[test]
+    fn a_tail_silenced_by_its_depth_never_comes_back_in_an_arrangement() {
+        let mut p = BeatFxPlugin::new();
+        p.prepare(48_000.0, 512, 2);
+        let t = Transport { playing: true, tempo: 120.0, ..Transport::default() };
+        let block = |p: &mut BeatFxPlugin, x: f32| {
+            p.set_transport(&t);
+            let mut io = vec![vec![x; 512]; 2];
+            p.process(&mut io, 512);
+            io[0].iter().fold(0.0f32, |m, v| m.max(v.abs()))
+        };
+        p.set_param("depth", 1.0);
+        p.set_param("on", 1.0);
+        block(&mut p, 0.5);
+        p.set_param("on", 0.0);
+        p.set_param("depth", 0.0);
+        for _ in 0..2_000 {
+            block(&mut p, 0.0);
+        }
+        p.set_param("depth", 1.0);
+        p.set_param("on", 1.0);
+        let ghost = (0..400).map(|_| block(&mut p, 0.0)).fold(0.0f32, f32::max);
+        assert!(ghost < 1e-6, "{ghost}");
     }
 }

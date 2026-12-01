@@ -1484,7 +1484,12 @@ fn fx_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
         };
         let label = format!("Beat FX Channel {}", if ch == FxChannel::Master { "Master" } else { text });
         let resp = button(ui, place(18.0), text, fx.channel == ch, colour, &label, 10.0);
-        learnable(app, ui, &resp, &mixer(MixerControl::FxChannel));
+        let this = match ch {
+            FxChannel::A => MixerControl::FxChannelA,
+            FxChannel::B => MixerControl::FxChannelB,
+            FxChannel::Master => MixerControl::FxChannelMaster,
+        };
+        learnable(app, ui, &resp, &[(Target::Mixer { control: this }, ""), (Target::Mixer { control: MixerControl::FxChannel }, "Next Channel")]);
         if resp.on_hover_text(format!("The Beat FX on {tip}")).clicked() {
             run(app, "deck.fx_channel", json!({"channel": ch.id()}));
         }

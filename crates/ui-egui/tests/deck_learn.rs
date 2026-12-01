@@ -163,7 +163,8 @@ fn each_kind_of_deck_mixer_and_library_control_learns_from_the_decks_tab() {
         ("Beat FX Select Previous", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_select_prev"}), vec![on(47)]),
         ("Beat FX Beat ◀", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_beat_down"}), vec![on(48)]),
         ("Beat FX Beat ▶", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_beat_up"}), vec![on(49)]),
-        ("Beat FX Channel B", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_channel"}), vec![on(50)]),
+        ("Beat FX Channel B", vec!["Learn MIDI"], json!({"kind": "mixer", "control": "fx_channel_b"}), vec![on(50)]),
+        ("Beat FX Channel Master", vec!["Learn MIDI for Next Channel"], json!({"kind": "mixer", "control": "fx_channel"}), vec![on(51)]),
     ];
     for (control, menu, want, msgs) in cases {
         let want = target(want);

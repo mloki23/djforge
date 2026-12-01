@@ -164,8 +164,8 @@ the Rust table has exactly the same messages, so keep them in step.
 
 FX CH SELECT is a three-position switch reported as four notes, Note On `0x7F` or `0x00`.
 djforge keeps the four notes' last values and reads the position from ch 5 note 16 and ch 6
-note 17 (the other two are `0x00` in every position); while the notes are between positions (a
-move sends them one by one) nothing is sent, and a position is sent once. The FLX4 has no
+note 17 (the other two are `0x00` in every position), once no note has come for 25 ms (a move
+sends them one by one, so the in-between states never count); a position is sent once. The FLX4 has no
 master position, so its CH1&CH2 is djforge's master: the effect on both channels at once is the
 effect on what both play, the master bus (after the crossfader and master volume).
 
@@ -180,11 +180,11 @@ LEVEL/DEPTH is listed with channel 6 in the "MIDI Channel" column but status byt
 
 FX ON/OFF: footnote \*4 of the list says the button blinks when it receives a Note On and lights
 when it receives a Note Off. The list gives it no MIDI-OUT row, and no message that turns it
-dark. djforge lights it while FX is on: as FX comes on it sends a Note Off (channels 5 and 6,
-notes 71 and 67). When FX goes off it sends nothing (a Note On would make it blink, which reads
-as "on"), so it may stay lit until the hardware itself puts it out: see the checklist. Nothing
-is sent when the layout stops either. Either FX ON/OFF note (channel 5 or 6) toggles FX on the
-channel CH SELECT is on; SHIFT + FX ON/OFF is unmapped.
+dark. djforge uses it as rekordbox does: blinking while the FX are on (a Note On, velocity
+0x7F), lit while they are off and ready (a Note Off), sent on channels 5 and 6, notes 71 and
+67, when the state changes and again whenever every light is sent again (the output opened, a
+full queue). Nothing is sent when the layout stops (it stays as it was). Either FX ON/OFF note
+(channel 5 or 6) toggles FX on the channel CH SELECT is on; SHIFT + FX ON/OFF is unmapped.
 
 Headphones: djforge plays its headphone output on the controller's outputs 3–4 (master on 1–2)
 when the device opens with 4 outputs (Setup › Playback Engine › Headphones on outputs). HEADPHONE
@@ -280,7 +280,7 @@ are on or off, and djforge blinks a LED by switching it.
 | SMART FADER | — | 7 | Note 1 (0x01) | off / on | off (unmapped) |
 | LOADED (track load illumination) | 1 / 2 | 16 | Note 0 / 1 (0x00 / 0x01) | 0x7F | sent when a track lands on the deck |
 | VINYL MODE (setting) | 1 / 2 | 1 / 2 | Note 23 (0x17) | off / on (default on) | not sent: the hardware keeps its default |
-| FX ON/OFF (not in the list's outputs; footnote \*4) | — | 5 / 6 | Note 71 / 67 (0x47 / 0x43) | Note On blinks, Note Off lights | sent when FX turns on: a Note Off (Note Off status, velocity 0), which lights it; nothing when FX turns off or the layout stops (no listed message darkens it) |
+| FX ON/OFF (not in the list's outputs; footnote \*4) | — | 5 / 6 | Note 71 / 67 (0x47 / 0x43) | Note On blinks, Note Off lights | sent when FX turn on (a Note On: blinking) and off (a Note Off: lit), and again when every light is sent again; nothing when the layout stops (no listed message darkens it) |
 
 Pads, in the mode the deck is in (on both the plain and the SHIFT channel):
 
@@ -342,11 +342,11 @@ To check on the controller itself:
   doesn't, turn the option on.
 - **HEADPHONE MIX:** it blends cue and master once, not twice (the hardware doesn't also mix
   outputs 1–2 into the headphones).
-- **FX ON/OFF light:** FX on (from the button, the screen or `deck.fx_on`) lights it steadily
-  (djforge sends a Note Off on channels 5 and 6, notes 71 and 67). Check that it doesn't blink
-  instead (footnote \*4 read the other way round), and what it does when FX goes off: djforge
-  sends nothing then, so if it stays lit the FX ON state is on screen only. Its state when the
-  layout stops is left as it was.
+- **FX ON/OFF light:** FX on (from the button, the screen or `deck.fx_on`) makes it blink; FX
+  off makes it light steadily (rekordbox's convention: flashing while active, lit when ready).
+  Check it does that and not the other way round (footnote \*4 read wrongly), and probe whether
+  a Note On with velocity 0 turns it dark (MIDI reads it as a Note Off, which per the footnote
+  lights it; if it goes dark instead, the layout could darken it when it stops).
 - **Beat FX section:** FX SELECT steps through the ten effects (SHIFT: back), BEAT ◁ ▷ change
   the beat length (the Decks tab's FX panel shows both), LEVEL/DEPTH follows over its whole
   travel, and FX CH SELECT moves CH1 → Deck A, CH2 → Deck B, CH1&CH2 → Master (check the

@@ -74,7 +74,11 @@
 //! tempo and beat (its grid at the playhead); the master's follow the sync master, else the
 //! deck playing (the louder of two), else Deck A. A deck's FX are heard in the headphones too:
 //! the cue bus gets what the effect adds to the deck as the master hears it (with the fader up,
-//! exactly the effected channel). The decks keep rendering while a tail rings.
+//! exactly the effected channel; pre-listening a deck in the cue with its fader down hears no
+//! insert effect, and a tail only as it was fed). Noise on a deck follows its fader too. The
+//! decks keep rendering while a tail rings. When the arrangement starts ([`DeckCmd::StopAll`])
+//! the FX go off with the decks and their tails fade out within
+//! [`soundcraft_dsp::beat_fx::STOP_S`].
 //!
 //! Nothing here allocates, locks or frees on the audio thread: the heads' buffers and
 //! stretchers come with the [`PreparedDeck`], and one taken off a deck goes back to the host to
@@ -2444,6 +2448,9 @@ impl Decks {
                 for d in self.decks.iter_mut() {
                     d.pause(xf);
                 }
+                // The FX too, tails and all (faded out fast): the decks and the arrangement
+                // never play together.
+                self.fx.iter_mut().for_each(BeatFx::stop);
             }
             DeckCmd::Fx(c) => self.fx_apply(c),
         }
@@ -2680,7 +2687,9 @@ impl Decks {
                 add_into(&mut self.cue, buf, n);
             }
             strip.apply_fader(buf, n);
-            // The Beat FX, post-fader; the cue bus hears what they add.
+            // The Beat FX, post-fader (Noise too: the fader sets its level); the cue bus hears
+            // what they add.
+            unit.set_noise_level(strip.fader_gain());
             if unit.active() {
                 if cued {
                     for (p, b) in self.fx_pre.iter_mut().zip(buf.iter()) {
@@ -4050,7 +4059,7 @@ mod tests {
     }
 
     #[test]
-    fn switching_channel_leaves_the_old_tail_ringing_and_the_master_unit_sits_before_the_limiter() {
+    fn switching_channel_leaves_the_old_tail_ringing() {
         let t = track(8.0, 120.0, 0.0, burst_at(24_000));
         let mut d = decks();
         load(&mut d, DeckId::A, &t);
@@ -4222,5 +4231,38 @@ mod tests {
             }
         }
         assert_eq!(d.storage(), before);
+    }
+
+    #[test]
+    fn stopping_for_the_arrangement_puts_the_fx_out_and_the_decks_to_sleep() {
+        let t = track(6.0, 120.0, 0.0, |i| (i as f32 * 0.02).sin() * 0.3);
+        let mut d = decks();
+        load(&mut d, DeckId::A, &t);
+        d.apply(DeckCmd::Play(DeckId::A));
+        d.apply(fx(FxCmd::Channel(FxChannel::Master)));
+        d.apply(fx(FxCmd::Select(FxKind::Noise)));
+        d.apply(fx(FxCmd::Depth(1.0)));
+        d.apply(fx(FxCmd::On(true)));
+        mains(&mut d, 100, |_, _| {});
+        d.apply(fx(FxCmd::Channel(FxChannel::A)));
+        d.apply(fx(FxCmd::Select(FxKind::Reverb)));
+        d.apply(fx(FxCmd::Beats(16.0)));
+        d.apply(fx(FxCmd::On(true)));
+        mains(&mut d, 20, |_, _| {});
+        // The arrangement starts.
+        d.apply(DeckCmd::StopAll);
+        let mut main = vec![vec![0.0f32; BLOCK]; 2];
+        let mut heard_late = 0.0f32;
+        for b in 0..120 {
+            main.iter_mut().for_each(|c| c.fill(0.0));
+            d.render_with(&mut main, BLOCK, true);
+            d.limit_output(&mut main, BLOCK, true);
+            if b > 10 {
+                heard_late = heard_late.max(peak(&main[0])).max(peak(&main[1]));
+            }
+        }
+        assert!(!d.state().fx.on && !d.state().fx.ringing);
+        assert_eq!(heard_late, 0.0, "only the arrangement after a short drain");
+        assert!(!d.awake(), "the decks sleep");
     }
 }

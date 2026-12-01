@@ -119,6 +119,9 @@ pub trait Controller {
     fn events(&mut self, ctx: &Ctx) -> Vec<MidiMessage>;
     /// True when the lights should all be sent again (the pads changed mode).
     fn take_resend(&mut self) -> bool;
+    /// The lights are all being sent again (an output opened, a full queue, a resend): what
+    /// the layout sends as one-off events (`events`) is to be sent again too.
+    fn lights_reset(&mut self) {}
     /// The other half of a 14-bit control `msg` belongs to (its LSB for an MSB, and back), so
     /// a MIDI Learn mapping of either half covers both.
     fn twin(&self, msg: &MidiMessage) -> Option<MidiControl>;
@@ -359,6 +362,7 @@ pub fn frame(app: &mut SoundApp, now: f64) {
         let Some(out) = d.out else { continue };
         if d.logic.take_resend() || lost {
             d.mirror.reset();
+            d.logic.lights_reset();
         }
         let lights = d.logic.lights(&ctx);
         for m in d.logic.events(&ctx) {
@@ -416,6 +420,7 @@ fn upkeep_outputs(app: &mut SoundApp, now: f64) {
                 d.backoff = REFRESH_S;
                 // A new connection: every light again.
                 d.mirror.reset();
+                d.logic.lights_reset();
             }
             Err(e) => d.out_error = Some(e.to_string()),
         }

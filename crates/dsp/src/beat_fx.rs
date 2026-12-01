@@ -42,16 +42,29 @@
 //! **Switching without clicks.** Each effect has its own gate (a [`RAMP_S`] linear ramp), depth
 //! (smoothed) and beat length, so ON and OFF ramp, a new effect crossfades with the old one,
 //! and an effect with a tail left behind (switched away or OFF) keeps ringing until it dies
-//! (silent below −100 dB for longer than its delay); then it rests and costs nothing. A delay
+//! (its output, before the depth, silent below −100 dB for longer than its delay); then its
+//! delay lines are cleared, so nothing left in them can come back at the next ON, and it rests
+//! and costs nothing. [`BeatFx::stop`] (the decks stopping for the arrangement) puts everything
+//! off and fades the tails out over [`STOP_S`]. A delay
 //! time follows a small tempo change by gliding (its read point moves at most [`TAP_SLEW`] of a
 //! frame a frame: a pitch bend of at most 5 %) and crossfades to a new beat length over
 //! [`TAP_XFADE_S`] (equal power), so the repeats never jump or warble. With nothing on and
 //! nothing ringing [`BeatFx::process`] leaves the audio untouched.
 //!
+//! **Beat phase.** Trans follows the host's beat position all the time; the Flanger, Phaser and
+//! Filter sweeps start at ON in phase with it (beat / beat length), so a sweep sits on the grid
+//! and plays the same live and in an arrangement.
+//!
 //! **Memory.** Everything is allocated by [`BeatFx::new`]: the delay lines hold 4 beats at
 //! [`MIN_BPM`] (4 s; Spiral 1 s) at the sample rate given, about 9 MB a unit at 48 kHz (36 MB at
-//! 192 kHz). Tempos below [`MIN_BPM`] play as [`MIN_BPM`]; an unknown tempo as [`DEFAULT_BPM`].
-//! Nothing allocates, locks or blocks once built.
+//! 192 kHz). They are sized for at most [`MAX_BUFFER_SR`]: above it the longest beat lengths at
+//! the slowest tempos are held to what the lines hold (shorter, never out of bounds). Tempos
+//! below [`MIN_BPM`] play as [`MIN_BPM`]; an unknown tempo as [`DEFAULT_BPM`]. Clearing a dead
+//! tail's lines writes them once (about 2 MB at 48 kHz, well under a millisecond). Nothing
+//! allocates, locks or blocks once built.
+//!
+//! Spiral's pitch shifter reads through a [`SPIRAL_WINDOW_S`] window, so each climbing repeat
+//! wanders up to ±5 ms around the beat.
 
 use crate::Plugin;
 use crate::biquad::FilterType;
@@ -85,6 +98,12 @@ pub const SPIRAL_FEEDBACK: f32 = 0.7;
 pub const SPIRAL_SEMITONES: f32 = 2.0;
 /// Noise at full depth (peak gain of the white noise before its filter).
 pub const NOISE_GAIN: f32 = 0.3;
+/// [`BeatFx::stop`] fades everything out over this (seconds).
+pub const STOP_S: f64 = 0.06;
+/// The highest sample rate the delay lines are sized for.
+pub const MAX_BUFFER_SR: f32 = 192_000.0;
+/// Spiral's pitch shifter's window (seconds).
+pub const SPIRAL_WINDOW_S: f32 = 0.02;
 
 /// The most beats Echo, Delay and Roll hold (at [`MIN_BPM`]).
 const LONG_BEATS: f64 = 4.0;
@@ -94,7 +113,6 @@ const DEPTH_MS: f32 = 20.0;
 /// Below this a tail counts as silent (−100 dB).
 const SILENT: f32 = 1e-5;
 const ECHO_DAMP_HZ: f32 = 6_000.0;
-const SPIRAL_WINDOW_S: f32 = 0.04;
 const SPIRAL_HP_HZ: f32 = 250.0;
 const FLANGER_FEEDBACK: f32 = 0.6;
 const PHASER_FEEDBACK: f32 = 0.5;
@@ -255,6 +273,16 @@ struct Ctx {
     /// The host's beat position at the block's first frame, and beats a frame.
     beat0: f64,
     per_frame: f64,
+    /// Noise's level over the block (from, to): the channel fader on a deck.
+    noise: (f32, f32),
+}
+
+impl Ctx {
+    /// The sweep's phase (cycles) at the block's first frame, on the beat grid.
+    fn grid_phase(&self) -> f64 {
+        let p = (self.beat0 / self.beats.max(1e-6)).rem_euclid(1.0);
+        if p.is_finite() { p } else { 0.0 }
+    }
 }
 
 type Stereo = [Vec<f32>; 2];
@@ -330,8 +358,15 @@ impl Echo {
         self.lp = [0.0; 2];
     }
 
-    fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) {
+    fn clear(&mut self) {
+        self.lines.iter_mut().for_each(DelayLine::clear);
+        self.lp = [0.0; 2];
+    }
+
+    /// Renders the block; returns its peak before the depth (what the tail still holds).
+    fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) -> f32 {
         self.time.set(c.len);
+        let mut peak = 0.0f32;
         for i in 0..n {
             let t = self.time.next();
             let (gi, di) = (at(g, i), at(d, i));
@@ -339,9 +374,11 @@ impl Echo {
                 let y = tapped(line, t, 0.0);
                 *lp = flush(y + (*lp - y) * self.damp);
                 line.push(flush(at(x, i) * gi + ECHO_FEEDBACK * *lp));
+                peak = peak.max(y.abs());
                 put(w, i, di * y);
             }
         }
+        peak
     }
 }
 
@@ -357,8 +394,14 @@ impl PingPong {
         self.time.start(len);
     }
 
-    fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) {
+    fn clear(&mut self) {
+        self.lines.iter_mut().for_each(DelayLine::clear);
+    }
+
+    /// Renders the block; returns its peak before the depth.
+    fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) -> f32 {
         self.time.set(c.len);
+        let mut peak = 0.0f32;
         let [l, r] = &mut self.lines;
         let [dl, dr] = dry;
         let [wl, wr] = wet;
@@ -368,10 +411,12 @@ impl PingPong {
             let (yl, yr) = (tapped(l, t, 0.0), tapped(r, t, 0.0));
             l.push(flush(m + DELAY_FEEDBACK * yr));
             r.push(flush(yl));
+            peak = peak.max(yl.abs()).max(yr.abs());
             let di = at(d, i);
             put(wl, i, di * yl);
             put(wr, i, di * yr);
         }
+        peak
     }
 }
 
@@ -421,8 +466,17 @@ impl Spiral {
         self.time.start(len);
     }
 
-    fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) {
+    fn clear(&mut self) {
+        for l in self.input.iter_mut().chain(self.repeats.iter_mut()).chain(self.shift.iter_mut().map(|s| &mut s.line)) {
+            l.clear();
+        }
+        self.hp = [(0.0, 0.0); 2];
+    }
+
+    /// Renders the block; returns its peak before the depth.
+    fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) -> f32 {
         self.time.set(c.len);
+        let mut peak = 0.0f32;
         let ratio = 2f32.powf(SPIRAL_SEMITONES / 12.0);
         let a = self.hp_coef;
         for i in 0..n {
@@ -444,9 +498,11 @@ impl Spiral {
                 let h = flush(a * (y1 + s - x1));
                 *hp = (s, h);
                 rep.push(h);
+                peak = peak.max(y.abs());
                 put(w, i, di * y);
             }
         }
+        peak
     }
 }
 
@@ -471,7 +527,8 @@ impl Verb {
         self.buf = vec![vec![0.0; max_block]; 2];
     }
 
-    fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) {
+    /// Renders the block; returns its peak before the depth.
+    fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) -> f32 {
         // The decay glides (at most 3 % a block): a step in the network's feedback gains would
         // click when it comes round the delay lines.
         let target = (c.len / f64::from(c.sr)).clamp(0.1, 20.0) as f32;
@@ -486,11 +543,15 @@ impl Verb {
             }
         }
         self.plate.process(&mut self.buf, n);
+        let mut peak = 0.0f32;
         for (w, b) in wet.iter_mut().zip(self.buf.iter()) {
             for (i, s) in w.iter_mut().take(n).enumerate() {
-                *s = at(b, i) * at(d, i);
+                let y = at(b, i);
+                peak = peak.max(y.abs());
+                *s = y * at(d, i);
             }
         }
+        peak
     }
 }
 
@@ -517,8 +578,8 @@ struct Flanger {
 }
 
 impl Flanger {
-    fn start(&mut self) {
-        self.phase = 0.0;
+    fn start(&mut self, c: &Ctx) {
+        self.phase = c.grid_phase();
         self.fb = [0.0; 2];
         self.lines.iter_mut().for_each(DelayLine::clear);
     }
@@ -554,8 +615,8 @@ struct Phaser {
 }
 
 impl Phaser {
-    fn start(&mut self) {
-        *self = Phaser::default();
+    fn start(&mut self, c: &Ctx) {
+        *self = Phaser { phase: c.grid_phase(), ..Phaser::default() };
     }
 
     fn render(&mut self, dry: &Stereo, wet: &mut Stereo, g: &[f32], d: &[f32], n: usize, c: &Ctx) {
@@ -595,8 +656,8 @@ struct Sweep {
 }
 
 impl Sweep {
-    fn start(&mut self) {
-        self.phase = 0.0;
+    fn start(&mut self, c: &Ctx) {
+        self.phase = c.grid_phase();
         self.svf.iter_mut().flatten().for_each(Svf::reset);
     }
 
@@ -788,7 +849,8 @@ impl Noise {
                     b.set(FilterType::HighPass, f, 1.2, 0.0, c.sr);
                 }
             }
-            let level = NOISE_GAIN * amount * at(g, i);
+            let fader = c.noise.0 + (c.noise.1 - c.noise.0) * (i + 1) as f32 / n.max(1) as f32;
+            let level = NOISE_GAIN * amount * at(g, i) * fader;
             for ((rng, [a, b]), w) in self.rng.iter_mut().zip(self.svf.iter_mut()).zip(wet.iter_mut()) {
                 let y = b.process_sample(a.process_sample(rng.bipolar()));
                 put(w, i, level * y);
@@ -846,6 +908,11 @@ pub struct BeatFx {
     wet: Stereo,
     gate: Vec<f32>,
     dep: Vec<f32>,
+    /// A stop's fade: frames left and its length ([`BeatFx::stop`]).
+    stopping: Option<(usize, usize)>,
+    /// Noise's level (a deck's channel fader), and the last block's.
+    noise_level: f32,
+    noise_was: f32,
 }
 
 /// Depth at first: half.
@@ -857,8 +924,9 @@ impl BeatFx {
     pub fn new(sample_rate: f32, max_block: usize) -> BeatFx {
         let sr = sane_sr(sample_rate);
         let max_block = max_block.clamp(16, 16_384);
-        let long = frames_of(LONG_BEATS, MIN_BPM, sr).ceil() as usize + 8;
-        let short = frames_of(SHORT_BEATS, MIN_BPM, sr).ceil() as usize + 8;
+        let lines_sr = sr.min(MAX_BUFFER_SR);
+        let long = frames_of(LONG_BEATS, MIN_BPM, lines_sr).ceil() as usize + 8;
+        let short = frames_of(SHORT_BEATS, MIN_BPM, lines_sr).ceil() as usize + 8;
         let mut echo = Echo { damp: (-std::f32::consts::TAU * ECHO_DAMP_HZ / sr).exp(), ..Echo::default() };
         let mut delay = PingPong::default();
         let mut spiral = Spiral { hp_coef: (-std::f32::consts::TAU * SPIRAL_HP_HZ / sr).exp(), ..Spiral::default() };
@@ -915,6 +983,9 @@ impl BeatFx {
             wet: buf(),
             gate: vec![0.0; max_block],
             dep: vec![0.0; max_block],
+            stopping: None,
+            noise_level: 1.0,
+            noise_was: 1.0,
         }
     }
 
@@ -1010,6 +1081,27 @@ impl BeatFx {
         }
     }
 
+    /// Noise's level from the next block (0..=1): a deck's channel fader, since the unit is
+    /// after it. Ramped over the block.
+    pub fn set_noise_level(&mut self, level: f32) {
+        if level.is_finite() {
+            self.noise_level = level.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Everything off now, tails too: they fade out over [`STOP_S`], then the unit is reset and
+    /// rests (the decks stopping because the arrangement plays). No allocation.
+    pub fn stop(&mut self) {
+        self.set_on(false);
+        for s in self.slots.iter_mut() {
+            s.target = 0.0;
+        }
+        if self.active() && self.stopping.is_none() {
+            let n = ((STOP_S * f64::from(self.sr)) as usize).max(1);
+            self.stopping = Some((n, n));
+        }
+    }
+
     /// The tempo for the next block (bpm; clamped to [`MIN_BPM`]..[`MAX_BPM`], [`DEFAULT_BPM`]
     /// when not finite or not positive) and the beat position at its first frame, when known
     /// (else it runs on from the last).
@@ -1027,15 +1119,14 @@ impl BeatFx {
             s.depth.snap();
         }
         let fx = &mut self.fx;
-        for l in fx.echo.lines.iter_mut().chain(fx.delay.lines.iter_mut()).chain(fx.spiral.input.iter_mut()).chain(fx.spiral.repeats.iter_mut()) {
-            l.clear();
-        }
-        fx.echo.lp = [0.0; 2];
-        fx.spiral.hp = [(0.0, 0.0); 2];
+        fx.echo.clear();
+        fx.delay.clear();
+        fx.spiral.clear();
         fx.reverb.plate.reset();
-        fx.flanger.start();
+        fx.flanger.lines.iter_mut().for_each(DelayLine::clear);
         fx.roll.ring.iter_mut().for_each(|r| r.iter_mut().for_each(|x| *x = 0.0));
         fx.roll.old = None;
+        self.stopping = None;
         let on = self.on;
         self.set_on(on);
     }
@@ -1056,7 +1147,16 @@ impl BeatFx {
             self.chunk(l, r, done, n, per_frame);
             done += n;
             self.beat += n as f64 * per_frame;
+            if let Some((left, _)) = self.stopping.as_mut() {
+                *left = left.saturating_sub(n);
+                if *left == 0 {
+                    // Faded out: silent, cleared and at rest.
+                    self.reset();
+                    break;
+                }
+            }
         }
+        self.noise_was = self.noise_level;
     }
 
     fn chunk(&mut self, l: &mut [f32], r: &mut [f32], off: usize, n: usize, per_frame: f64) {
@@ -1072,7 +1172,7 @@ impl BeatFx {
                 continue;
             }
             let len = frames_of(slot.beats, self.bpm, self.sr);
-            let ctx = Ctx { sr: self.sr, beats: slot.beats, len, beat0: self.beat, per_frame };
+            let ctx = Ctx { sr: self.sr, beats: slot.beats, len, beat0: self.beat, per_frame, noise: (self.noise_was, self.noise_level) };
             if !slot.alive {
                 slot.alive = true;
                 slot.quiet = 0;
@@ -1082,9 +1182,9 @@ impl BeatFx {
                     FxKind::Delay => fx.delay.start(len),
                     FxKind::Spiral => fx.spiral.start(len),
                     FxKind::Reverb => {}
-                    FxKind::Flanger => fx.flanger.start(),
-                    FxKind::Phaser => fx.phaser.start(),
-                    FxKind::Filter => fx.filter.start(),
+                    FxKind::Flanger => fx.flanger.start(&ctx),
+                    FxKind::Phaser => fx.phaser.start(&ctx),
+                    FxKind::Filter => fx.filter.start(&ctx),
                     FxKind::Roll => fx.roll.start(len, slot.beats),
                     FxKind::Trans => fx.trans.start(),
                     FxKind::Noise => fx.noise.start(),
@@ -1101,34 +1201,61 @@ impl BeatFx {
                 w.iter_mut().take(n).for_each(|x| *x = 0.0);
             }
             let (dry, wet, g, d, fx) = (&self.dry, &mut self.wet, &self.gate[..], &self.dep[..], &mut self.fx);
-            match kind {
+            // A tail's peak is taken before its depth: at LEVEL 0 it still rings in its lines.
+            let held = match kind {
                 FxKind::Echo => fx.echo.render(dry, wet, g, d, n, &ctx),
                 FxKind::Reverb => fx.reverb.render(dry, wet, g, d, n, &ctx),
                 FxKind::Delay => fx.delay.render(dry, wet, g, d, n, &ctx),
-                FxKind::Flanger => fx.flanger.render(dry, wet, g, d, n, &ctx),
-                FxKind::Phaser => fx.phaser.render(dry, wet, g, d, n, &ctx),
-                FxKind::Filter => fx.filter.render(dry, wet, g, d, n, &ctx),
-                FxKind::Roll => fx.roll.render(dry, wet, g, d, n, &ctx),
-                FxKind::Trans => fx.trans.render(dry, wet, g, d, n, &ctx),
                 FxKind::Spiral => fx.spiral.render(dry, wet, g, d, n, &ctx),
-                FxKind::Noise => fx.noise.render(wet, g, d, n, &ctx),
-            }
-            let mut peak = 0.0f32;
+                FxKind::Flanger => {
+                    fx.flanger.render(dry, wet, g, d, n, &ctx);
+                    0.0
+                }
+                FxKind::Phaser => {
+                    fx.phaser.render(dry, wet, g, d, n, &ctx);
+                    0.0
+                }
+                FxKind::Filter => {
+                    fx.filter.render(dry, wet, g, d, n, &ctx);
+                    0.0
+                }
+                FxKind::Roll => {
+                    fx.roll.render(dry, wet, g, d, n, &ctx);
+                    0.0
+                }
+                FxKind::Trans => {
+                    fx.trans.render(dry, wet, g, d, n, &ctx);
+                    0.0
+                }
+                FxKind::Noise => {
+                    fx.noise.render(wet, g, d, n, &ctx);
+                    0.0
+                }
+            };
+            // A stop fades everything out.
+            let fade = self.stopping.map(|(left, len)| (left as f32, len.max(1) as f32));
             for (dst, w) in [&mut *l, &mut *r].into_iter().zip(self.wet.iter()) {
                 for (i, v) in w.iter().take(n).enumerate() {
                     let v = if v.is_finite() { *v } else { 0.0 };
-                    peak = peak.max(v.abs());
+                    let k = fade.map_or(1.0, |(left, len)| ((left - i as f32 - 1.0) / len).clamp(0.0, 1.0));
                     if let Some(s) = dst.get_mut(off + i) {
-                        *s += v;
+                        *s += v * k;
                     }
                 }
             }
             if slot.target <= 0.0 && slot.gate <= 0.0 {
                 if kind.tail() {
-                    slot.quiet = if fed || peak > SILENT { 0 } else { slot.quiet.saturating_add(n) };
+                    slot.quiet = if fed || held > SILENT { 0 } else { slot.quiet.saturating_add(n) };
                     let hold = if kind == FxKind::Reverb { 0.3 * f64::from(self.sr) } else { len + 0.05 * f64::from(self.sr) };
                     if slot.quiet as f64 > hold {
                         slot.alive = false;
+                        // What is left in its lines (below −100 dB) never comes back at the next ON.
+                        match kind {
+                            FxKind::Echo => self.fx.echo.clear(),
+                            FxKind::Delay => self.fx.delay.clear(),
+                            FxKind::Spiral => self.fx.spiral.clear(),
+                            _ => self.fx.reverb.plate.reset(),
+                        }
                     }
                 } else {
                     slot.alive = false;
@@ -1139,18 +1266,22 @@ impl BeatFx {
         }
     }
 
-    /// How long the effect selected rings after OFF (frames): its tail, for a host's tail
-    /// length.
+    /// How long the unit rings after OFF (frames): the longest tail of the effect selected and
+    /// those still sounding, for a host's tail length.
     pub fn tail_frames(&self) -> usize {
-        let len = frames_of(self.beats, self.bpm, self.sr);
         let repeats = |fb: f32| 60.0 / (-20.0 * f64::from(fb).log10()) + 1.0;
-        let frames = match self.kind {
-            FxKind::Echo => len * repeats(ECHO_FEEDBACK),
-            FxKind::Delay => 2.0 * len * repeats(DELAY_FEEDBACK),
-            FxKind::Spiral => len * repeats(SPIRAL_FEEDBACK),
-            FxKind::Reverb => (len * 1.3).max(0.1 * f64::from(self.sr)),
-            _ => RAMP_S * f64::from(self.sr),
+        let tail = |kind: FxKind, beats: f64| {
+            let len = frames_of(beats, self.bpm, self.sr);
+            match kind {
+                FxKind::Echo => len * repeats(ECHO_FEEDBACK),
+                FxKind::Delay => 2.0 * len * repeats(DELAY_FEEDBACK),
+                FxKind::Spiral => len * repeats(SPIRAL_FEEDBACK),
+                FxKind::Reverb => (len * 1.3).max(0.1 * f64::from(self.sr)),
+                _ => RAMP_S * f64::from(self.sr),
+            }
         };
+        let selected = tail(self.kind, self.beats);
+        let frames = FxKind::ALL.into_iter().zip(self.slots.iter()).filter(|(_, s)| s.alive).map(|(k, s)| tail(k, s.beats)).fold(selected, f64::max);
         frames.clamp(0.0, 120.0 * f64::from(self.sr)) as usize
     }
 
@@ -1433,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn processing_never_grows_or_reallocates() {
+    fn processing_keeps_every_buffer_it_was_built_with() {
         let mut fx = BeatFx::new(SR, 512);
         let before = fx.storage();
         let x = sine(48_000 * 2, 330.0, 0.5);
@@ -1456,6 +1587,69 @@ mod tests {
             }
         }
         assert_eq!(fx.storage(), before);
+    }
+
+    #[test]
+    fn a_tail_silenced_by_its_depth_never_comes_back_at_the_next_on() {
+        for k in [FxKind::Echo, FxKind::Delay, FxKind::Spiral, FxKind::Reverb] {
+            let mut fx = unit(k, 1.0, 1.0);
+            fx.set_on(true);
+            let x = sine(4_800, 440.0, 0.5);
+            run(&mut fx, &x, |_, _| {});
+            fx.set_on(false);
+            fx.set_depth(0.0);
+            // Two seconds at LEVEL 0: the tail rings on in its lines, unheard, then dies.
+            run(&mut fx, &vec![0.0; 48_000 * 20], |_, _| {});
+            assert!(!fx.active(), "{k:?}: the tail died");
+            fx.set_depth(1.0);
+            fx.set_on(true);
+            let out = run(&mut fx, &vec![0.0; 48_000 * 3], |_, _| {});
+            let peak = out[0].iter().chain(out[1].iter()).fold(0.0f32, |m, v| m.max(v.abs()));
+            assert!(peak < 1e-6, "{k:?}: a ghost of the old tail: {peak}");
+        }
+    }
+
+    #[test]
+    fn stop_fades_everything_out_fast_and_rests() {
+        for k in [FxKind::Noise, FxKind::Echo, FxKind::Reverb] {
+            let mut fx = unit(k, 4.0f64.min(k.beats().last().copied().unwrap_or(1.0)), 1.0);
+            fx.set_on(true);
+            let x = sine(48_000, 220.0, 0.5);
+            run(&mut fx, &x, |_, _| {});
+            fx.stop();
+            assert!(!fx.on());
+            let out = run(&mut fx, &vec![0.0; 9_600], |_, _| {});
+            assert!(!fx.active(), "{k:?}: at rest after the fade");
+            let after = (STOP_S * 48_000.0) as usize + BLOCK;
+            assert!(out[0][after..].iter().all(|v| *v == 0.0), "{k:?}: silent after {STOP_S} s");
+            assert!(max_jump(&out[0][..after]) < 0.5, "{k:?}: faded, not cut");
+        }
+    }
+
+    #[test]
+    fn noise_follows_its_level_and_sweeps_start_on_the_grid() {
+        let mut fx = unit(FxKind::Noise, 1.0, 1.0);
+        fx.set_on(true);
+        fx.set_noise_level(0.0);
+        let out = run(&mut fx, &vec![0.0; 24_000], |_, _| {});
+        assert!(out[0][BLOCK..].iter().all(|v| v.abs() < 1e-6), "a downed fader silences the noise (after its ramp)");
+        // The filter sweep at ON a quarter of the way through its period: on the grid, it is
+        // already a quarter down (the same wherever ON lands in the block).
+        let mut a = unit(FxKind::Filter, 4.0, 1.0);
+        a.set_tempo(120.0, Some(1.0));
+        a.set_on(true);
+        let x = sine(4_800, 3_000.0, 0.5);
+        let out = run(&mut a, &x, |_, _| {});
+        let mut b = unit(FxKind::Filter, 4.0, 1.0);
+        b.set_tempo(120.0, Some(0.0));
+        b.set_on(true);
+        let ref_out = run(&mut b, &x, |_, _| {});
+        assert!(
+            rms(&out[0][2_400..]) < 0.8 * rms(&ref_out[0][2_400..]),
+            "already swept down: {} {}",
+            rms(&out[0][2_400..]),
+            rms(&ref_out[0][2_400..])
+        );
     }
 
     #[test]
