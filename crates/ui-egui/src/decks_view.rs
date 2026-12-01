@@ -150,6 +150,9 @@ struct Hold {
 pub enum PadView {
     #[default]
     HotCue,
+    Loop,
+    Jump,
+    Fx,
     Sampler,
 }
 
@@ -158,6 +161,10 @@ pub enum PadView {
 pub struct DecksView {
     /// What each deck's pads show.
     pub pad_view: [PadView; 2],
+    /// Each deck's bank of sections the ✦ button puts on the pads (0: the first 8).
+    section_bank: [usize; 2],
+    /// A FX pad held down.
+    pub fx_hold: Option<FxHold>,
     /// Each deck's phrase length (bars; 0: the default).
     phrase: [u32; 2],
     /// The sampler's pads were asked back from the bank (once the audio engine is up).
@@ -441,6 +448,7 @@ fn release(app: &mut SoundApp, d: DeckId, h: Hold) {
 /// key is up, the Decks tab is not shown or the app has lost focus, so a preview never keeps
 /// playing on its own.
 pub fn release_holds(app: &mut SoundApp, ctx: &egui::Context) {
+    release_fx_pad(app, ctx);
     let shown = app.ui.window == MainWindow::Decks;
     for d in DeckId::ALL {
         let i = d.index();
@@ -1080,10 +1088,12 @@ fn transport(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState,
     // Row 2: the pads (hot cues or the sampler), under their mode switch.
     // The pads take the height the rows below leave, so the rows reach the panel's foot.
     let row_h = KEY_ROW;
-    let pad_h = (r.height() - row.height() - 2.0 * row_h - 3.0 * 10.0).clamp(80.0, 148.0);
-    let area = Rect::from_min_size(pos2(r.min.x, row.max.y + 6.0), vec2(r.width(), pad_h + 4.0));
+    let pad_h = (r.height() - row.height() - 2.0 * row_h - 3.0 * 10.0 - PAD_TABS - 4.0).clamp(80.0, 148.0);
+    let area = Rect::from_min_size(pos2(r.min.x, row.max.y + 6.0), vec2(r.width(), pad_h + 4.0 + PAD_TABS + 4.0));
     let view = pad_mode_row(app, ui, Rect::from_min_size(area.min, vec2(area.width(), PAD_TABS)), d);
-    let pads = Rect::from_min_max(pos2(area.min.x, area.min.y + PAD_TABS + 4.0), area.max);
+    let foot = Rect::from_min_max(pos2(area.min.x, area.max.y - PAD_TABS), area.max);
+    pad_footer(app, ui, foot, d, view);
+    let pads = Rect::from_min_max(pos2(area.min.x, area.min.y + PAD_TABS + 4.0), pos2(area.max.x, foot.min.y - 4.0));
     // A named list: A–D (1–4) down the left, E–H (5–8) down the right.
     let rows = HOT_CUES.div_ceil(2);
     let (cw, rh) = ((pads.width() - gap) / 2.0, ((pads.height() - 4.0 * (rows as f32 - 1.0)) / rows as f32).min(34.0));
@@ -1093,10 +1103,11 @@ fn transport(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState,
         match view {
             PadView::HotCue => pad(app, ui, pr, d, s, k, track),
             PadView::Sampler => sampler_pad(app, ui, pr, d.index() * sampler::PADS + k),
+            PadView::Loop | PadView::Jump | PadView::Fx => perf_pad(app, ui, pr, d, s, k, view, track),
         }
     }
     // Row 3: beat loops.
-    let lr = Rect::from_min_size(pos2(r.min.x, pads.max.y + 10.0), vec2(r.width(), row_h));
+    let lr = Rect::from_min_size(pos2(r.min.x, area.max.y + 8.0), vec2(r.width(), row_h));
     let loop_beats = loop_length(app, d, s);
     let small = 8;
     let lw = (lr.width() - gap * (small as f32 - 1.0)) / small as f32;
@@ -1223,8 +1234,13 @@ fn cue_name(slot: usize, s: &DeckState, track: Option<&DeckTrack>, sr: f64) -> O
 /// (held while stopped: plays from it) or set; Shift+click or right-click clears.
 fn pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, slot: usize, track: Option<&DeckTrack>) {
     let t = Tokens::current();
-    let set = s.hot.get(slot).copied().flatten().is_some();
-    let colour = hot_cue_colour(slot);
+    let at = s.hot.get(slot).copied().flatten();
+    let set = at.is_some();
+    // A cue on a section's start takes the section's colour (as ✦ SECTIONS puts them).
+    let half_beat = track.and_then(|t| t.grid.as_ref()).zip(at).map_or(1.0, |(g, a)| g.period_at(a) / 2.0);
+    let colour = at
+        .and_then(|a| track.and_then(|t| deck_wave::section_at(t, a, half_beat)))
+        .map_or_else(|| hot_cue_colour(slot), |x| deck_wave::section_colour(&x.label));
     let letter = hot_cue_letter(slot);
     let label = format!("Deck {} Hot Cue {letter}", name(d));
     let resp = ui.interact(r, Id::new(("decks_pad", d.id(), slot)), Sense::click());
@@ -1296,8 +1312,9 @@ fn pad_mode_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) -> PadView 
     let t = Tokens::current();
     let i = d.index();
     let view = app.decks_view.pad_view.get(i).copied().unwrap_or_default();
-    let w = 74.0;
-    for (k, (label, v)) in [("HOT CUE", PadView::HotCue), ("SAMPLER", PadView::Sampler)].into_iter().enumerate() {
+    let w = (r.width() - 4.0 * 4.0) / 5.0;
+    let tabs = [("HOT CUE", PadView::HotCue), ("LOOP", PadView::Loop), ("JUMP", PadView::Jump), ("FX", PadView::Fx), ("SAMPLER", PadView::Sampler)];
+    for (k, (label, v)) in tabs.into_iter().enumerate() {
         let b = Rect::from_min_size(pos2(r.min.x + k as f32 * (w + 4.0), r.min.y), vec2(w, r.height()));
         let resp = button(ui, b, label, view == v, t.accent, &format!("Deck {} pads: {label}", name(d)), 10.0);
         if resp.clicked()
@@ -1306,9 +1323,18 @@ fn pad_mode_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) -> PadView 
             *x = v;
         }
     }
-    let view = app.decks_view.pad_view.get(i).copied().unwrap_or_default();
+    app.decks_view.pad_view.get(i).copied().unwrap_or_default()
+}
+
+/// The row under the pads: in hot cue view the section cues and their bank, in sampler view the
+/// sampler's volume.
+fn pad_footer(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, view: PadView) {
+    let t = Tokens::current();
+    if view == PadView::HotCue {
+        section_buttons(app, ui, Rect::from_min_size(r.min, vec2(200.0_f32.min(r.width()), r.height())), d);
+    }
     if view == PadView::Sampler {
-        let vr = Rect::from_min_max(pos2(r.max.x - 110.0, r.min.y), r.max);
+        let vr = Rect::from_min_max(pos2(r.max.x - 120.0, r.min.y), r.max);
         let id = Id::new(("sampler_volume", d.id()));
         let resp = ui.interact(vr, id, Sense::click_and_drag());
         let db = shown_value(app, id, app.engine.sampler.volume_db);
@@ -1333,7 +1359,166 @@ fn pad_mode_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) -> PadView 
         }
         resp.on_hover_text("The sampler's volume: drag sideways (double-click: −3 dB)");
     }
-    view
+}
+
+/// Beat loop pads (beats): ¼ ½ 1 2 down the left, 4 8 16 32 down the right.
+const LOOP_PADS: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+/// Beat jump pad sizes (beats): back down the left, on down the right.
+const JUMP_PADS: [f64; 4] = [1.0, 4.0, 16.0, 32.0];
+/// FX pads: (effect, beats, name). Held, the Beat FX play on the deck; let go, they stop (a
+/// tail rings on).
+const FX_PADS: [(&str, f64, &str); 8] = [
+    ("echo", 0.5, "Echo ½"),
+    ("echo", 1.0, "Echo 1"),
+    ("roll", 0.25, "Roll ¼"),
+    ("roll", 0.125, "Roll ⅛"),
+    ("trans", 0.25, "Trans ¼"),
+    ("spiral", 0.5, "Spiral ½"),
+    ("filter", 4.0, "Sweep 4"),
+    ("reverb", 1.0, "Reverb 1"),
+];
+
+/// A FX pad held: its deck and pad.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FxHold {
+    deck: DeckId,
+    pad: usize,
+}
+
+/// A performance pad (loop, jump or FX): its name, lit or not. Returns whether it was pressed
+/// this frame (pads play on the press).
+fn perf_cell(ui: &mut Ui, r: Rect, id: Id, name: &str, colour: Color32, lit: bool, enabled: bool, label: &str) -> bool {
+    let t = Tokens::current();
+    let resp = ui.interact(r, id, Sense::click());
+    let p = ui.painter();
+    let bg = if lit {
+        colour.gamma_multiply(0.35)
+    } else if resp.hovered() && enabled {
+        t.button_hi
+    } else {
+        t.window_bg
+    };
+    p.rect_filled(r, 3.0, bg);
+    let bar = Rect::from_min_size(r.min, vec2(4.0, r.height()));
+    p.rect_filled(bar, 2.0, if enabled { colour } else { colour.gamma_multiply(0.3) });
+    let text = if enabled { if lit { Color32::WHITE } else { t.text } } else { t.text_dim.gamma_multiply(0.6) };
+    p.text(pos2(r.min.x + 12.0, r.center().y), Align2::LEFT_CENTER, name, bold(12.5), text);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, lit, label));
+    enabled && resp.hovered() && ui.input(|i| i.pointer.primary_pressed())
+}
+
+/// Pad `k` (0–7) of deck `d` in the loop, jump or FX view.
+fn perf_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, k: usize, view: PadView, track: Option<&DeckTrack>) {
+    let gridded = track.is_some_and(|t| t.grid.is_some());
+    let id = Id::new(("decks_perf_pad", d.id(), k));
+    let deck = name(d);
+    match view {
+        PadView::Loop => {
+            let Some(&b) = LOOP_PADS.get(k) else { return };
+            let playing = loop_length(app, d, s).is_some_and(|x| (x - b).abs() < 1e-6) && s.loop_on;
+            let label = format!("Deck {deck} Loop Pad {}", beats_label(b));
+            if perf_cell(
+                ui,
+                r,
+                id,
+                &format!("{} beat{}", fraction(b), if b > 1.0 { "s" } else { "" }),
+                Color32::from_rgb(0x2e, 0xc4, 0x6a),
+                playing,
+                gridded,
+                &label,
+            ) {
+                if playing {
+                    run(app, "deck.loop", json!({"deck": d.id(), "action": "exit"}));
+                } else {
+                    run(app, "deck.loop", json!({"deck": d.id(), "beats": b}));
+                }
+            }
+        }
+        PadView::Jump => {
+            let rows = HOT_CUES.div_ceil(2);
+            let (col, row) = (k / rows, k % rows);
+            let Some(&b) = JUMP_PADS.get(row) else { return };
+            let beats = if col == 0 { -b } else { b };
+            let name_ = if beats < 0.0 { format!("◀ {}", beats_label(b)) } else { format!("{} ▶", beats_label(b)) };
+            let label = format!("Deck {deck} Jump Pad {}", beats_label(beats));
+            if perf_cell(ui, r, id, &name_, Color32::from_rgb(0x3d, 0x7e, 0xf6), false, track.is_some(), &label) {
+                run(app, "deck.beatjump", json!({"deck": d.id(), "beats": beats}));
+            }
+        }
+        PadView::Fx => {
+            let Some(&(effect, beats, title)) = FX_PADS.get(k) else { return };
+            let held = app.decks_view.fx_hold == Some(FxHold { deck: d, pad: k });
+            let label = format!("Deck {deck} FX Pad {title}");
+            if perf_cell(ui, r, id, title, Color32::from_rgb(0x7c, 0x5c, 0xff), held, track.is_some(), &label) {
+                // Held: the Beat FX on this deck, this effect and length, until let go.
+                run(app, "deck.fx_select", json!({"effect": effect}));
+                run(app, "deck.fx_beat", json!({"beats": beats}));
+                run(app, "deck.fx_channel", json!({"channel": d.id()}));
+                run(app, "deck.fx_on", json!({"on": true}));
+                app.decks_view.fx_hold = Some(FxHold { deck: d, pad: k });
+            }
+        }
+        PadView::HotCue | PadView::Sampler => {}
+    }
+}
+
+/// Beats as a fraction where they are one (¼, ½, ⅛).
+fn fraction(b: f64) -> String {
+    match b {
+        x if (x - 0.125).abs() < 1e-9 => "⅛".into(),
+        x if (x - 0.25).abs() < 1e-9 => "¼".into(),
+        x if (x - 0.5).abs() < 1e-9 => "½".into(),
+        x => beats_label(x),
+    }
+}
+
+/// A FX pad let go (the pointer came up anywhere): the Beat FX go off.
+fn release_fx_pad(app: &mut SoundApp, ctx: &egui::Context) {
+    if app.decks_view.fx_hold.is_some() && !ctx.input(|i| i.pointer.primary_down()) {
+        app.decks_view.fx_hold = None;
+        run(app, "deck.fx_on", json!({"on": false}));
+    }
+}
+
+/// The ✦ SECTIONS button (hot cues on the track's sections, the bank shown) and the bank it puts
+/// on the pads (click: the next bank). Right-click ✦: replace every pad, the user's own too.
+fn section_buttons(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) {
+    let t = Tokens::current();
+    let i = d.index();
+    let track = app.engine.deck_tracks.get(i).cloned().flatten();
+    let n = track.as_ref().map_or(0, |t| t.sections.len());
+    let banks = n.div_ceil(HOT_CUES).max(1);
+    let bank = app.decks_view.section_bank.get(i).copied().unwrap_or(0).min(banks - 1);
+    let star = Rect::from_min_size(r.min, vec2(120.0, r.height()));
+    let resp = button(ui, star, "SECTION CUES", false, t.accent, &format!("Deck {} Hot Cues on Sections", name(d)), 10.0);
+    let apply = |app: &mut SoundApp, bank: usize, replace: bool| {
+        run(app, "deck.section_cues", json!({"deck": d.id(), "bank": bank + 1, "replace": replace}));
+    };
+    if resp.clicked() && n > 0 {
+        apply(app, bank, false);
+    }
+    let resp = resp.on_hover_text(if n == 0 {
+        "The track's sections onto the pads (this track has none: mixforge's analysis gives them)".to_string()
+    } else {
+        format!("Put the track's sections onto the pads ({n} sections; pads with your own cues are kept: right-click to replace them too)")
+    });
+    resp.context_menu(|ui| {
+        if ui.button("Replace All Pads with Sections").clicked() {
+            apply(app, bank, true);
+            ui.close();
+        }
+    });
+    let b = Rect::from_min_max(pos2(star.max.x + 4.0, r.min.y), r.max);
+    let letter = char::from(b'A'.saturating_add(u8::try_from(bank).unwrap_or(0)));
+    let resp = button(ui, b, &format!("BANK {letter}"), false, t.accent, &format!("Deck {} Section Bank", name(d)), 10.0);
+    if resp.clicked() && banks > 1 {
+        let next = (bank + 1) % banks;
+        if let Some(x) = app.decks_view.section_bank.get_mut(i) {
+            *x = next;
+        }
+        apply(app, next, false);
+    }
+    resp.on_hover_text(format!("Sections {}–{} of {n} (click: the next 8)", bank * HOT_CUES + 1, ((bank + 1) * HOT_CUES).min(n)));
 }
 
 /// How a loaded sample plays, for the status line ("loop, 16 beats" or "one-shot").

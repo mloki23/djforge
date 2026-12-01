@@ -75,6 +75,7 @@ pub fn palette() -> Vec<PaletteEntry> {
         add("Search Back 1 Beat".into(), "deck.jog", json!({"delta": -1.0, "mode": "search"}));
         add("Search Forward 1 Beat".into(), "deck.jog", json!({"delta": 1.0, "mode": "search"}));
         add("Sync".into(), "deck.sync", json!({"on": true}));
+        add("Hot Cues on Sections".into(), "deck.section_cues", json!({}));
         add("Sync Off".into(), "deck.sync", json!({"on": false}));
         add("Master Tempo On".into(), "deck.master_tempo", json!({"on": true}));
         add("Master Tempo Off".into(), "deck.master_tempo", json!({"on": false}));

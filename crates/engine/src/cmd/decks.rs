@@ -90,6 +90,15 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             |e, p| transport(e, p, "deck.loop")
         ),
+        cmd!(
+            noundo "deck.section_cues",
+            "Hot Cues on Sections",
+            [],
+            None,
+            "{deck: a|b, bank?: 1.. (the sections 8 at a time: 1 the first 8), replace?: bool (default false)} — puts hot cues on the track's sections (mixforge's: intro, groove, build, drop…), each on its section's first beat, in order onto the pads; a pad holding a hot cue the user set is kept unless `replace` (mixforge's computed cues, and cues on a section's start, are replaced). Pads left over are cleared; a track without sections changes nothing (`banks`: 0). They are kept for the track as hot cues set by hand are. Returns {deck, bank, banks, set: [{slot, section, seconds}], kept: [slots]}",
+            always,
+            section_cues
+        ),
         cmd!(noundo "deck.beatjump", "Deck Beat Jump", [], None, "{deck: a|b, beats: -64..=64 (non-zero)} — moves the playhead (and an active loop) by whole beats", always, |e, p| transport(e, p, "deck.beatjump")),
         cmd!(noundo "deck.eq", "Deck EQ", [], None, "{deck: a|b, band: low|mid|high, db: -80..=6 or \"kill\"} — the isolator EQ (crossovers 200 Hz and 2.5 kHz); -80 dB or less is a kill", always, |e, p| mixer(e, p, "deck.eq")),
         cmd!(noundo "deck.filter", "Deck Filter", [], None, "{deck: a|b, value: -1..=1} — the filter knob: 0 off, left a low-pass (to 80 Hz), right a high-pass (to 10 kHz), resonant", always, |e, p| mixer(e, p, "deck.filter")),
@@ -322,6 +331,58 @@ fn transport(e: &mut Engine, p: &Value, cmd: &str) -> Result<Value> {
         e.messages.push("The arrangement stopped: a deck plays".into());
     }
     Ok(send(e, c))
+}
+
+/// Hot cues on a track's sections (`deck.section_cues`): the bank of 8 sections (bank 1: the
+/// first 8) goes onto the pads, each on its section's first beat. Pads holding a cue of the
+/// user's own (not mixforge's computed one) are kept unless `replace`; the sections go onto the
+/// others in order.
+fn section_cues(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "deck.section_cues";
+    need_audio(e, CMD)?;
+    let deck = loaded(e, CMD, p)?;
+    let replace = bool_param(CMD, p, "replace", Some(false))?;
+    let Some(track) = e.deck_tracks.get(deck.index()).cloned().flatten() else { return Err(bad(CMD, "the deck is empty")) };
+    if track.sections.is_empty() {
+        // Nothing to put on the pads: said, and nothing changes.
+        e.messages.push("This track has no sections: mixforge's analysis gives them".into());
+        return Ok(json!({"deck": deck.id(), "bank": 1, "banks": 0, "set": [], "kept": [], "sections": 0}));
+    }
+    let banks = track.sections.len().div_ceil(HOT_CUES);
+    let bank = match p.get("bank") {
+        None | Some(Value::Null) => 1,
+        Some(v) => v
+            .as_u64()
+            .and_then(|b| usize::try_from(b).ok())
+            .filter(|b| (1..=banks).contains(b))
+            .ok_or_else(|| bad(CMD, format!("`bank` must be 1..={banks}")))?,
+    };
+    let rate = e.session().sample_rate.as_f64().max(1.0);
+    let snap = |at: f64| track.grid.as_ref().map_or(at, |g| g.pos_at(g.beat_at(at).round()));
+    let sections: Vec<(f64, String)> =
+        track.sections.iter().skip((bank - 1) * HOT_CUES).take(HOT_CUES).map(|x| (snap(x.start).max(0.0), x.label.clone())).collect();
+    let st = e.deck_status.decks.get(deck.index()).copied().unwrap_or_default();
+    // A pad is the user's when it holds a cue other than mixforge's for its slot and not on a
+    // section's start (where this command puts them).
+    let on_section = |h: f64| track.sections.iter().any(|x| (snap(x.start) - h).abs() < 1.0);
+    let own = |slot: usize| match st.hot.get(slot).copied().flatten() {
+        Some(h) => !track.cues.get(slot).copied().flatten().is_some_and(|c| (c - h).abs() < 1.0) && !on_section(h),
+        None => false,
+    };
+    let free: Vec<usize> = (0..HOT_CUES).filter(|s| replace || !own(*s)).collect();
+    let mut set = Vec::new();
+    for (slot, (at, label)) in free.iter().zip(sections.iter()) {
+        let seq = note_hotcue_edit(e, deck, *slot);
+        e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::HotCueAt { deck, n: *slot, at: *at, seq })));
+        set.push(json!({"slot": slot + 1, "section": label, "seconds": at / rate}));
+    }
+    // Pads left over (fewer sections than free pads) are cleared, so the bank reads as a whole.
+    for slot in free.iter().skip(sections.len()) {
+        let seq = note_hotcue_edit(e, deck, *slot);
+        e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::HotCue { deck, n: *slot, action: HotCueAction::Clear, seq })));
+    }
+    let kept: Vec<usize> = (0..HOT_CUES).filter(|s| !free.contains(s)).map(|s| s + 1).collect();
+    Ok(json!({"deck": deck.id(), "bank": bank, "banks": banks, "set": set, "kept": kept}))
 }
 
 /// A hot cue set or cleared: its number, sent with it. It is kept for the track once the deck

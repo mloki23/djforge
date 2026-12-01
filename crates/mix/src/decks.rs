@@ -836,6 +836,14 @@ pub enum DeckCmd {
         /// ([`DeckState::hot_seq`]), so the UI knows where the edit landed. 0 for none.
         seq: u64,
     },
+    /// Hot cue `n` set at source sample `at` (not the playhead): a section's start. `seq` as
+    /// [`DeckCmd::HotCue`]'s.
+    HotCueAt {
+        deck: DeckId,
+        n: usize,
+        at: f64,
+        seq: u64,
+    },
     Loop {
         deck: DeckId,
         action: LoopAction,
@@ -2435,6 +2443,18 @@ impl Decks {
             DeckCmd::HotCue { deck, n, action, seq } => {
                 if let Some(d) = self.deck(deck) {
                     d.hot_cue(n, action, seq, q, clock, xf);
+                }
+            }
+            DeckCmd::HotCueAt { deck, n, at, seq } => {
+                if let Some(d) = self.deck(deck)
+                    && d.loaded.is_some()
+                    && at.is_finite()
+                {
+                    let at = at.clamp(0.0, d.frames());
+                    if let Some(h) = d.hot.get_mut(n) {
+                        *h = Some(at);
+                    }
+                    d.hot_seq = d.hot_seq.max(seq);
                 }
             }
             DeckCmd::Loop { deck, action } => {
