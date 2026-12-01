@@ -710,6 +710,16 @@ fn clock_tenths(secs: f64) -> String {
     format!("{}{}:{:02}.{}", if neg { "-" } else { "" }, tenths / 600, (tenths / 10) % 60, tenths % 10)
 }
 
+/// The bar (1 from the grid's first downbeat; 0 and below before it) and the beat in it (1–4)
+/// at grid beat `beat` (fractional, 0 at the first downbeat). `None` when not finite.
+fn bar_beat(beat: f64) -> Option<(i64, u8)> {
+    if !beat.is_finite() {
+        return None;
+    }
+    let b = beat.floor().clamp(-1e12, 1e12) as i64;
+    Some((b.div_euclid(4) + 1, (b.rem_euclid(4) + 1) as u8))
+}
+
 fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64) {
     let t = Tokens::current();
     let i = d.index();
@@ -767,7 +777,24 @@ fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64
         let rate = if s.rate.is_finite() && s.rate > 0.05 { s.rate } else { 1.0 };
         let elapsed = ui.painter().text(pos2(inner.min.x, line), Align2::LEFT_TOP, clock_tenths(now), mono(19.0), t.text);
         let remain = format!("-{}", clock_tenths(((total - now) / rate).max(0.0)));
-        let rem = ui.painter().text(pos2(elapsed.max.x + 16.0, line), Align2::LEFT_TOP, remain, mono(19.0), t.text_dim);
+        let mut rem = ui.painter().text(pos2(elapsed.max.x + 16.0, line), Align2::LEFT_TOP, remain, mono(19.0), t.text_dim);
+        // The bar counter: bar.beat, and four lights with the beat lit (the downbeat white).
+        if let Some((bar, beat)) = tr.grid.as_ref().and_then(|g| bar_beat(g.beat_at(position))) {
+            let p = ui.painter();
+            let txt = p.text(pos2(rem.max.x + 18.0, line), Align2::LEFT_TOP, format!("{bar}.{beat}"), mono(19.0), tint);
+            let x0 = txt.max.x + 8.0;
+            for k in 0..4u8 {
+                let cell = Rect::from_min_size(pos2(x0 + f32::from(k) * 13.0, txt.center().y - 5.0), vec2(10.0, 10.0));
+                let fill = match (k + 1 == beat, k) {
+                    (true, 0) => Color32::WHITE,
+                    (true, _) => tint,
+                    _ => t.window_bg,
+                };
+                p.rect_filled(cell, 2.0, fill);
+                p.rect_stroke(cell, 2.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            }
+            rem = Rect::from_min_max(rem.min, pos2(x0 + 4.0 * 13.0, rem.max.y));
+        }
         // The grid's source, in words; a missing grid in the warning colour (no sync or loops).
         let (grid, colour) = tr.grid_from.map_or(("no beat grid: sync and loops off", t.rec), |g| (grid_source(g), t.text_dim));
         ui.painter().text(pos2(rem.max.x + 16.0, rem.center().y), Align2::LEFT_CENTER, grid, regular(10.5), colour);
@@ -1773,6 +1800,17 @@ fn channel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_bar_counter_counts_bars_and_beats_from_the_first_downbeat() {
+        use super::bar_beat;
+        let seen: Vec<(i64, u8)> = [0.0, 1.5, 2.0, 3.99, 4.0, 5.0, 7.0, 8.0].iter().filter_map(|b| bar_beat(*b)).collect();
+        assert_eq!(seen, [(1, 1), (1, 2), (1, 3), (1, 4), (2, 1), (2, 2), (2, 4), (3, 1)]);
+        // Before the first downbeat: the bar before it, its last beat.
+        assert_eq!(bar_beat(-0.5), Some((0, 4)));
+        assert_eq!(bar_beat(-4.0), Some((0, 1)));
+        assert_eq!(bar_beat(f64::NAN), None);
+    }
+
     use super::*;
 
     #[test]
