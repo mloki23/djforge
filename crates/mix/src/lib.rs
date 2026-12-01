@@ -67,6 +67,7 @@ pub use soundcraft_dsp::dj_strip;
 mod live;
 mod live_in;
 pub mod live_log;
+pub mod sampler;
 mod warp;
 pub use decks::{
     BLOCK_JUMPS, BeatGrid, DeckBlock, DeckCmd, DeckId, DeckJump, DeckState, DeckTrack, Decks, DecksBlock, DecksState, FxChannel, FxCmd, FxState,
@@ -77,6 +78,7 @@ pub use live::{
     ColumnPlay, LiveCmd, LivePlaying, LiveQueued, LiveStore, XFADE_S, column_of, pool_needs, pool_player_plays, slot_loops, slot_sources,
 };
 pub use live_in::{LIVE_INBOX, LiveEvent};
+pub use sampler::{PreparedSample, Sample, SampleMode, SamplerBlock, SamplerCmd, SamplerState, SlotState};
 pub use soundcraft_dsp::beat_fx::{self, FxKind};
 use warp::WarpPlayers;
 pub use warp::{PlayerStem, PreparedWarp, SOURCE_PLAYER, WarpPlayer, WarpRoom, played_sources};
@@ -611,6 +613,25 @@ impl MixEngine {
     /// the audio thread.
     pub fn drain_decks(&mut self) -> impl Iterator<Item = Box<PreparedDeck>> + '_ {
         self.decks.iter_mut().flat_map(|d| d.drain())
+    }
+
+    /// Puts `sample` on sampler slot `slot` (0-based; `None` clears it); returns what is to be
+    /// dropped off the audio thread (`sample` itself without decks).
+    pub fn sample_load(&mut self, slot: usize, sample: Option<Box<PreparedSample>>) -> Option<Box<PreparedSample>> {
+        match self.decks.as_mut() {
+            Some(d) => d.load_sample(slot, sample),
+            None => sample,
+        }
+    }
+
+    /// A sample the sampler let go of since last asked, to be dropped off the audio thread.
+    pub fn take_retired_sample(&mut self) -> Option<Box<PreparedSample>> {
+        self.decks.as_mut().and_then(|d| d.take_retired_sample())
+    }
+
+    /// Every sample the sampler holds, taken out (the engine is being replaced).
+    pub fn drain_samples(&mut self) -> impl Iterator<Item = Box<PreparedSample>> + '_ {
+        self.decks.iter_mut().flat_map(|d| d.drain_samples())
     }
 
     /// Queues a Live launch or stop for its sample (one that is due already takes effect at the

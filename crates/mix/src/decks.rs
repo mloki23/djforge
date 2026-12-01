@@ -85,6 +85,7 @@
 //! be dropped ([`Decks::load`], [`Decks::take_retired`], [`Decks::drain`]).
 
 use crate::dj_strip::{DjStrip, EqBand, FaderCurve, XfadeCurve, XfadeSide};
+use crate::sampler::{Clock, PreparedSample, SLOTS as SAMPLER_SLOTS, SampleMode, Sampler, SamplerBlock, SamplerCmd, SamplerState};
 use soundcraft_dsp::beat_fx::{BeatFx, DEFAULT_DEPTH, FxKind};
 use soundcraft_dsp::{Plugin, db_to_gain};
 use soundcraft_model::SourceAudio;
@@ -895,6 +896,8 @@ pub enum DeckCmd {
     StopAll,
     /// A Beat FX control.
     Fx(FxCmd),
+    /// A sampler control ([`crate::sampler`]).
+    Sampler(SamplerCmd),
 }
 
 /// What a deck plays, as published for the UI.
@@ -957,6 +960,8 @@ pub struct DecksState {
     pub cue_level: [f32; 2],
     /// The Beat FX.
     pub fx: FxState,
+    /// The sampler.
+    pub sampler: SamplerState,
 }
 
 /// Jumps a [`DeckBlock`] holds; more in one block are counted in [`DeckBlock::lost_jumps`].
@@ -1028,12 +1033,14 @@ pub struct DecksBlock {
     pub latency: u32,
     /// The Beat FX as the block ended.
     pub fx: FxState,
+    /// The sampler's starts and stops, and its volume.
+    pub sampler: SamplerBlock,
 }
 
 /// Words per deck in a [`DecksState`]'s encoding.
 const DECK_WORDS: usize = 28;
 /// Words in a [`DecksState`]'s encoding (for lock-free publishing).
-pub const STATE_WORDS: usize = DECKS * DECK_WORDS + 13;
+pub const STATE_WORDS: usize = DECKS * DECK_WORDS + 13 + 1 + 3 * SAMPLER_SLOTS;
 
 fn opt(v: Option<f64>) -> u64 {
     v.unwrap_or(f64::NAN).to_bits()
@@ -1112,6 +1119,13 @@ impl DecksState {
         for v in [flags, fx.beats.to_bits(), f32w(fx.depth), fx.bpm.to_bits()] {
             put(v);
         }
+        put(f32w(self.sampler.volume_db));
+        for sl in &self.sampler.slots {
+            let flags = u64::from(sl.playing) | u64::from(sl.armed) << 1 | u64::from(sl.mode == SampleMode::Loop) << 2 | f32w(sl.progress) << 32;
+            for v in [sl.load, flags, f32w(sl.gain_db) | f32w(sl.beats as f32) << 32] {
+                put(v);
+            }
+        }
         w
     }
 
@@ -1181,6 +1195,18 @@ impl DecksState {
             depth: wf32(get()),
             bpm: f64::from_bits(get()),
         };
+        out.sampler.volume_db = wf32(get());
+        for sl in out.sampler.slots.iter_mut() {
+            sl.load = get();
+            let flags = get();
+            sl.playing = flags & 1 != 0;
+            sl.armed = flags & 2 != 0;
+            sl.mode = if flags & 4 != 0 { SampleMode::Loop } else { SampleMode::OneShot };
+            sl.progress = wf32(flags >> 32);
+            let g = get();
+            sl.gain_db = wf32(g);
+            sl.beats = f64::from(wf32(g >> 32));
+        }
         out
     }
 }
@@ -2008,6 +2034,8 @@ pub struct Decks {
     fx_channel: FxChannel,
     /// A deck's channel before its FX, for the cue bus.
     fx_pre: Vec<Vec<f32>>,
+    /// The sampler, into the master after the crossfader.
+    sampler: Sampler,
 }
 
 /// The headphone mix's gains (cue, master) for mix `mix` (0 cue only .. 1 master only, equal
@@ -2138,6 +2166,7 @@ impl Decks {
             fx: [BeatFx::new(sr, max_block), BeatFx::new(sr, max_block), BeatFx::new(sr, max_block)],
             fx_channel: FxChannel::A,
             fx_pre: buf(),
+            sampler: Sampler::new(f64::from(sr), max_block, ((XFADE_S * f64::from(sr)).round() as usize).clamp(1, MAX_XF)),
         }
     }
 
@@ -2198,9 +2227,45 @@ impl Decks {
         self.quiet > 0 || self.live()
     }
 
-    /// Something sounds now: a deck, or the Beat FX (on, or a tail ringing).
+    /// Something sounds now: a deck, the sampler, or the Beat FX (on, or a tail ringing).
     fn live(&self) -> bool {
-        self.decks.iter().any(Deck::sounding) || self.fx.iter().any(BeatFx::active)
+        self.decks.iter().any(Deck::sounding) || self.fx.iter().any(BeatFx::active) || self.sampler.sounding()
+    }
+
+    /// Puts `sample` on sampler slot `slot` (0-based; `None` clears it). A slot that sounds fades
+    /// out first. Returns what is to be dropped off the audio thread now; a sample whose tail
+    /// still plays comes back from [`Decks::take_retired_sample`].
+    pub fn load_sample(&mut self, slot: usize, sample: Option<Box<PreparedSample>>) -> Option<Box<PreparedSample>> {
+        self.sampler.load(slot, sample)
+    }
+
+    /// A sample taken off a slot since last asked, for the host to drop off the audio thread.
+    pub fn take_retired_sample(&mut self) -> Option<Box<PreparedSample>> {
+        self.sampler.take_retired()
+    }
+
+    /// Every sample the sampler holds, taken out (the engine is going away).
+    pub fn drain_samples(&mut self) -> impl Iterator<Item = Box<PreparedSample>> + '_ {
+        self.sampler.drain()
+    }
+
+    /// The tempo the sampler's loops follow: the sync master while it plays, else the deck
+    /// playing (the louder of two); none with no deck playing a track with a grid.
+    fn sampler_clock(&self, gains: (f32, f32)) -> Option<Clock> {
+        let playing = |k: usize| self.decks.get(k).is_some_and(|d| d.playing);
+        let heard = |k: usize| self.strips.get(k).map_or(0.0, |s| s.fader_gain() * s.side.pick(gains));
+        let k = match self.decks.iter().position(|d| d.master).filter(|k| playing(*k)) {
+            Some(k) => k,
+            None => match (playing(0), playing(1)) {
+                (true, false) => 0,
+                (false, true) => 1,
+                (true, true) if heard(1) > heard(0) => 1,
+                (true, true) => 0,
+                (false, false) => return None,
+            },
+        };
+        let (bpm, beat) = self.deck_tempo(k);
+        beat.filter(|b| b.is_finite() && bpm.is_finite() && bpm > 0.0).map(|beat| Clock { bpm, beat })
     }
 
     /// True while a deck plays.
@@ -2451,8 +2516,10 @@ impl Decks {
                 // The FX too, tails and all (faded out fast): the decks and the arrangement
                 // never play together.
                 self.fx.iter_mut().for_each(BeatFx::stop);
+                self.sampler.apply(SamplerCmd::StopAll);
             }
             DeckCmd::Fx(c) => self.fx_apply(c),
+            DeckCmd::Sampler(c) => self.sampler.apply(c),
         }
     }
 
@@ -2673,6 +2740,7 @@ impl Decks {
         for (u, (bpm, beat)) in self.fx.iter_mut().zip(tempos) {
             u.set_tempo(bpm, beat);
         }
+        let clock = self.sampler_clock(gains);
         let [fx_a, fx_b, fx_m] = &mut self.fx;
         for (k, (((deck, strip), buf), unit)) in
             self.decks.iter_mut().zip(self.strips.iter_mut()).zip(self.bufs.iter_mut()).zip([fx_a, fx_b]).enumerate()
@@ -2724,6 +2792,15 @@ impl Decks {
                 *g = g1;
             }
         }
+        // The sampler, at the master volume.
+        self.sampler.render(n, clock);
+        let m0 = self.g_master;
+        for (dst, src) in self.mix.iter_mut().zip(self.sampler.output().iter()) {
+            for (i, (d, s)) in dst.iter_mut().zip(src.iter()).take(n).enumerate() {
+                let t = (i + 1) as f32 / n as f32;
+                *d += s * (m0 + (gm - m0) * t);
+            }
+        }
         self.g_master = gm;
         // The master's Beat FX, before the limiter.
         fx_m.process(&mut self.mix, n);
@@ -2771,6 +2848,7 @@ impl Decks {
         self.block.master_gain = db_to_gain(self.master_db);
         self.block.latency = u32::try_from(self.cue_delay.delay).unwrap_or(u32::MAX);
         self.block.fx = self.fx_state();
+        self.block.sampler = self.sampler.take_block();
         for ((b, d), s) in self.block.decks.iter_mut().zip(self.decks.iter_mut()).zip(self.strips.iter()) {
             let st = d.state(sr);
             b.load = st.load;
@@ -2930,6 +3008,7 @@ impl Decks {
             master_cue: self.master_cue,
             cue_level: self.cue_level,
             fx: self.fx_state(),
+            sampler: self.sampler.state(),
             ..DecksState::default()
         };
         for (k, o) in out.decks.iter_mut().enumerate() {
@@ -2961,6 +3040,7 @@ impl Decks {
         for u in &self.fx {
             v.extend(u.storage());
         }
+        v.extend(self.sampler.storage());
         v
     }
 
@@ -4264,5 +4344,89 @@ mod tests {
         assert!(!d.state().fx.on && !d.state().fx.ringing);
         assert_eq!(heard_late, 0.0, "only the arrangement after a short drain");
         assert!(!d.awake(), "the decks sleep");
+    }
+}
+
+#[cfg(test)]
+mod sampler_tests {
+    use super::*;
+    use crate::sampler::{Sample, SamplerCmd};
+    use soundcraft_audio_io::AudioBuffer;
+
+    const SR: f64 = 48_000.0;
+    const BLOCK: usize = 512;
+
+    fn sample(frames: usize, v: f32) -> Box<PreparedSample> {
+        let ch = vec![v; frames];
+        let source = Arc::new(SourceAudio::new(AudioBuffer { sample_rate: SR as u32, channels: vec![ch.clone(), ch] }));
+        Box::new(PreparedSample::new(Arc::new(Sample { source, title: "Horn".into(), path: "horn.wav".into() })))
+    }
+
+    fn deck_track(secs: f64, bpm: f64) -> Arc<DeckTrack> {
+        let n = (secs * SR) as usize;
+        let ch = vec![0.0f32; n];
+        let source = Arc::new(SourceAudio::new(AudioBuffer { sample_rate: SR as u32, channels: vec![ch.clone(), ch] }));
+        Arc::new(DeckTrack {
+            source,
+            grid: BeatGrid::constant(0.0, 60.0 * SR / bpm, n as f64),
+            bpm: Some(bpm),
+            key: None,
+            cues: [None; HOT_CUES],
+            title: String::new(),
+            artist: String::new(),
+            path: String::new(),
+            grid_from: Some("given"),
+            sections: Vec::new(),
+        })
+    }
+
+    fn render(d: &mut Decks) -> Vec<Vec<f32>> {
+        let mut out = vec![vec![0.0; BLOCK], vec![0.0; BLOCK]];
+        d.render(&mut out, BLOCK);
+        out
+    }
+
+    #[test]
+    fn a_pad_hit_plays_over_the_master_is_recorded_and_the_arrangement_stops_it() {
+        let mut d = Decks::new(SR as f32, BLOCK);
+        assert!(d.load_sample(0, Some(sample(48_000, 0.25))).is_none());
+        assert!(!d.awake());
+        d.apply(DeckCmd::Sampler(SamplerCmd::Play(0)));
+        assert!(d.awake());
+        let out = render(&mut d);
+        assert!(out[0].iter().any(|v| v.abs() > 0.05), "heard on the master");
+        let ev = d.block().sampler.events();
+        assert!(ev.len() == 1 && ev[0].start && ev[0].slot == 0);
+        let st = d.state();
+        assert!(st.sampler.slots[0].playing && st.sampler.slots[0].load > 0);
+        assert_eq!(DecksState::decode(&st.encode()), st, "survives the lock-free publishing");
+        d.apply(DeckCmd::StopAll);
+        render(&mut d);
+        assert!(d.block().sampler.events().iter().any(|e| !e.start), "the stop is recorded");
+        assert!(!d.state().sampler.slots[0].playing);
+    }
+
+    #[test]
+    fn a_loop_follows_the_playing_deck() {
+        let mut d = Decks::new(SR as f32, BLOCK);
+        let pd = Box::new(PreparedDeck::new(deck_track(30.0, 128.0), SR as f32));
+        assert!(d.load(DeckId::A, pd).is_none());
+        d.apply(DeckCmd::Play(DeckId::A));
+        render(&mut d);
+        // A one-bar loop at 120 bpm.
+        d.load_sample(2, Some(sample(96_000, 0.1)));
+        d.apply(DeckCmd::Sampler(SamplerCmd::Mode { slot: 2, mode: SampleMode::Loop, beats: 4.0 }));
+        d.apply(DeckCmd::Sampler(SamplerCmd::Play(2)));
+        let mut start = None;
+        for _ in 0..60 {
+            render(&mut d);
+            if let Some(e) = d.block().sampler.events().iter().find(|e| e.start) {
+                start = Some(*e);
+                break;
+            }
+        }
+        let e = start.expect("it starts within a beat");
+        assert!(e.synced && e.mode == SampleMode::Loop);
+        assert!(d.state().sampler.slots[2].playing);
     }
 }
