@@ -385,6 +385,9 @@ enum Act {
     RemoveFromCrate(String, String),
     RenameCrate(String, String),
     DeleteCrate(String),
+    /// Split stems for tracks (paths) or a crate (its name), in the background.
+    SplitStems(Vec<String>),
+    SplitCrate(String),
 }
 
 /// Draws the browser in `ui`'s rect.
@@ -454,6 +457,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                     }
                 });
                 ui.data_mut(|d| d.insert_temp(id, text));
+                if ui
+                    .button("Split Stems for This Crate")
+                    .on_hover_text("Every track of the crate split in the background, one at a time (minutes each; tracks split already are skipped)")
+                    .clicked()
+                {
+                    act = Some(Act::SplitCrate(name.clone()));
+                    ui.close();
+                }
                 ui.menu_button("Delete This Crate", |ui| {
                     if ui.button(format!("Yes, Delete \"{name}\" (its tracks are left alone)")).clicked() {
                         act = Some(Act::DeleteCrate(name.clone()));
@@ -620,6 +631,16 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                         ui.close();
                     }
                 });
+                if ui
+                    .button("Split Stems")
+                    .on_hover_text(
+                        "Demucs splits it into vocals, drums, bass and other, in the background (minutes): it then loads on a deck with its stems",
+                    )
+                    .clicked()
+                {
+                    act = Some(Act::SplitStems(vec![path.clone()]));
+                    ui.close();
+                }
                 if let Some(name) = &in_crate
                     && ui.button("Remove from This Crate").clicked()
                 {
@@ -830,6 +851,16 @@ fn apply(app: &mut SoundApp, a: Act) {
             Ok(_) => show_crate(app, to),
             Err(e) => app.ui.status = e,
         },
+        Act::SplitStems(paths) => {
+            if let Err(e) = app.run("library.split_stems", json!({"paths": paths})) {
+                app.ui.status = e;
+            }
+        }
+        Act::SplitCrate(name) => {
+            if let Err(e) = app.run("library.split_stems", json!({"crate": name})) {
+                app.ui.status = e;
+            }
+        }
         Act::DeleteCrate(name) => {
             match app.run("crate.delete", json!({"name": name})) {
                 Ok(_) => {

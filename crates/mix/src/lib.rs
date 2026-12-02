@@ -71,8 +71,8 @@ pub mod sampler;
 mod warp;
 pub use decks::{
     BLOCK_JUMPS, BeatGrid, DeckBlock, DeckCmd, DeckId, DeckJump, DeckState, DeckTrack, Decks, DecksBlock, DecksState, FxChannel, FxCmd, FxState,
-    HEADPHONE_DB, HEADPHONE_DEFAULT_DB, HOT_CUES, HotCueAction, JogMode, LoopAction, PITCH_RANGES, PreTrigger, PreparedDeck, Section,
-    headphone_gains,
+    HEADPHONE_DB, HEADPHONE_DEFAULT_DB, HOT_CUES, HotCueAction, JogMode, LoopAction, PITCH_RANGES, PreTrigger, PreparedDeck, STEM_COUNT, STEM_NAMES,
+    Section, headphone_gains,
 };
 pub use dj_strip::{EqBand, FaderCurve, XfadeCurve, XfadeSide};
 pub use live::{

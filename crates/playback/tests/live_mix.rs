@@ -49,6 +49,7 @@ fn clicks(secs: f64, bpm: f64) -> Arc<DeckTrack> {
         artist: String::new(),
         path: "clicks.wav".into(),
         grid_from: Some("given"),
+        stems: None,
         sections: Vec::new(),
     })
 }
@@ -206,6 +207,7 @@ fn click_file(dir: &Path, name: &str, bpm: f64, hz: f64, secs: f64) -> Arc<DeckT
         artist: String::new(),
         path: path.to_string_lossy().into_owned(),
         grid_from: Some("given"),
+        stems: None,
         sections: Vec::new(),
     })
 }

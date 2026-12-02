@@ -88,6 +88,7 @@ pub fn palette() -> Vec<PaletteEntry> {
         add("Phrase Nudge a Bar Back".into(), "deck.phrase_nudge", json!({"bars": -1}));
         add("Phrase Nudge a Bar On".into(), "deck.phrase_nudge", json!({"bars": 1}));
         add("Clear the Section Sequence".into(), "deck.sequence", json!({"action": "clear"}));
+        add("All Stems On".into(), "deck.stems", json!({"action": "all"}));
         add("Magic Cues (Electronic)".into(), "deck.magic_cues", json!({"preset": "electronic"}));
         add("Magic Cues (Mix Points)".into(), "deck.magic_cues", json!({"preset": "mix_points"}));
         add("Sync Off".into(), "deck.sync", json!({"on": false}));

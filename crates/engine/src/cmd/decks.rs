@@ -693,6 +693,8 @@ struct LoadPlan {
     hotcues: Option<std::path::PathBuf>,
     /// What Mixed In Key has for the file: its key and energy win.
     mik: Option<super::library::Mik>,
+    /// The stem cache a split track's stems load from.
+    stems: Option<std::path::PathBuf>,
 }
 
 /// Reads and decodes `path` at `rate`, finds its grid (given, mixforge's library, its sidecar, the BPM tag) and hot
@@ -716,6 +718,8 @@ fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPl
     } else {
         0.0
     };
+    // The stem cache's key for the file (its content), when stems may load.
+    let stem_key = plan.stems.as_ref().map(|_| super::stems::key_of(&bytes));
     drop(bytes);
     let print = decoded.print().cloned();
     let (buf, tag_key) = decoded.into_parts();
@@ -836,6 +840,18 @@ fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPl
     };
     // Ours when it found a structure (more than one section), else mixforge's (when it has them).
     let sections = if own.len() > 1 || mixforge_sections.is_empty() { own } else { mixforge_sections };
+    // A split track's stems, from the stem cache (a damaged entry: it plays without).
+    let stems = match (plan.stems.as_deref(), stem_key.as_deref()) {
+        (Some(root), Some(key)) => match super::stems::deck_stems(root, key, rate, usize::try_from(frames).unwrap_or(0)) {
+            Some(Ok(s)) => Some(Arc::new(s)),
+            Some(Err(why)) => {
+                log::warn!("{path}: its stems can't be read: {why}");
+                None
+            }
+            None => None,
+        },
+        _ => None,
+    };
     // Sections the user edited for this track win over the analysis's.
     let sections = match recalled.sections.as_ref() {
         Some(s) => s
@@ -856,6 +872,7 @@ fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPl
         path: path.to_string(),
         grid_from,
         sections,
+        stems,
     });
     let prepared = Box::new(PreparedDeck::new(Arc::clone(&track), rate as f32));
     Ok(Loaded {
@@ -904,6 +921,7 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
         library: e.library.db().map(std::path::Path::to_path_buf),
         hotcues: e.hotcues.clone(),
         mik: super::library::mik_for(e, &path),
+        stems: e.deck_stem_cache.clone(),
     };
     // The last load issued for a deck wins: earlier ones still running are told to stop.
     let generation = e.deck_generation.get(deck.index()).copied().unwrap_or(0).wrapping_add(1);
@@ -971,6 +989,8 @@ fn state(e: &mut Engine, _: &Value) -> Result<Value> {
                     soundcraft_mix::PreTrigger::Jump { at, to } => json!({"action": "jump", "on": d.id(), "at": secs(at), "to": secs(to)}),
                 }),
                 "sequence": super::deck_seq::seq_json(e, *d),
+                "stems": {"loaded": s.stems, "muted": soundcraft_mix::STEM_NAMES.iter().enumerate().filter(|(k, _)| s.stem_mute & (1 << k) != 0).map(|(_, n)| *n).collect::<Vec<_>>(),
+                    "pre_at": s.stem_pre.map(|x| secs(x.0))},
                 "channel": {"trim_db": s.trim_db, "eq_db": s.eq_db, "filter": s.filter, "fader": s.fader, "curve": s.fader_curve.id(), "side": s.side.id(), "headphone_cue": s.headphone_cue},
             })
         })

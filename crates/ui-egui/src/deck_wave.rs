@@ -652,6 +652,7 @@ mod tests {
             artist: String::new(),
             path: String::new(),
             grid_from: Some("given"),
+            stems: None,
             sections: vec![sec(0.0, 64.0, "intro"), sec(64.0, 130.0, "drop"), sec(130.0, 240.0, "outro")],
         }
     }

@@ -154,6 +154,7 @@ pub enum PadView {
     Loop,
     Jump,
     Fx,
+    Stems,
     Sampler,
 }
 
@@ -1334,6 +1335,7 @@ fn pads_block(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState
             PadView::Sampler => sampler_pad(app, ui, pr, d.index() * sampler::PADS + k),
             PadView::Loop | PadView::Jump | PadView::Fx => perf_pad(app, ui, pr, d, s, k, view, track),
             PadView::Sections => section_pad(app, ui, pr, d, s, k, track),
+            PadView::Stems => stem_pad(app, ui, pr, d, s, k),
         }
     }
 }
@@ -1389,6 +1391,52 @@ fn section_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckStat
             let bars = app.decks_view.phrase_bars(d);
             run(app, "deck.section_jump", json!({"deck": d.id(), "section": idx + 1, "when": when, "bars": bars}));
         }
+    }
+}
+
+/// The stems' colours: vocals, drums, bass, other.
+const STEM_COLOURS: [Color32; 4] = [
+    Color32::from_rgb(0xf2, 0x5f, 0x8c),
+    Color32::from_rgb(0xf2, 0x9a, 0x2e),
+    Color32::from_rgb(0x3d, 0x7e, 0xf6),
+    Color32::from_rgb(0x2e, 0xc4, 0x6a),
+];
+
+/// Pad `k` of the STEMS view: pads 1–4 a stem each (lit while heard; click mutes or brings it
+/// back), pads 5–8 solo one (again: all back). SHIFT makes the change on the next phrase; a
+/// change waiting for its phrase pulses.
+fn stem_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, k: usize) {
+    let stem = k % soundcraft_mix::STEM_COUNT;
+    let solo = k >= soundcraft_mix::STEM_COUNT;
+    let name_ = soundcraft_mix::STEM_NAMES.get(stem).copied().unwrap_or("");
+    let colour = STEM_COLOURS.get(stem).copied().unwrap_or(Color32::GRAY);
+    let resp = ui.interact(r, Id::new(("decks_stem_pad", d.id(), k)), Sense::click());
+    let bit = 1u8 << stem;
+    let heard = s.stem_mute & bit == 0;
+    let all = (1u8 << soundcraft_mix::STEM_COUNT) - 1;
+    let soloed = s.stem_mute == all & !bit;
+    let title = if solo { format!("Solo {}", deck_wave::section_name(name_)) } else { deck_wave::section_name(name_) };
+    let lit = if solo { soloed } else { heard };
+    pad_tile(ui, r, &resp, colour, s.stems, lit && s.stems, "", if solo { "SOLO" } else { "" }, &title, s.stems);
+    // A change waiting for its phrase that changes this pad.
+    if let Some((_, m)) = s.stem_pre {
+        let changes = if solo { (m == all & !bit) != soloed } else { (m & bit == 0) != heard };
+        if changes {
+            armed_outline(ui, r);
+        }
+    }
+    let label = format!("Deck {} Stem Pad {}", name(d), k + 1);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, lit, &label));
+    let resp = resp.on_hover_text(if s.stems {
+        "Click: mute or bring back (5–8: solo). SHIFT: on the next phrase"
+    } else {
+        "This track has no stems: split it first (library: right-click, Split Stems)"
+    });
+    if resp.clicked() {
+        let when = if ui.input(|i| i.modifiers.shift) { "phrase" } else { "now" };
+        let bars = app.decks_view.phrase_bars(d);
+        let action = if solo { "solo" } else { "toggle" };
+        run(app, "deck.stems", json!({"deck": d.id(), "action": action, "stem": name_, "when": when, "bars": bars}));
     }
 }
 
@@ -1881,6 +1929,7 @@ fn pad_mode_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) -> PadView 
         ("LOOP", "LOOP", PadView::Loop),
         ("JUMP", "JUMP", PadView::Jump),
         ("FX", "FX", PadView::Fx),
+        ("STEMS", "STEM", PadView::Stems),
         ("SAMPLER", "SMPL", PadView::Sampler),
     ];
     let w = (r.width() - 4.0 * (tabs.len() as f32 - 1.0)) / tabs.len() as f32;
@@ -1903,6 +1952,23 @@ fn pad_footer(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, view: PadView
     let t = Tokens::current();
     if view == PadView::Sections {
         sequence_row(app, ui, r, d);
+    }
+    if view == PadView::Stems {
+        let (s, _) = deck(app, d);
+        let all_r = Rect::from_min_size(r.min, vec2(70.0_f32.min(r.width()), r.height()));
+        if button(ui, all_r, "ALL ON", false, t.accent, &format!("Deck {} Stems All On", name(d)), 10.0).on_hover_text("Every stem back").clicked() {
+            run(app, "deck.stems", json!({"deck": d.id(), "action": "all"}));
+        }
+        let note = if s.stems { "SHIFT: on the next phrase" } else { "No stems: split the track first (library right-click)" };
+        elided_text(
+            ui.painter(),
+            pos2(all_r.max.x + 8.0, r.center().y),
+            Align2::LEFT_CENTER,
+            note,
+            regular(10.5),
+            t.text_dim,
+            (r.max.x - all_r.max.x - 10.0).max(10.0),
+        );
     }
     if view == PadView::HotCue {
         section_buttons(app, ui, Rect::from_min_size(r.min, vec2(148.0_f32.min(r.width()), r.height())), d);
@@ -2024,7 +2090,7 @@ fn perf_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, 
                 app.decks_view.fx_hold = Some(FxHold { deck: d, pad: k });
             }
         }
-        PadView::HotCue | PadView::Sections | PadView::Sampler => {}
+        PadView::HotCue | PadView::Sections | PadView::Stems | PadView::Sampler => {}
     }
 }
 

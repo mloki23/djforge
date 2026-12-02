@@ -2482,6 +2482,7 @@ mod tests {
                 artist: String::new(),
                 path: String::new(),
                 grid_from: None,
+                stems: None,
                 sections: Vec::new(),
             };
             app.engine.deck_tracks[i] = Some(std::sync::Arc::new(track));

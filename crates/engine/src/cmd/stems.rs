@@ -1016,6 +1016,26 @@ fn cached(key: &str) -> Option<(StemCache, [PathBuf; 4], u8)> {
     known_roots().into_iter().map(StemCache::new).find_map(|c| c.hit(key).map(|(paths, k)| (c, paths, k)))
 }
 
+/// A deck's stems: those cached in the stem cache at `root` for the audio file with content
+/// key `key`, decoded at `rate` and brought back to their level, each stem's left and right in
+/// [`STEMS`] order, fitted to `frames`. `None` when the file wasn't split.
+pub(crate) fn deck_stems(root: &Path, key: &str, rate: u32, frames: usize) -> Option<Result<Vec<Vec<f32>>, String>> {
+    let (paths, scale_log2) = StemCache::new(root).hit(key)?;
+    Some(load_stems(&paths, rate).map(|loaded| {
+        let gain = (2.0f64).powi(i32::from(scale_log2)) as f32;
+        let mut out = Vec::with_capacity(2 * STEMS.len());
+        for (audio, _) in &loaded {
+            let ch = &audio.buffer.channels;
+            for c in 0..2 {
+                let mut v: Vec<f32> = ch.get(c).or_else(|| ch.first()).map_or_else(Vec::new, |x| x.iter().map(|s| s * gain).collect());
+                v.resize(frames, 0.0);
+                out.push(v);
+            }
+        }
+        out
+    }))
+}
+
 /// Four stems decoded at the session's rate, each with its file's own rate.
 type Loaded = [(Arc<SourceAudio>, u32); 4];
 

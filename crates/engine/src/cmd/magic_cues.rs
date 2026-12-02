@@ -142,6 +142,7 @@ mod tests {
             artist: String::new(),
             path: String::new(),
             grid_from: Some("given"),
+            stems: None,
             sections,
         }
     }

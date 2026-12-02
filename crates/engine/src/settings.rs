@@ -112,4 +112,8 @@ pub fn set_up_library(engine: &mut Engine) {
         // The crates: lists of tracks to play from.
         engine.set_crates_file(dir.join("crates.json"));
     }
+    // Split tracks play their stems on the decks.
+    if let Ok(root) = crate::cmd::stems::default_root() {
+        engine.set_deck_stem_cache(root);
+    }
 }

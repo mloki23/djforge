@@ -557,6 +557,7 @@ fn sectioned(bpm: f64, labels: &[(&str, f64)], title: &str) -> std::sync::Arc<so
         artist: "djforge".into(),
         path: format!("{title}.wav"),
         grid_from: Some("given"),
+        stems: None,
         sections,
     })
 }
@@ -854,4 +855,47 @@ fn sections_pads_sequence_and_jump() {
     // `]`: the next section (the drop) at the next bar.
     h.key_press(Key::CloseBracket);
     until(&mut h, "next section", |s| s["decks"][0]["position"].as_f64().is_some_and(|p| (16.0..18.0).contains(&p)));
+}
+
+/// A track split ahead (here by a stand-in for Demucs: each stem a quarter of the track) loads
+/// with its stems: the STEMS pads mute and solo them, now or on the next phrase.
+#[test]
+fn a_split_track_plays_its_stems_on_the_deck() {
+    use soundcraft_engine::cmd::stems::{self, StemCache, StemRunner};
+    let dir = Scratch::new("deckstems");
+    let mut h = harness(&dir.0, 40.0);
+    let cache = dir.0.join("stem-cache");
+    let alpha = dir.0.join("alpha.wav");
+    let runner: StemRunner = std::sync::Arc::new(|input: &Path, out: &Path, _: &dyn Fn() -> bool| {
+        let (_, src) = soundcraft_audio_io::decode(&std::fs::read(input).unwrap(), Some("wav")).unwrap();
+        let folder = out.join("htdemucs").join(input.file_stem().unwrap());
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut paths: [PathBuf; 4] = Default::default();
+        for (name, path) in soundcraft_engine::model::STEMS.iter().zip(paths.iter_mut()) {
+            let quarter =
+                AudioBuffer { sample_rate: src.sample_rate, channels: src.channels.iter().map(|c| c.iter().map(|x| x * 0.25).collect()).collect() };
+            *path = folder.join(format!("{name}.wav"));
+            std::fs::write(&*path, soundcraft_audio_io::encode(&quarter, &EncodeOptions::default()).unwrap()).unwrap();
+        }
+        Ok(paths)
+    });
+    let split =
+        stems::split(&StemCache::new(&cache).with_free_space(0, std::sync::Arc::new(|_: &Path| Some(u64::MAX))), &alpha, &runner, &|| false).unwrap();
+    assert!(!split.hit);
+    h.state_mut().engine.set_deck_stem_cache(cache);
+    wait_row(&mut h, "Alpha");
+    double_click(&mut h, "Track Alpha");
+    until(&mut h, "Alpha on A with its stems", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["stems"]["loaded"] == true);
+    click(&mut h, "Deck A pads: STEMS");
+    click(&mut h, "Deck A Stem Pad 2");
+    until(&mut h, "drums muted", |s| s["decks"][0]["stems"]["muted"] == json!(["drums"]));
+    // Playing, SHIFT+solo bass waits for the next phrase (16 s at 120 bpm).
+    click(&mut h, "Deck A Play");
+    until(&mut h, "A plays", |s| s["decks"][0]["playing"] == true);
+    h.get_by_label("Deck A Stem Pad 7").click_modifiers(Modifiers::SHIFT);
+    steps(&mut h, 2);
+    let st = until(&mut h, "solo armed", |s| s["decks"][0]["stems"]["pre_at"].as_f64().is_some_and(|x| (x - 16.0).abs() < 0.05));
+    assert_eq!(st["decks"][0]["stems"]["muted"], json!(["drums"]), "not yet: {st}");
+    click(&mut h, "Deck A Stems All On");
+    until(&mut h, "all on", |s| s["decks"][0]["stems"]["muted"] == json!([]) && s["decks"][0]["stems"]["pre_at"].is_null());
 }

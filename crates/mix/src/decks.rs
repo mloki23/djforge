@@ -262,6 +262,9 @@ impl BeatGrid {
 /// it. Shared between the host (which shows it) and the deck playing it.
 #[derive(Debug, Clone)]
 pub struct DeckTrack {
+    /// The track's stems, when it was split: each stem's left and right, in [`STEM_NAMES`]
+    /// order, sample for sample with `source` (played instead of it).
+    pub stems: Option<Arc<Vec<Vec<f32>>>>,
     pub source: Arc<SourceAudio>,
     pub grid: Option<BeatGrid>,
     /// The track's own tempo (its grid's at the first downbeat).
@@ -291,6 +294,15 @@ impl DeckTrack {
     /// Frames of audio.
     pub fn frames(&self) -> usize {
         self.source.buffer.channels.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
+    /// The channels the deck plays: the stems' (each stem's left and right, in [`STEM_NAMES`]
+    /// order) when the track has them, else its own.
+    pub fn play_channels(&self) -> &[Vec<f32>] {
+        match &self.stems {
+            Some(s) if s.len() == 2 * STEM_COUNT => s,
+            _ => &self.source.buffer.channels,
+        }
     }
 
     /// Where a deck stands when the track is loaded: its first downbeat (when inside the audio),
@@ -333,6 +345,14 @@ impl DeckTrack {
         Some(g.pos_at(next))
     }
 }
+
+/// Stems a deck plays, by name (the stem cache's order).
+pub const STEM_NAMES: [&str; 4] = ["vocals", "drums", "bass", "other"];
+pub const STEM_COUNT: usize = 4;
+/// Frames of a block a deck with stems renders them through at most.
+const STEM_BLOCK: usize = 16_384;
+/// A stem's gain moves this much a frame at most (about 5 ms from on to off).
+const STEM_SLEW: f32 = 1.0 / 256.0;
 
 /// An action pre-triggered for a phrase's start ([`DeckCmd::PreTrigger`]): it fires on the exact
 /// sample that phrase starts.
@@ -685,14 +705,17 @@ pub struct PreparedDeck {
     track: Arc<DeckTrack>,
     heads: [Head; 2],
     load: u64,
+    /// With stems: the heads render each stem here, mixed down with its gain after.
+    stem_buf: Vec<Vec<f32>>,
 }
 
 impl PreparedDeck {
     /// Builds the heads for `track` at `sample_rate` (allocates; call off the audio thread).
     pub fn new(track: Arc<DeckTrack>, sample_rate: f32) -> PreparedDeck {
-        let ch = track.source.buffer.channels.len().max(1);
+        let ch = track.play_channels().len().max(1);
         let head = || Head { pos: 0.0, keylock: false, ready: false, stretch: Stretch::new(ch, sample_rate) };
-        PreparedDeck { heads: [head(), head()], track, load: NEXT_LOAD.fetch_add(1, Ordering::Relaxed) }
+        let stem_buf = if track.stems.is_some() { vec![vec![0.0; STEM_BLOCK]; ch] } else { Vec::new() };
+        PreparedDeck { heads: [head(), head()], track, load: NEXT_LOAD.fetch_add(1, Ordering::Relaxed), stem_buf }
     }
 
     pub fn track(&self) -> &Arc<DeckTrack> {
@@ -925,6 +948,16 @@ pub enum DeckCmd {
         deck: DeckId,
         what: Option<PreTrigger>,
     },
+    /// The stems muted (a bit each, in [`STEM_NAMES`] order), now.
+    StemMute {
+        deck: DeckId,
+        mask: u8,
+    },
+    /// The stems muted from source sample `at` on (a phrase's start); `None` calls it off.
+    StemPre {
+        deck: DeckId,
+        what: Option<(f64, u8)>,
+    },
     /// A loop from source sample `a` to `b`, on now: ahead of the playhead it starts when the
     /// deck gets there (a loop pre-triggered for a phrase).
     LoopAt {
@@ -1030,6 +1063,11 @@ pub struct DeckState {
     pub headphone_cue: bool,
     /// The action pre-triggered for the next phrase, if any.
     pub pre: Option<PreTrigger>,
+    /// The track plays its stems; which are muted (a bit each, in [`STEM_NAMES`] order); a
+    /// change pre-triggered for a phrase (at, the mute from then).
+    pub stems: bool,
+    pub stem_mute: u8,
+    pub stem_pre: Option<(f64, u8)>,
 }
 
 /// The decks and the mixer, as published for the UI.
@@ -1128,7 +1166,7 @@ pub struct DecksBlock {
 }
 
 /// Words per deck in a [`DecksState`]'s encoding.
-const DECK_WORDS: usize = 31;
+const DECK_WORDS: usize = 34;
 /// Words in a [`DecksState`]'s encoding (for lock-free publishing).
 pub const STATE_WORDS: usize = DECKS * DECK_WORDS + 13 + 1 + 3 * SAMPLER_SLOTS;
 
@@ -1199,6 +1237,12 @@ impl DecksState {
             for v in d.pre.map_or([0; 3], |x| x.code()) {
                 put(v);
             }
+            put(u64::from(d.stems)
+                | u64::from(d.stem_mute) << 8
+                | u64::from(d.stem_pre.is_some()) << 16
+                | u64::from(d.stem_pre.map_or(0, |x| x.1)) << 24);
+            put(d.stem_pre.map_or(0.0, |x| x.0).to_bits());
+            put(0);
         }
         let mixer = u64::from(self.quantise) | u64::from(self.xfader_curve == XfadeCurve::Sharp) << 1 | u64::from(self.master_cue) << 2;
         for v in [f32w(self.xfader), mixer, f32w(self.master_db), f32w(self.master_level[0]), f32w(self.master_level[1])] {
@@ -1268,6 +1312,12 @@ impl DecksState {
             d.filter = wf32(get());
             d.fader = wf32(get());
             d.pre = PreTrigger::from_code([get(), get(), get()]);
+            let st = get();
+            d.stems = st & 1 != 0;
+            d.stem_mute = ((st >> 8) & 0xFF) as u8;
+            let at = f64::from_bits(get());
+            d.stem_pre = (st & (1 << 16) != 0).then_some((at, ((st >> 24) & 0xFF) as u8));
+            let _ = get();
         }
         out.xfader = wf32(get());
         let mixer = get();
@@ -1364,6 +1414,13 @@ pub(crate) struct Deck {
     pre: Option<PreTrigger>,
     /// Frames of the next block to leave silent before playing (a pre-triggered start).
     lead_in: usize,
+    /// The stems muted (a bit each, in [`STEM_NAMES`] order), their gains now, and a change
+    /// pre-triggered for a phrase: (at, the stems muted from then).
+    stem_mute: u8,
+    stem_g: [f32; STEM_COUNT],
+    stem_pre: Option<(f64, u8)>,
+    /// This block: the frame a pre-triggered stem change fired at, and the mute before it.
+    stem_switch: Option<(usize, u8)>,
     /// The spare is warming up and running in step for `pending` (key lock).
     shadowing: bool,
     /// A jump to make as soon as the fades under way end.
@@ -1421,6 +1478,10 @@ impl Deck {
             pending: None,
             pre: None,
             lead_in: 0,
+            stem_mute: 0,
+            stem_g: [1.0; STEM_COUNT],
+            stem_pre: None,
+            stem_switch: None,
             shadowing: false,
             now: None,
             outs: [None; 2],
@@ -1538,6 +1599,9 @@ impl Deck {
         self.lp = LoopSpan::default();
         self.pending = None;
         self.pre = None;
+        self.stem_mute = 0;
+        self.stem_pre = None;
+        self.stem_g = [1.0; STEM_COUNT];
         self.now = None;
         self.outs = [None; 2];
         self.fin = None;
@@ -1580,7 +1644,7 @@ impl Deck {
         if let Some(h) = heads.get_mut(self.active)
             && !(h.ready && h.keylock == (keylock && h.stretch.is_some()) && h.in_loop() == lp && (h.position() - at).abs() < 0.5)
         {
-            h.start(&track.source.buffer.channels, at, rate, keylock, lp, false);
+            h.start(track.play_channels(), at, rate, keylock, lp, false);
         }
         self.playing = true;
         self.started = clock;
@@ -1657,7 +1721,7 @@ impl Deck {
         if let Some(h) = heads.get_mut(spare) {
             let in_step = shadowed && h.ready && h.keylock == keylock && h.warming() == 0 && (h.position() - target).abs() <= SHADOW_TOLERANCE;
             if !in_step {
-                h.start(&track.source.buffer.channels, target, rate, keylock, lp, false);
+                h.start(track.play_channels(), target, rate, keylock, lp, false);
             }
         }
         if let Some(o) = self.outs.get_mut(self.active) {
@@ -1748,13 +1812,57 @@ impl Deck {
         let PreparedDeck { track, heads, .. } = ld;
         let Some(h) = heads.get_mut(spare) else { return };
         let span = h.stretch.as_ref().map_or(0, Stretch::warm_span) as f64;
-        h.start(&track.source.buffer.channels, p + (to - at) + span * rate, rate, true, None, true);
+        h.start(track.play_channels(), p + (to - at) + span * rate, rate, true, None, true);
         self.shadowing = true;
     }
 
     /// Adds `n` frames of the deck into `out` (stereo). A deck that reaches the end of its
     /// track pauses there.
     fn render(&mut self, out: &mut [Vec<f32>], n: usize, xf: usize) {
+        let stems = self.loaded.as_ref().is_some_and(|l| !l.stem_buf.is_empty());
+        let n = if stems { n.min(STEM_BLOCK) } else { n };
+        if stems && let Some(ld) = self.loaded.as_deref_mut() {
+            for c in ld.stem_buf.iter_mut() {
+                c.iter_mut().take(n).for_each(|x| *x = 0.0);
+            }
+        }
+        self.stem_switch = None;
+        self.render_heads(out, n, xf, stems);
+        if stems {
+            self.mix_stems(out, n);
+        }
+    }
+
+    /// Each stem of the block (`stem_buf`) into `out` at its gain, the gains moving smoothly to
+    /// the mute in force (a pre-triggered change from its frame).
+    fn mix_stems(&mut self, out: &mut [Vec<f32>], n: usize) {
+        let (mute, switch) = (self.stem_mute, self.stem_switch);
+        let Some(ld) = self.loaded.as_deref() else { return };
+        for (s, g) in self.stem_g.iter_mut().enumerate() {
+            let target_of = |k: usize| {
+                let m = match switch {
+                    Some((at, before)) if k < at => before,
+                    _ => mute,
+                };
+                if m & (1 << s) != 0 { 0.0 } else { 1.0 }
+            };
+            let chans = out.len().min(2);
+            let g0 = *g;
+            for (c, dst) in out.iter_mut().enumerate().take(2) {
+                let Some(src) = ld.stem_buf.get(2 * s + c) else { continue };
+                let mut gg = g0;
+                for (k, (d, x)) in dst.iter_mut().zip(src.iter()).take(n).enumerate() {
+                    gg += (target_of(k) - gg).clamp(-STEM_SLEW, STEM_SLEW);
+                    *d += x * gg;
+                }
+                if c + 1 == chans {
+                    *g = gg;
+                }
+            }
+        }
+    }
+
+    fn render_heads(&mut self, out: &mut [Vec<f32>], n: usize, xf: usize, stems: bool) {
         self.prewarm();
         // A pre-triggered start: silent until its frame.
         let mut i = std::mem::take(&mut self.lead_in).min(n);
@@ -1773,6 +1881,23 @@ impl Deck {
                 continue;
             }
             let mut seg = (n - i).min(HEAD_BLOCK);
+            // A pre-triggered stem change: from its sample.
+            if self.playing
+                && let Some((at, mask)) = self.stem_pre
+            {
+                let r = self.rate.max(1e-3);
+                let p = self.pos();
+                if p >= at {
+                    self.stem_pre = None;
+                    self.stem_switch = Some((i, self.stem_mute));
+                    self.stem_mute = mask;
+                } else {
+                    let m = ((at - p) / r).ceil();
+                    if m < seg as f64 {
+                        seg = (m as usize).max(1);
+                    }
+                }
+            }
             // A pre-triggered stop: the fade out starts on its sample.
             if self.playing
                 && let Some(PreTrigger::Stop { at }) = self.pre
@@ -1822,8 +1947,9 @@ impl Deck {
             }
             let (rate, outs, fin, active, playing, shadowing) = (self.rate, self.outs, self.fin, self.active.min(1), self.playing, self.shadowing);
             let Some(ld) = self.loaded.as_deref_mut() else { break };
-            let PreparedDeck { track, heads, .. } = ld;
-            let src = &track.source.buffer.channels;
+            let PreparedDeck { track, heads, stem_buf, .. } = ld;
+            let src = track.play_channels();
+            let out: &mut [Vec<f32>] = if stems { stem_buf } else { &mut *out };
             for (h, o) in heads.iter_mut().zip(outs.iter()) {
                 if let Some(o) = o {
                     h.render(src, seg, rate, out, i, |k| o.gain(k));
@@ -2074,6 +2200,9 @@ impl Deck {
             loop_out: self.lp.b,
             loop_on: self.lp.on,
             pre: self.pre,
+            stems: self.loaded.as_ref().is_some_and(|l| l.track.stems.is_some()),
+            stem_mute: self.stem_mute,
+            stem_pre: self.stem_pre,
             ..DeckState::default()
         }
     }
@@ -2622,6 +2751,17 @@ impl Decks {
                     Some(PreTrigger::Stop { at }) if at.is_finite() && d.playing => d.pre = what,
                     Some(PreTrigger::Play { other, at }) if at.is_finite() && !d.playing && other != deck => d.pre = what,
                     _ => {}
+                }
+            }
+            DeckCmd::StemMute { deck, mask } => {
+                if let Some(d) = self.deck(deck) {
+                    d.stem_mute = mask & 0x0F;
+                    d.stem_pre = None;
+                }
+            }
+            DeckCmd::StemPre { deck, what } => {
+                if let Some(d) = self.deck(deck) {
+                    d.stem_pre = what.filter(|(at, _)| at.is_finite()).map(|(at, m)| (at, m & 0x0F));
                 }
             }
             DeckCmd::LoopAt { deck, a, b } => {
@@ -3269,6 +3409,7 @@ mod pre_trigger_tests {
             artist: String::new(),
             path: String::new(),
             grid_from: Some("given"),
+            stems: None,
             sections: vec![
                 Section { start: 0.0, end: 64.0 * BEAT, label: "intro".into() },
                 Section { start: 64.0 * BEAT, end: n as f64, label: "drop".into() },
@@ -3357,13 +3498,61 @@ mod pre_trigger_tests {
         assert!(s.loop_on && s.position >= 4.0 * BEAT - 1.0 && s.position < 6.0 * BEAT, "{}", s.position);
     }
 
+    fn stem_track() -> Arc<DeckTrack> {
+        // Four stems: each a constant level (0.01 … 0.04, under the limiter) on both sides.
+        let n = 48_000 * 20;
+        let stems: Vec<Vec<f32>> = (0..8).map(|c| vec![0.01 * (c / 2 + 1) as f32; n]).collect();
+        let mix: Vec<f32> = vec![1.0; n];
+        let mut t = (*track(20)).clone();
+        t.source =
+            Arc::new(soundcraft_model::SourceAudio::new(soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![mix.clone(), mix] }));
+        t.stems = Some(Arc::new(stems));
+        Arc::new(t)
+    }
+
+    fn last_out(d: &mut Decks) -> f32 {
+        let mut main = vec![vec![0.0f32; 512]; 2];
+        d.render(&mut main, 512);
+        main[0][511]
+    }
+
+    #[test]
+    fn a_deck_plays_its_stems_and_mutes_them_on_a_phrase() {
+        let mut d = Decks::new(SR as f32, 512);
+        d.load(DeckId::A, Box::new(PreparedDeck::new(stem_track(), SR as f32)));
+        d.apply(DeckCmd::Crossfader { value: -1.0, curve: None });
+        d.apply(DeckCmd::Play(DeckId::A));
+        run(&mut d, 4);
+        let all = last_out(&mut d);
+        assert!(d.state().decks[0].stems);
+        // Drums (0.02) off now: 0.8 of the 0.1 the stems sum to.
+        d.apply(DeckCmd::StemMute { deck: DeckId::A, mask: 0b0010 });
+        run(&mut d, 2);
+        let without = last_out(&mut d);
+        assert!((without / all - 0.8).abs() < 0.01, "{all} {without}");
+        // Vocals (0.01) off too, at a phrase two beats on: not yet, then so.
+        let at = d.state().decks[0].position + 2.0 * BEAT;
+        d.apply(DeckCmd::StemPre { deck: DeckId::A, what: Some((at, 0b0011)) });
+        assert_eq!(d.state().decks[0].stem_pre, Some((at, 0b0011)));
+        let before = last_out(&mut d);
+        assert!((before / all - 0.8).abs() < 0.01);
+        run(&mut d, 200);
+        let after = last_out(&mut d);
+        assert!((after / all - 0.7).abs() < 0.01, "{after}");
+        assert_eq!((d.state().decks[0].stem_mute, d.state().decks[0].stem_pre), (0b0011, None));
+    }
+
     #[test]
     fn the_pre_trigger_survives_the_state_words() {
         let mut st = DecksState::default();
         st.decks[1].pre = Some(PreTrigger::Play { other: DeckId::A, at: 1234.5 });
         st.decks[0].pre = Some(PreTrigger::Jump { at: 10.0, to: 99.0 });
+        st.decks[0].stems = true;
+        st.decks[0].stem_mute = 0b0101;
+        st.decks[0].stem_pre = Some((44.5, 0b1000));
         let back = DecksState::decode(&st.encode());
         assert_eq!((back.decks[0].pre, back.decks[1].pre), (st.decks[0].pre, st.decks[1].pre));
+        assert_eq!((back.decks[0].stems, back.decks[0].stem_mute, back.decks[0].stem_pre), (true, 0b0101, Some((44.5, 0b1000))));
     }
 }
 
@@ -3392,6 +3581,7 @@ mod tests {
             artist: String::new(),
             path: String::new(),
             grid_from: Some("given"),
+            stems: None,
             sections: Vec::new(),
         })
     }
@@ -4688,6 +4878,7 @@ mod sampler_tests {
             artist: String::new(),
             path: String::new(),
             grid_from: Some("given"),
+            stems: None,
             sections: Vec::new(),
         })
     }

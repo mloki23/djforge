@@ -256,6 +256,8 @@ pub struct Engine {
     pub(crate) hotcue_edits: Vec<cmd::hotcues::PendingCue>,
     /// Each deck's section sequence ([`cmd::deck_seq`]).
     pub deck_seq: [cmd::deck_seq::Sequence; 2],
+    /// Where the decks find split tracks' stems (`None`: they load without).
+    pub(crate) deck_stem_cache: Option<std::path::PathBuf>,
     /// The last hot cue edit's number.
     pub(crate) hotcue_seq: u64,
     /// Recording the live mix (`decks.record`).
@@ -317,6 +319,7 @@ impl Engine {
             deck_files: [None, None],
             hotcue_edits: Vec::new(),
             deck_seq: Default::default(),
+            deck_stem_cache: None,
             hotcue_seq: 0,
             live_rec: Default::default(),
             sampler: Default::default(),
