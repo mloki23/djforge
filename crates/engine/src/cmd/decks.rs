@@ -970,6 +970,7 @@ fn state(e: &mut Engine, _: &Value) -> Result<Value> {
                     soundcraft_mix::PreTrigger::Stop { at } => json!({"action": "stop", "on": d.id(), "at": secs(at)}),
                     soundcraft_mix::PreTrigger::Jump { at, to } => json!({"action": "jump", "on": d.id(), "at": secs(at), "to": secs(to)}),
                 }),
+                "sequence": super::deck_seq::seq_json(e, *d),
                 "channel": {"trim_db": s.trim_db, "eq_db": s.eq_db, "filter": s.filter, "fader": s.fader, "curve": s.fader_curve.id(), "side": s.side.id(), "headphone_cue": s.headphone_cue},
             })
         })

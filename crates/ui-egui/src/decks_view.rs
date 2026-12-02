@@ -150,6 +150,7 @@ struct Hold {
 pub enum PadView {
     #[default]
     HotCue,
+    Sections,
     Loop,
     Jump,
     Fx,
@@ -388,6 +389,10 @@ pub fn key(app: &mut SoundApp, k: Key, physical: Key, m: Modifiers) -> bool {
             let p = if s.loop_on { json!({"deck": focus.id(), "action": "exit"}) } else { json!({"deck": focus.id(), "beats": KEY_LOOP}) };
             run(app, "deck.loop", p);
         }
+        Key::OpenBracket | Key::CloseBracket if loaded => {
+            let direction = if k == Key::OpenBracket { "previous" } else { "next" };
+            run(app, "deck.section_jump", json!({"deck": focus.id(), "direction": direction}));
+        }
         Key::Comma | Key::Period if loaded => {
             let jump = jump_beats(app, focus);
             run(app, "deck.beatjump", json!({"deck": focus.id(), "beats": if k == Key::Comma { -jump } else { jump }}));
@@ -569,7 +574,7 @@ fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
     ui.painter().rect_filled(r, 8.0, deck_wave::WAVE_BG);
     ui.painter().rect_stroke(r, 8.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     let inner = r.shrink2(vec2(8.0, 6.0));
-    let strip = Rect::from_min_size(inner.min, vec2(inner.width(), 40.0));
+    let strip = Rect::from_min_size(inner.min, vec2(inner.width(), 34.0));
     let sr = app.engine.session().sample_rate.as_f64().max(1.0);
     let states = [deck(app, DeckId::A), deck(app, DeckId::B)];
     // The window: 8 bars either side at the tempo heard (the master deck's, else A's).
@@ -644,8 +649,8 @@ fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
             None => ("–".into(), String::new(), t.text_dim, String::new()),
         };
         let p = ui.painter();
-        p.text(pos2(half.center().x, half.min.y), Align2::CENTER_TOP, &count, mono(28.0), t.text);
-        p.text(pos2(half.center().x, half.min.y + 33.0), Align2::CENTER_TOP, &section, bold(19.0), colour);
+        p.text(pos2(half.center().x, half.min.y - 2.0), Align2::CENTER_TOP, &count, mono(26.0), t.text);
+        p.text(pos2(half.center().x, half.min.y + 28.0), Align2::CENTER_TOP, &section, bold(17.0), colour);
         // ‹ PHRASE n/m ›.
         let row = Rect::from_center_size(pos2(half.center().x, half.max.y - 11.0), vec2(half.width().min(170.0), 22.0));
         let label = if of.is_empty() { format!("PHRASE {bars}") } else { format!("PHRASE {of}") };
@@ -680,12 +685,22 @@ fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
             _ => false,
         };
         let resp = button(ui, sync_r, "SYNC", aligned, t.meter_green, &format!("Deck {} Phrase Sync", name(d)), 9.5);
-        if resp
-            .on_hover_text(format!("Phrase sync: jump Deck {} to the same place in its phrase as Deck {} (lit while they are)", name(d), name(o)))
-            .clicked()
-        {
+        let resp = resp.on_hover_text(format!(
+            "Phrase sync: jump Deck {} to the same place in its phrase as Deck {} (lit while they are). Right-click: nudge a bar",
+            name(d),
+            name(o)
+        ));
+        if resp.clicked() {
             run(app, "deck.phrase_sync", json!({"deck": d.id(), "bars": bars}));
         }
+        resp.context_menu(|ui| {
+            for (text, b) in [("Nudge a Bar Back", -1), ("Nudge a Bar On", 1)] {
+                if ui.button(text).clicked() {
+                    run(app, "deck.phrase_nudge", json!({"deck": d.id(), "bars": b}));
+                    ui.close();
+                }
+            }
+        });
     }
 }
 
@@ -1318,7 +1333,118 @@ fn pads_block(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState
             PadView::HotCue => pad(app, ui, pr, d, s, k, track),
             PadView::Sampler => sampler_pad(app, ui, pr, d.index() * sampler::PADS + k),
             PadView::Loop | PadView::Jump | PadView::Fx => perf_pad(app, ui, pr, d, s, k, view, track),
+            PadView::Sections => section_pad(app, ui, pr, d, s, k, track),
         }
+    }
+}
+
+/// Pad `k` of the SECTIONS view: the bank's `k`th section, in its colour, with where it is in
+/// the sequence. Click jumps there at the next bar (stopped: at once), SHIFT on the next phrase,
+/// Ctrl pre-aligns it, Alt adds it to the sequence.
+fn section_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, k: usize, track: Option<&DeckTrack>) {
+    let t = Tokens::current();
+    let i = d.index();
+    let bank = app.decks_view.section_bank.get(i).copied().unwrap_or(0);
+    let idx = bank * HOT_CUES + k;
+    let x = track.and_then(|t| t.sections.get(idx));
+    let id = Id::new(("decks_section_pad", d.id(), k));
+    let resp = ui.interact(r, id, Sense::click());
+    let label = format!("Deck {} Section Pad {}", name(d), k + 1);
+    let Some(x) = x else {
+        pad_tile(ui, r, &resp, Tokens::current().text_dim, false, false, "", "", "—", false);
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, false, &label));
+        return;
+    };
+    let colour = deck_wave::section_colour(&x.label);
+    let here = s.position >= x.start - 1.0 && s.position < x.end;
+    let seq = app.engine.deck_seq.get(i).cloned().unwrap_or_default();
+    let order: Vec<String> = seq.steps.iter().enumerate().filter(|(_, st)| **st == idx).map(|(n, _)| (n + 1).to_string()).collect();
+    let sub = if order.is_empty() { String::new() } else { format!("#{}", order.join(",")) };
+    let lit = here && (s.playing || s.previewing);
+    pad_tile(ui, r, &resp, colour, true, lit, &(idx + 1).to_string(), &sub, &deck_wave::section_name(&x.label), true);
+    if !order.is_empty() && r.width() < 104.0 {
+        // Narrow: the steps it is, on a badge at its top right.
+        let g = ui.painter().layout_no_wrap(sub.clone(), mono(10.0), Color32::BLACK);
+        let b = Rect::from_min_size(pos2(r.max.x - g.size().x - 10.0, r.min.y + 10.0), g.size() + vec2(6.0, 2.0));
+        ui.painter().rect_filled(b, 3.0, t.meter_green);
+        ui.painter().galley(b.min + vec2(3.0, 1.0), g, Color32::BLACK);
+    }
+    if here {
+        ui.painter().rect_stroke(r.shrink(1.0), 5.0, Stroke::new(2.0, Color32::WHITE.gamma_multiply(0.8)), egui::StrokeKind::Inside);
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, here, &label));
+    let resp = resp.on_hover_text("Jump here at the next bar. SHIFT: on the next phrase. Ctrl: pre-align. Alt: add to the sequence");
+    if resp.clicked() {
+        let m = ui.input(|inp| inp.modifiers);
+        if m.alt {
+            run(app, "deck.sequence", json!({"deck": d.id(), "action": "add", "section": idx + 1}));
+        } else {
+            let when = if m.ctrl {
+                "align"
+            } else if m.shift {
+                "phrase"
+            } else {
+                "bar"
+            };
+            let bars = app.decks_view.phrase_bars(d);
+            run(app, "deck.section_jump", json!({"deck": d.id(), "section": idx + 1, "when": when, "bars": bars}));
+        }
+    }
+}
+
+/// The SECTIONS view's footer: the sequence (its steps), ▶ / ■, REPEAT, UNDO and CLEAR.
+fn sequence_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) {
+    let t = Tokens::current();
+    let i = d.index();
+    let seq = app.engine.deck_seq.get(i).cloned().unwrap_or_default();
+    let n = name(d);
+    let mut at = Along { x: r.min.x, a: true, y: r.min.y, h: r.height() };
+    let play_r = at.next(52.0);
+    at.gap(4.0);
+    let rep_r = at.next(58.0);
+    at.gap(4.0);
+    let undo_r = at.next(44.0);
+    at.gap(4.0);
+    let clear_r = at.next(48.0);
+    let resp = button(ui, play_r, if seq.playing { "■ SEQ" } else { "▶ SEQ" }, seq.playing, t.meter_green, &format!("Deck {n} Sequence Play"), 10.0);
+    if resp.on_hover_text("Play the sequence: each section jumps to the next on the exact sample it ends (Alt+click sections to add them)").clicked()
+    {
+        run(app, "deck.sequence", json!({"deck": d.id(), "action": if seq.playing { "stop" } else { "play" }}));
+    }
+    if button(ui, rep_r, "REPEAT", seq.repeat, t.accent, &format!("Deck {n} Sequence Repeat"), 10.0)
+        .on_hover_text("Round again from the first step")
+        .clicked()
+    {
+        run(app, "deck.sequence", json!({"deck": d.id(), "action": "repeat", "on": !seq.repeat}));
+    }
+    if button(ui, undo_r, "UNDO", false, t.accent, &format!("Deck {n} Sequence Undo"), 10.0).on_hover_text("Take the last step off").clicked() {
+        run(app, "deck.sequence", json!({"deck": d.id(), "action": "undo"}));
+    }
+    if button(ui, clear_r, "CLEAR", false, t.accent, &format!("Deck {n} Sequence Clear"), 10.0).clicked() {
+        run(app, "deck.sequence", json!({"deck": d.id(), "action": "clear"}));
+    }
+    // The steps, the one playing bright.
+    let x0 = clear_r.max.x + 8.0;
+    if x0 < r.max.x - 20.0 {
+        let text = if seq.steps.is_empty() {
+            "Alt+click sections to sequence them".to_string()
+        } else {
+            seq.steps
+                .iter()
+                .enumerate()
+                .map(|(k, s)| if seq.playing && k == seq.step { format!("[{}]", s + 1) } else { (s + 1).to_string() })
+                .collect::<Vec<_>>()
+                .join(" → ")
+        };
+        elided_text(
+            ui.painter(),
+            pos2(x0, r.center().y),
+            Align2::LEFT_CENTER,
+            &text,
+            mono(10.5),
+            if seq.playing { t.meter_green } else { t.text_dim },
+            r.max.x - x0,
+        );
     }
 }
 
@@ -1749,11 +1875,19 @@ fn pad_mode_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) -> PadView 
     let t = Tokens::current();
     let i = d.index();
     let view = app.decks_view.pad_view.get(i).copied().unwrap_or_default();
-    let w = (r.width() - 4.0 * 4.0) / 5.0;
-    let tabs = [("HOT CUE", PadView::HotCue), ("LOOP", PadView::Loop), ("JUMP", PadView::Jump), ("FX", PadView::Fx), ("SAMPLER", PadView::Sampler)];
-    for (k, (label, v)) in tabs.into_iter().enumerate() {
+    let tabs = [
+        ("HOT CUE", "CUE", PadView::HotCue),
+        ("SECTIONS", "SECT", PadView::Sections),
+        ("LOOP", "LOOP", PadView::Loop),
+        ("JUMP", "JUMP", PadView::Jump),
+        ("FX", "FX", PadView::Fx),
+        ("SAMPLER", "SMPL", PadView::Sampler),
+    ];
+    let w = (r.width() - 4.0 * (tabs.len() as f32 - 1.0)) / tabs.len() as f32;
+    for (k, (label, short, v)) in tabs.into_iter().enumerate() {
         let b = Rect::from_min_size(pos2(r.min.x + k as f32 * (w + 4.0), r.min.y), vec2(w, r.height()));
-        let resp = button(ui, b, label, view == v, t.accent, &format!("Deck {} pads: {label}", name(d)), 10.0);
+        let text = if w < 60.0 { short } else { label };
+        let resp = button(ui, b, text, view == v, t.accent, &format!("Deck {} pads: {label}", name(d)), 10.0);
         if resp.clicked()
             && let Some(x) = app.decks_view.pad_view.get_mut(i)
         {
@@ -1767,6 +1901,9 @@ fn pad_mode_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) -> PadView 
 /// sampler's volume.
 fn pad_footer(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, view: PadView) {
     let t = Tokens::current();
+    if view == PadView::Sections {
+        sequence_row(app, ui, r, d);
+    }
     if view == PadView::HotCue {
         section_buttons(app, ui, Rect::from_min_size(r.min, vec2(148.0_f32.min(r.width()), r.height())), d);
         if r.width() > 230.0 {
@@ -1887,7 +2024,7 @@ fn perf_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, 
                 app.decks_view.fx_hold = Some(FxHold { deck: d, pad: k });
             }
         }
-        PadView::HotCue | PadView::Sampler => {}
+        PadView::HotCue | PadView::Sections | PadView::Sampler => {}
     }
 }
 
@@ -2384,7 +2521,7 @@ fn mixer(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
 /// The Beat FX section's height, atop the mixer.
 const FX_H: f32 = 48.0;
 /// The height of the phrase panel atop the mixer.
-const PHRASE_H: f32 = 136.0;
+const PHRASE_H: f32 = 124.0;
 
 /// The Beat FX section: FX SELECT (◀ the effect ▶), BEAT ◀ ▶, CH SELECT (A / B / M),
 /// LEVEL/DEPTH and FX ON (lit while on; pulsing while a tail rings with FX off). Every control
@@ -2645,7 +2782,8 @@ fn channel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) {
     let n = name(d);
     let tint = tint(d);
     let ks = 32.0;
-    let row_h = 38.0;
+    // Five rows of knobs over the fader (80 px at least) and its keys: closer when short.
+    let row_h = ((r.height() - 16.0 - 2.0 - 50.0 - 80.0) / 5.0).clamp(ks + 2.0, 38.0);
     // The knobs sit on the outer side, their kills inside.
     let kx = if d == DeckId::A { r.min.x + 14.0 } else { r.max.x - 14.0 - ks };
     let killx = if d == DeckId::A { kx + ks + 6.0 } else { kx - 6.0 - 30.0 };

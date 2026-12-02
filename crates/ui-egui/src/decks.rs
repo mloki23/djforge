@@ -83,6 +83,11 @@ pub fn palette() -> Vec<PaletteEntry> {
         add("Loop the Phrase".into(), "deck.phrase_loop", json!({}));
         add("Phrase Sync".into(), "deck.phrase_sync", json!({}));
         add("Reset Sections".into(), "deck.sections", json!({"action": "reset"}));
+        add("Jump to the Next Section".into(), "deck.section_jump", json!({"direction": "next"}));
+        add("Jump to the Previous Section".into(), "deck.section_jump", json!({"direction": "previous"}));
+        add("Phrase Nudge a Bar Back".into(), "deck.phrase_nudge", json!({"bars": -1}));
+        add("Phrase Nudge a Bar On".into(), "deck.phrase_nudge", json!({"bars": 1}));
+        add("Clear the Section Sequence".into(), "deck.sequence", json!({"action": "clear"}));
         add("Magic Cues (Electronic)".into(), "deck.magic_cues", json!({"preset": "electronic"}));
         add("Magic Cues (Mix Points)".into(), "deck.magic_cues", json!({"preset": "mix_points"}));
         add("Sync Off".into(), "deck.sync", json!({"on": false}));

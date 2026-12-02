@@ -608,7 +608,9 @@ fn decks_tab_visuals() {
             step(&mut h);
         }
         click(&mut h, "Deck A Hot Cues on Sections");
-        click(&mut h, "Deck B pads: FX");
+        click(&mut h, "Deck B pads: SECTIONS");
+        h.state_mut().run("deck.sequence", json!({"deck": "b", "action": "add", "section": 3})).unwrap();
+        h.state_mut().run("deck.sequence", json!({"deck": "b", "action": "add", "section": 5})).unwrap();
         steps(&mut h, 20);
         h.render().unwrap().save(dir.join(file)).unwrap();
     }
@@ -822,4 +824,34 @@ fn magic_cues_land_on_the_sections_and_on_load() {
     // Beta's own bars at 126 bpm.)
     let st = until(&mut h, "magic on load", |s| s["decks"][1]["hot_cues"][2].as_f64().is_some_and(|x| (x - 32.4).abs() < 0.1));
     assert!(st["decks"][1]["hot_cues"][1].as_f64().is_some_and(|x| (x - 15.24).abs() < 0.1), "{st}");
+}
+
+/// The SECTIONS pads: Alt+click sequences sections; the sequence's jump fires as the section
+/// playing ends; `]` jumps to the next section at the next bar.
+#[test]
+fn sections_pads_sequence_and_jump() {
+    let dir = Scratch::new("sequence");
+    let mut h = harness(&dir.0, 40.0);
+    wait_row(&mut h, "Alpha");
+    double_click(&mut h, "Track Alpha");
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    click(&mut h, "Deck A pads: SECTIONS");
+    // The fixture's sections: intro 0–16 s, drop 16–32 s, outro 32–40 s. Drop, then intro.
+    h.get_by_label("Deck A Section Pad 2").click_modifiers(Modifiers::ALT);
+    steps(&mut h, 2);
+    h.get_by_label("Deck A Section Pad 1").click_modifiers(Modifiers::ALT);
+    steps(&mut h, 2);
+    let st = state(&mut h);
+    assert_eq!(st["decks"][0]["sequence"]["steps"], json!([2, 1]), "{st}");
+    // Into the drop's last two seconds, playing; the sequence then jumps to the intro as it ends.
+    h.state_mut().run("deck.seek", json!({"deck": "a", "at": 30.0})).unwrap();
+    click(&mut h, "Deck A Play");
+    until(&mut h, "A plays", |s| s["decks"][0]["playing"] == true);
+    click(&mut h, "Deck A Sequence Play");
+    until(&mut h, "armed", |s| s["decks"][0]["pre"]["action"] == "jump" && (s["decks"][0]["pre"]["at"].as_f64().unwrap_or(0.0) - 32.0).abs() < 0.05);
+    let st = until(&mut h, "jumped to the intro", |s| s["decks"][0]["position"].as_f64().is_some_and(|p| p < 3.0));
+    assert_eq!(st["decks"][0]["sequence"]["step"], 2, "{st}");
+    // `]`: the next section (the drop) at the next bar.
+    h.key_press(Key::CloseBracket);
+    until(&mut h, "next section", |s| s["decks"][0]["position"].as_f64().is_some_and(|p| (16.0..18.0).contains(&p)));
 }

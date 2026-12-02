@@ -254,6 +254,8 @@ pub struct Engine {
     deck_files: [Option<(cmd::hotcues::TrackId, f64)>; 2],
     /// Hot cues set or cleared on the decks, waiting to be reported where they landed.
     pub(crate) hotcue_edits: Vec<cmd::hotcues::PendingCue>,
+    /// Each deck's section sequence ([`cmd::deck_seq`]).
+    pub deck_seq: [cmd::deck_seq::Sequence; 2],
     /// The last hot cue edit's number.
     pub(crate) hotcue_seq: u64,
     /// Recording the live mix (`decks.record`).
@@ -314,6 +316,7 @@ impl Engine {
             hotcues: None,
             deck_files: [None, None],
             hotcue_edits: Vec::new(),
+            deck_seq: Default::default(),
             hotcue_seq: 0,
             live_rec: Default::default(),
             sampler: Default::default(),
@@ -396,6 +399,7 @@ impl Engine {
         for (deck, slot, cue) in landed {
             self.keep_hot_cue(deck, slot, cue);
         }
+        cmd::deck_seq::poll(self);
     }
 
     /// Keeps hot cue `slot` of deck `deck`'s track (source samples, `None`: cleared).

@@ -16,6 +16,7 @@ mod clip_more;
 mod deck_cues;
 pub(crate) mod deck_phrase;
 pub(crate) mod deck_sections;
+pub mod deck_seq;
 pub(crate) mod magic_cues;
 pub use deck_sections::LABELS as SECTION_LABELS;
 pub use magic_cues::PRESETS as MAGIC_PRESETS;
@@ -190,6 +191,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(prod::specs());
         v.extend(decks::specs());
         v.extend(deck_phrase::specs());
+        v.extend(deck_seq::specs());
         v.extend(deck_sections::specs());
         v.extend(magic_cues::specs());
         v.extend(deck_sampler::specs());
