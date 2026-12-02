@@ -429,7 +429,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             _ => None,
         };
         let crates = b.crates.clone();
-        let label = shown.as_ref().map_or_else(|| "Crates ▾".to_string(), |n| format!("Crate: {n} ▾"));
+        let label = shown.as_ref().map_or_else(|| "Crates".to_string(), |n| format!("Crate: {n}"));
         let menu = ui.menu_button(egui::RichText::new(label).strong().color(if shown.is_some() { t.accent } else { t.text }), |ui| {
             if crates.is_empty() {
                 ui.label("No crates yet. Right-click a track: Build a 2-Hour Crate Around This");

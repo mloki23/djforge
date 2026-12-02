@@ -194,7 +194,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Decks State",
             [],
             None,
-            "{} — per deck: its track (title, artist, path, key, bpm, grid, length, sections), playing, previewing, position (seconds and samples), bpm now, rate, pitch and range (percent), master tempo, synced, master, phase error (beats and ms), cue, hot cues, loop and levels, plus its mixer channel; and the crossfader, master volume, master level and quantise; and `headphones` {mix, level_db, master_cue, level: the headphone output's peaks (L, R), output: where the headphones play (e.g. \"outputs 3-4\", \"split\"), or null with no headphone output}; and `fx` (the Beat FX) {effect, name, beats, beat_label, beats_offered, channel: a|b|master, depth, on, bpm (the tempo it follows), ringing (a tail rings with FX off), tail (the effect rings after OFF)}, as the audio engine last reported",
+            "{} — per deck: its track (title, artist, path, key, bpm, grid, length, sections), playing, previewing, position (seconds and samples), bpm now, rate, pitch and range (percent), master tempo, synced, master, phase error (beats and ms), cue, hot cues, loop and levels, `pre` (an action pre-triggered for a phrase: {action: play|stop|jump, on: the deck whose phrase it waits for, at, to}, or null), plus its mixer channel; and the crossfader, master volume, master level and quantise; and `headphones` {mix, level_db, master_cue, level: the headphone output's peaks (L, R), output: where the headphones play (e.g. \"outputs 3-4\", \"split\"), or null with no headphone output}; and `fx` (the Beat FX) {effect, name, beats, beat_label, beats_offered, channel: a|b|master, depth, on, bpm (the tempo it follows), ringing (a tail rings with FX off), tail (the effect rings after OFF)}, as the audio engine last reported",
             always,
             state
         ),
@@ -202,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Refuses a deck command the host can't carry out: no audio engine.
-fn need_audio(e: &Engine, cmd: &str) -> Result<()> {
+pub(crate) fn need_audio(e: &Engine, cmd: &str) -> Result<()> {
     if e.live_audio {
         Ok(())
     } else {
@@ -239,7 +239,7 @@ fn need_num(cmd: &str, p: &Value, key: &str, range: std::ops::RangeInclusive<f64
 }
 
 /// The deck `p` names, which must have a track.
-fn loaded(e: &Engine, cmd: &str, p: &Value) -> Result<DeckId> {
+pub(crate) fn loaded(e: &Engine, cmd: &str, p: &Value) -> Result<DeckId> {
     let d = deck_param(cmd, p)?;
     if e.deck_tracks.get(d.index()).is_some_and(Option::is_some) {
         Ok(d)
@@ -252,7 +252,7 @@ fn grid_of_deck(e: &Engine, d: DeckId) -> bool {
     e.deck_tracks.get(d.index()).and_then(Option::as_ref).is_some_and(|t| t.grid.is_some())
 }
 
-fn send(e: &mut Engine, cmd: DeckCmd) -> Value {
+pub(crate) fn send(e: &mut Engine, cmd: DeckCmd) -> Value {
     e.transport_requests.push(TransportRequest::Deck(DeckRequest(cmd)));
     json!({"queued": format!("{cmd:?}")})
 }
@@ -948,6 +948,11 @@ fn state(e: &mut Engine, _: &Value) -> Result<Value> {
                 "cue": secs(s.cue), "hot_cues": hot,
                 "loop": {"in": s.loop_in.map(secs), "out": s.loop_out.map(secs), "on": s.loop_on},
                 "level": s.level,
+                "pre": s.pre.map(|x| match x {
+                    soundcraft_mix::PreTrigger::Play { other, at } => json!({"action": "play", "on": other.id(), "at": secs(at)}),
+                    soundcraft_mix::PreTrigger::Stop { at } => json!({"action": "stop", "on": d.id(), "at": secs(at)}),
+                    soundcraft_mix::PreTrigger::Jump { at, to } => json!({"action": "jump", "on": d.id(), "at": secs(at), "to": secs(to)}),
+                }),
                 "channel": {"trim_db": s.trim_db, "eq_db": s.eq_db, "filter": s.filter, "fader": s.fader, "curve": s.fader_curve.id(), "side": s.side.id(), "headphone_cue": s.headphone_cue},
             })
         })

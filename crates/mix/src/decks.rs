@@ -298,6 +298,73 @@ impl DeckTrack {
     pub fn start(&self) -> f64 {
         self.grid.as_ref().map(BeatGrid::first).filter(|f| *f >= 0.0 && *f < self.frames() as f64).unwrap_or(0.0)
     }
+
+    /// The section holding source sample `pos`.
+    pub fn section_holding(&self, pos: f64) -> Option<&Section> {
+        self.sections.iter().rev().find(|x| x.start <= pos + 1.0 && pos < x.end)
+    }
+
+    /// The phrase grid beat `beat` falls in, phrases being `bars` bars counted from the start of
+    /// the section holding it (rounded to the beat), else from the grid's first downbeat: (the bar
+    /// within the phrase 1..=bars, the phrase's first beat). `None` without a grid.
+    pub fn phrase_at(&self, beat: f64, bars: u32) -> Option<(u32, f64)> {
+        let g = self.grid.as_ref()?;
+        if !beat.is_finite() {
+            return None;
+        }
+        let origin = self.section_holding(g.pos_at(beat)).map_or(0.0, |x| g.beat_at(x.start).round());
+        let bars = i64::from(bars.max(1));
+        let since = ((beat - origin) / 4.0 + 1e-6).floor() as i64;
+        let k = since.rem_euclid(bars);
+        let start = origin + (since - k) as f64 * 4.0;
+        Some((u32::try_from(k + 1).unwrap_or(1), start))
+    }
+
+    /// Where the next phrase starts after source sample `pos` (source samples): the end of the
+    /// phrase it is in, or the next section's start when that comes first. `None` without a grid.
+    pub fn next_phrase(&self, pos: f64, bars: u32) -> Option<f64> {
+        let g = self.grid.as_ref()?;
+        let beat = g.beat_at(pos);
+        let (_, start) = self.phrase_at(beat, bars)?;
+        let mut next = start + f64::from(bars.max(1)) * 4.0;
+        if let Some(s) = self.sections.iter().map(|x| g.beat_at(x.start).round()).find(|b| *b > beat + 1e-3) {
+            next = next.min(s);
+        }
+        Some(g.pos_at(next))
+    }
+}
+
+/// An action pre-triggered for a phrase's start ([`DeckCmd::PreTrigger`]): it fires on the exact
+/// sample that phrase starts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PreTrigger {
+    /// A stopped deck plays when deck `other` reaches its source sample `at`.
+    Play { other: DeckId, at: f64 },
+    /// The deck stops at `at`.
+    Stop { at: f64 },
+    /// The deck jumps to `to` at `at`.
+    Jump { at: f64, to: f64 },
+}
+
+impl PreTrigger {
+    fn code(&self) -> [u64; 3] {
+        match *self {
+            PreTrigger::Play { other, at } => [1 | (other.index() as u64) << 8, at.to_bits(), 0],
+            PreTrigger::Stop { at } => [2, at.to_bits(), 0],
+            PreTrigger::Jump { at, to } => [3, at.to_bits(), to.to_bits()],
+        }
+    }
+
+    fn from_code(w: [u64; 3]) -> Option<PreTrigger> {
+        let [k, at, to] = w;
+        let (at, to) = (f64::from_bits(at), f64::from_bits(to));
+        match k & 0xFF {
+            1 => Some(PreTrigger::Play { other: if (k >> 8) & 1 == 1 { DeckId::B } else { DeckId::A }, at }),
+            2 => Some(PreTrigger::Stop { at }),
+            3 => Some(PreTrigger::Jump { at, to }),
+            _ => None,
+        }
+    }
 }
 
 /// The rates a stretcher ran at over its last frames out, so `Σ rate` over its output latency
@@ -852,6 +919,19 @@ pub enum DeckCmd {
         deck: DeckId,
         beats: f64,
     },
+    /// An action for a phrase's start (`None`: the one armed is called off). A deck holds one at
+    /// a time: a new one replaces it; a seek, a load or a pause calls it off.
+    PreTrigger {
+        deck: DeckId,
+        what: Option<PreTrigger>,
+    },
+    /// A loop from source sample `a` to `b`, on now: ahead of the playhead it starts when the
+    /// deck gets there (a loop pre-triggered for a phrase).
+    LoopAt {
+        deck: DeckId,
+        a: f64,
+        b: f64,
+    },
     Eq {
         deck: DeckId,
         band: EqBand,
@@ -948,6 +1028,8 @@ pub struct DeckState {
     pub side: XfadeSide,
     /// The channel's headphone CUE button.
     pub headphone_cue: bool,
+    /// The action pre-triggered for the next phrase, if any.
+    pub pre: Option<PreTrigger>,
 }
 
 /// The decks and the mixer, as published for the UI.
@@ -1046,7 +1128,7 @@ pub struct DecksBlock {
 }
 
 /// Words per deck in a [`DecksState`]'s encoding.
-const DECK_WORDS: usize = 28;
+const DECK_WORDS: usize = 31;
 /// Words in a [`DecksState`]'s encoding (for lock-free publishing).
 pub const STATE_WORDS: usize = DECKS * DECK_WORDS + 13 + 1 + 3 * SAMPLER_SLOTS;
 
@@ -1114,6 +1196,9 @@ impl DecksState {
             }
             put(f32w(d.filter));
             put(f32w(d.fader));
+            for v in d.pre.map_or([0; 3], |x| x.code()) {
+                put(v);
+            }
         }
         let mixer = u64::from(self.quantise) | u64::from(self.xfader_curve == XfadeCurve::Sharp) << 1 | u64::from(self.master_cue) << 2;
         for v in [f32w(self.xfader), mixer, f32w(self.master_db), f32w(self.master_level[0]), f32w(self.master_level[1])] {
@@ -1182,6 +1267,7 @@ impl DecksState {
             }
             d.filter = wf32(get());
             d.fader = wf32(get());
+            d.pre = PreTrigger::from_code([get(), get(), get()]);
         }
         out.xfader = wf32(get());
         let mixer = get();
@@ -1274,6 +1360,10 @@ pub(crate) struct Deck {
     lp: LoopSpan,
     /// A quantised jump waiting for its beat: (at, to), source samples.
     pending: Option<(f64, f64)>,
+    /// The action pre-triggered for a phrase (a jump's is also `pending`).
+    pre: Option<PreTrigger>,
+    /// Frames of the next block to leave silent before playing (a pre-triggered start).
+    lead_in: usize,
     /// The spare is warming up and running in step for `pending` (key lock).
     shadowing: bool,
     /// A jump to make as soon as the fades under way end.
@@ -1329,6 +1419,8 @@ impl Deck {
             hot_seq: 0,
             lp: LoopSpan::default(),
             pending: None,
+            pre: None,
+            lead_in: 0,
             shadowing: false,
             now: None,
             outs: [None; 2],
@@ -1445,6 +1537,7 @@ impl Deck {
         self.preview_from = start;
         self.lp = LoopSpan::default();
         self.pending = None;
+        self.pre = None;
         self.now = None;
         self.outs = [None; 2];
         self.fin = None;
@@ -1509,6 +1602,7 @@ impl Deck {
         self.previewing = false;
         self.playhead = p;
         self.pending = None;
+        self.pre = None;
         self.now = None;
         self.unready();
     }
@@ -1662,7 +1756,8 @@ impl Deck {
     /// track pauses there.
     fn render(&mut self, out: &mut [Vec<f32>], n: usize, xf: usize) {
         self.prewarm();
-        let mut i = 0;
+        // A pre-triggered start: silent until its frame.
+        let mut i = std::mem::take(&mut self.lead_in).min(n);
         let mut guard = 0;
         while i < n {
             guard += 1;
@@ -1678,6 +1773,22 @@ impl Deck {
                 continue;
             }
             let mut seg = (n - i).min(HEAD_BLOCK);
+            // A pre-triggered stop: the fade out starts on its sample.
+            if self.playing
+                && let Some(PreTrigger::Stop { at }) = self.pre
+            {
+                let r = self.rate.max(1e-3);
+                let p = self.pos();
+                if p >= at {
+                    self.pre = None;
+                    self.pause(xf);
+                    continue;
+                }
+                let m = ((at - p) / r).ceil();
+                if m < seg as f64 {
+                    seg = (m as usize).max(1);
+                }
+            }
             if self.playing
                 && !self.busy()
                 && let Some((at, delta, once)) = self.next_event()
@@ -1688,6 +1799,9 @@ impl Deck {
                 if p >= fire_at {
                     if once {
                         self.pending = None;
+                        if matches!(self.pre, Some(PreTrigger::Jump { .. })) {
+                            self.pre = None;
+                        }
                     }
                     self.fire(delta, xf);
                     continue;
@@ -1795,6 +1909,7 @@ impl Deck {
                     Some(g) => {
                         let at = g.pos_at(g.beat_at(p).ceil());
                         self.pending = Some((at, to));
+                        self.pre = None;
                         self.shadowing = false;
                     }
                     None => self.jump(to, xf),
@@ -1958,6 +2073,7 @@ impl Deck {
             loop_in: self.lp.a,
             loop_out: self.lp.b,
             loop_on: self.lp.on,
+            pre: self.pre,
             ..DeckState::default()
         }
     }
@@ -2303,6 +2419,27 @@ impl Decks {
 
     /// Before deck `x` starts while its master plays: its playhead moves by its phase error, so
     /// it starts in phase (a stopped deck's move is inaudible).
+    /// Starts a stopped deck pre-triggered to play when its other deck reaches the sample asked
+    /// for this block: on that frame (silent before it).
+    fn start_pre_triggered(&mut self, n: usize) {
+        for k in 0..DECKS {
+            let Some(PreTrigger::Play { other, at }) = self.decks.get(k).and_then(|d| d.pre) else { continue };
+            let Some(o) = self.decks.get(other.index()).filter(|o| o.playing) else { continue };
+            let frames = (at - o.pos()) / o.rate.max(1e-3);
+            if frames >= n as f64 {
+                continue;
+            }
+            self.align_stopped(k, true);
+            self.clock += 1;
+            let (clock, xf) = (self.clock, self.xf);
+            if let Some(d) = self.decks.get_mut(k) {
+                d.pre = None;
+                d.play(clock, xf);
+                d.lead_in = frames.max(0.0).floor() as usize;
+            }
+        }
+    }
+
     fn align_stopped(&mut self, x: usize, playing_master: bool) {
         let Some(e) = self.phase_to_master(x, playing_master) else { return };
         if let Some(d) = self.decks.get_mut(x)
@@ -2356,6 +2493,7 @@ impl Decks {
                         d.lp.on = false;
                     }
                     d.pending = None;
+                    d.pre = None;
                     let at = d.phase_kept(at, q);
                     d.jump(at, xf);
                     d.relink(xf);
@@ -2465,6 +2603,36 @@ impl Decks {
             DeckCmd::BeatJump { deck, beats } => {
                 if let Some(d) = self.deck(deck) {
                     d.beat_jump(beats, xf);
+                }
+            }
+            DeckCmd::PreTrigger { deck, what } => {
+                let Some(d) = self.deck(deck).filter(|d| d.loaded.is_some()) else { return };
+                let frames = d.frames();
+                if matches!(d.pre, Some(PreTrigger::Jump { .. })) {
+                    d.pending = None;
+                    d.shadowing = false;
+                }
+                d.pre = None;
+                match what {
+                    Some(PreTrigger::Jump { at, to }) if at.is_finite() && to.is_finite() && d.playing => {
+                        d.pending = Some((at, to.clamp(0.0, frames)));
+                        d.shadowing = false;
+                        d.pre = what;
+                    }
+                    Some(PreTrigger::Stop { at }) if at.is_finite() && d.playing => d.pre = what,
+                    Some(PreTrigger::Play { other, at }) if at.is_finite() && !d.playing && other != deck => d.pre = what,
+                    _ => {}
+                }
+            }
+            DeckCmd::LoopAt { deck, a, b } => {
+                if let Some(d) = self.deck(deck).filter(|d| d.loaded.is_some())
+                    && a.is_finite()
+                    && b.is_finite()
+                    && b > a
+                {
+                    let frames = d.frames();
+                    d.lp = LoopSpan { a: Some(a.clamp(0.0, frames)), b: Some(b.clamp(0.0, frames)), on: true };
+                    d.relink(xf);
                 }
             }
             DeckCmd::Eq { deck, band, db } => {
@@ -2750,6 +2918,7 @@ impl Decks {
         }
         self.update(n);
         self.block_start();
+        self.start_pre_triggered(n);
         let xf = self.xf;
         let gains = self.xcurve.gains(self.xfader);
         let gm = db_to_gain(self.master_db);
@@ -3072,6 +3241,129 @@ impl Decks {
             d.storage(&mut v);
         }
         v
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod pre_trigger_tests {
+    use super::*;
+
+    const SR: f64 = 48_000.0;
+    /// 120 bpm: a beat is 24 000 samples, a bar 96 000.
+    const BEAT: f64 = 24_000.0;
+
+    fn track(seconds: usize) -> Arc<DeckTrack> {
+        let n = 48_000 * seconds;
+        let c: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.01).sin() * 0.3).collect();
+        Arc::new(DeckTrack {
+            source: Arc::new(soundcraft_model::SourceAudio::new(soundcraft_audio_io::AudioBuffer {
+                sample_rate: 48_000,
+                channels: vec![c.clone(), c],
+            })),
+            grid: BeatGrid::constant(0.0, BEAT, n as f64),
+            bpm: Some(120.0),
+            key: None,
+            cues: [None; HOT_CUES],
+            title: String::new(),
+            artist: String::new(),
+            path: String::new(),
+            grid_from: Some("given"),
+            sections: vec![
+                Section { start: 0.0, end: 64.0 * BEAT, label: "intro".into() },
+                Section { start: 64.0 * BEAT, end: n as f64, label: "drop".into() },
+            ],
+        })
+    }
+
+    fn decks() -> Decks {
+        let mut d = Decks::new(SR as f32, 512);
+        for id in DeckId::ALL {
+            d.load(id, Box::new(PreparedDeck::new(track(60), SR as f32)));
+        }
+        d
+    }
+
+    fn run(d: &mut Decks, blocks: usize) {
+        let mut main = vec![vec![0.0f32; 512]; 2];
+        for _ in 0..blocks {
+            d.render(&mut main, 512);
+        }
+    }
+
+    #[test]
+    fn phrases_end_at_their_length_or_the_next_section() {
+        let t = track(60);
+        assert_eq!(t.phrase_at(5.0, 8), Some((2, 0.0)));
+        assert_eq!(t.next_phrase(5.0 * BEAT, 8), Some(32.0 * BEAT));
+        // The intro is 16 bars: a 32-bar phrase ends where the drop starts.
+        assert_eq!(t.next_phrase(40.0 * BEAT, 32), Some(64.0 * BEAT));
+    }
+
+    #[test]
+    fn a_pre_triggered_stop_fades_on_its_sample_and_a_jump_lands_on_it() {
+        let mut d = decks();
+        d.apply(DeckCmd::Play(DeckId::A));
+        run(&mut d, 4);
+        let at = 4.0 * BEAT;
+        d.apply(DeckCmd::PreTrigger { deck: DeckId::A, what: Some(PreTrigger::Stop { at }) });
+        assert_eq!(d.state().decks[0].pre, Some(PreTrigger::Stop { at }));
+        run(&mut d, 200); // ~2.1 s: past it
+        let s = d.state().decks[0];
+        assert!(!s.playing && s.pre.is_none());
+        assert!((s.position - at).abs() < 600.0, "stopped near the phrase: {}", s.position);
+
+        // A jump: from the next phrase to 64 beats on.
+        d.apply(DeckCmd::Play(DeckId::A));
+        run(&mut d, 2);
+        let at = 8.0 * BEAT;
+        d.apply(DeckCmd::PreTrigger { deck: DeckId::A, what: Some(PreTrigger::Jump { at, to: 64.0 * BEAT }) });
+        run(&mut d, 200);
+        let s = d.state().decks[0];
+        assert!(s.pre.is_none() && s.playing);
+        assert!(s.position > 64.0 * BEAT && s.position < 66.0 * BEAT, "{}", s.position);
+    }
+
+    #[test]
+    fn a_stopped_deck_starts_on_the_other_decks_phrase_and_a_pause_calls_one_off() {
+        let mut d = decks();
+        d.apply(DeckCmd::Play(DeckId::A));
+        run(&mut d, 3);
+        let at = 2.0 * BEAT + 100.0; // inside a later block, not on its edge
+        d.apply(DeckCmd::PreTrigger { deck: DeckId::B, what: Some(PreTrigger::Play { other: DeckId::A, at }) });
+        run(&mut d, 40);
+        assert!(!d.state().decks[1].playing, "not yet");
+        run(&mut d, 100);
+        let s = d.state();
+        assert!(s.decks[1].playing && s.decks[1].pre.is_none());
+        // B has played exactly as long as A has since `at`.
+        let a_since = s.decks[0].position - at;
+        assert!((s.decks[1].position - a_since).abs() < 2.0, "A {} B {}", a_since, s.decks[1].position);
+        // A pause calls off a pre-trigger.
+        d.apply(DeckCmd::PreTrigger { deck: DeckId::A, what: Some(PreTrigger::Stop { at: 40.0 * BEAT }) });
+        d.apply(DeckCmd::Pause(DeckId::A));
+        run(&mut d, 1);
+        assert!(d.state().decks[0].pre.is_none());
+    }
+
+    #[test]
+    fn a_loop_set_ahead_starts_when_the_deck_reaches_it() {
+        let mut d = decks();
+        d.apply(DeckCmd::Play(DeckId::A));
+        run(&mut d, 2);
+        d.apply(DeckCmd::LoopAt { deck: DeckId::A, a: 4.0 * BEAT, b: 6.0 * BEAT });
+        run(&mut d, 400); // ~4.3 s: well past the loop's end were it not on
+        let s = d.state().decks[0];
+        assert!(s.loop_on && s.position >= 4.0 * BEAT - 1.0 && s.position < 6.0 * BEAT, "{}", s.position);
+    }
+
+    #[test]
+    fn the_pre_trigger_survives_the_state_words() {
+        let mut st = DecksState::default();
+        st.decks[1].pre = Some(PreTrigger::Play { other: DeckId::A, at: 1234.5 });
+        st.decks[0].pre = Some(PreTrigger::Jump { at: 10.0, to: 99.0 });
+        let back = DecksState::decode(&st.encode());
+        assert_eq!((back.decks[0].pre, back.decks[1].pre), (st.decks[0].pre, st.decks[1].pre));
     }
 }
 

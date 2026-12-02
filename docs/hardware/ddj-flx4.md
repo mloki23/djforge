@@ -41,9 +41,9 @@ the Rust table has exactly the same messages, so keep them in step.
 | Id | Control | Deck | Shift | Type | Ch | Data 1 | LSB | Values | djforge |
 |---|---|---|---|---|---|---|---|---|---|
 | play | PLAY/PAUSE | 1 | no | Note | 1 | 11 (0x0B) | — | press | play / pause |
-| play_shift | PLAY/PAUSE | 1 | yes | Note | 1 | 14 (0x0E) | — | press | (unmapped) |
+| play_shift | PLAY/PAUSE | 1 | yes | Note | 1 | 14 (0x0E) | — | press | pre-trigger: plays on the other deck's next phrase (stopped) or stops at its own (playing); again calls it off |
 | play | PLAY/PAUSE | 2 | no | Note | 2 | 11 (0x0B) | — | press | play / pause |
-| play_shift | PLAY/PAUSE | 2 | yes | Note | 2 | 14 (0x0E) | — | press | (unmapped) |
+| play_shift | PLAY/PAUSE | 2 | yes | Note | 2 | 14 (0x0E) | — | press | pre-trigger: plays on the other deck's next phrase (stopped) or stops at its own (playing); again calls it off |
 | cue | CUE | 1 | no | Note | 1 | 12 (0x0C) | — | press / release | CDJ cue: `deck.cue` down on press, up on release |
 | cue_shift | CUE | 1 | yes | Note | 1 | 72 (0x48) | — | press | back to the start of the track |
 | cue | CUE | 2 | no | Note | 2 | 12 (0x0C) | — | press / release | CDJ cue: `deck.cue` down on press, up on release |

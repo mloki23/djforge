@@ -197,23 +197,14 @@ pub struct Phrase {
 
 /// The section holding source sample `pos`.
 pub fn section_holding(track: &DeckTrack, pos: f64) -> Option<&soundcraft_mix::Section> {
-    track.sections.iter().rev().find(|x| x.start <= pos + 1.0 && pos < x.end)
+    track.section_holding(pos)
 }
 
 /// Bar `beat` falls in, counted in phrases of `bars` bars from its section's start (rounded to
 /// the beat), else from the grid's first downbeat: (bar within the phrase 1..=bars, the phrase's
 /// first beat).
 pub fn phrase_bar_at(track: &DeckTrack, beat: f64, bars: u32) -> Option<(u32, f64)> {
-    let g = track.grid.as_ref()?;
-    if !beat.is_finite() {
-        return None;
-    }
-    let origin = section_holding(track, g.pos_at(beat)).map_or(0.0, |x| g.beat_at(x.start).round());
-    let bars = i64::from(bars.max(1));
-    let since = ((beat - origin) / 4.0 + 1e-6).floor() as i64;
-    let k = since.rem_euclid(bars);
-    let start = origin + (since - k) as f64 * 4.0;
-    Some((u32::try_from(k + 1).unwrap_or(1), start))
+    track.phrase_at(beat, bars)
 }
 
 /// Where the playhead `position` stands in phrases of `bars` bars (see [`phrase_bar_at`]).
@@ -250,6 +241,9 @@ pub struct Scrolling<'a> {
     pub tint: Color32,
     /// The phrase length its bars are numbered in.
     pub phrase_bars: u32,
+    /// An action pre-triggered for a phrase on this waveform: where it fires (source samples)
+    /// and what it is ("STOP", "▶ B", "JUMP").
+    pub armed: Option<(f64, String)>,
 }
 
 /// A deck's free-running tempo as the waveforms take it: its rate, held through a jog nudge's
@@ -433,6 +427,18 @@ pub fn scrolling(painter: &Painter, rect: Rect, cache: &mut ColumnCache, w: &Scr
             let gy = y - g.size().y / 2.0;
             p.galley(pos2(x, gy), g, colour);
             x += gw;
+        }
+    }
+    // A pre-triggered action: a pulsing line where it fires, named.
+    if let Some((at, what)) = &w.armed {
+        let x = x_at(*at);
+        if x >= rect.min.x && x <= rect.max.x {
+            let amber = Color32::from_rgb(255, 176, 32);
+            p.vline(x, rect.y_range(), Stroke::new(3.0, amber));
+            let g = p.layout_no_wrap(what.clone(), crate::theme::bold(11.0), Color32::BLACK);
+            let chip = Rect::from_min_size(pos2(x + 3.0, rect.max.y - g.size().y - 6.0), g.size() + vec2(8.0, 4.0));
+            p.rect_filled(chip, 3.0, amber);
+            p.galley(chip.min + vec2(4.0, 2.0), g, Color32::BLACK);
         }
     }
     // The playhead, fixed.

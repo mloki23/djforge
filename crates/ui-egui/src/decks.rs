@@ -76,6 +76,12 @@ pub fn palette() -> Vec<PaletteEntry> {
         add("Search Forward 1 Beat".into(), "deck.jog", json!({"delta": 1.0, "mode": "search"}));
         add("Sync".into(), "deck.sync", json!({"on": true}));
         add("Hot Cues on Sections".into(), "deck.section_cues", json!({}));
+        add("Play on the Other Deck's Next Phrase".into(), "deck.pretrigger", json!({"action": "play"}));
+        add("Stop at the Next Phrase".into(), "deck.pretrigger", json!({"action": "stop"}));
+        add("Loop From the Next Phrase".into(), "deck.pretrigger", json!({"action": "loop"}));
+        add("Call Off the Pre-Trigger".into(), "deck.pretrigger", json!({"action": "cancel"}));
+        add("Loop the Phrase".into(), "deck.phrase_loop", json!({}));
+        add("Phrase Sync".into(), "deck.phrase_sync", json!({}));
         add("Sync Off".into(), "deck.sync", json!({"on": false}));
         add("Master Tempo On".into(), "deck.master_tempo", json!({"on": true}));
         add("Master Tempo Off".into(), "deck.master_tempo", json!({"on": false}));

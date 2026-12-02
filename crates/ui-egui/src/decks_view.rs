@@ -48,7 +48,8 @@ use crate::{MainWindow, SoundApp};
 use egui::{Align2, Color32, Id, Key, Modifiers, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use soundcraft_mix::{
-    DeckId, DeckState, DeckTrack, EqBand, FaderCurve, FxChannel, HOT_CUES, PITCH_RANGES, SampleMode, XfadeCurve, XfadeSide, beat_fx, sampler,
+    DeckId, DeckState, DeckTrack, EqBand, FaderCurve, FxChannel, HOT_CUES, PITCH_RANGES, PreTrigger, SampleMode, XfadeCurve, XfadeSide, beat_fx,
+    sampler,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -627,7 +628,34 @@ fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
         let row = Rect::from_min_size(half.min, vec2(half.width(), 18.0));
         let lb = Rect::from_min_size(pos2(row.center().x - 58.0, row.min.y), vec2(20.0, 18.0));
         let rb = Rect::from_min_size(pos2(row.center().x + 38.0, row.min.y), vec2(20.0, 18.0));
-        ui.painter().text(row.center(), Align2::CENTER_CENTER, format!("PHRASE {bars}"), bold(10.0), t.text_dim);
+        let of_label = if of.is_empty() { format!("PHRASE {bars}") } else { format!("PHRASE {of}") };
+        ui.painter().text(row.center(), Align2::CENTER_CENTER, of_label, bold(10.0), t.text_dim);
+        // SYNC: this deck in phrase with the other (lit while they are).
+        let count_y = (row.max.y + half.max.y) / 2.0 + 1.0;
+        let sync_r = if k == 0 {
+            Rect::from_min_size(pos2(half.min.x, count_y - 10.0), vec2(42.0, 20.0))
+        } else {
+            Rect::from_min_size(pos2(half.max.x - 42.0, count_y - 10.0), vec2(42.0, 20.0))
+        };
+        let o = deck_of(1 - k);
+        let opos = shown.get(1 - k).copied().unwrap_or(0.0);
+        let aligned = match (track.as_deref(), states.get(1 - k).and_then(|x| x.1.as_deref())) {
+            (Some(mt), Some(ot)) if states.get(1 - k).is_some_and(|x| x.0.playing) => {
+                let into = |t: &DeckTrack, p: f64| t.grid.as_ref().and_then(|g| t.phrase_at(g.beat_at(p), bars).map(|(_, st)| g.beat_at(p) - st));
+                match (into(mt, pos), into(ot, opos)) {
+                    (Some(a), Some(b)) => (a - b).abs() < 0.1,
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        let resp = button(ui, sync_r, "SYNC", aligned, t.meter_green, &format!("Deck {} Phrase Sync", name(d)), 9.5);
+        if resp
+            .on_hover_text(format!("Phrase sync: jump Deck {} to the same place in its phrase as Deck {} (lit while they are)", name(d), name(o)))
+            .clicked()
+        {
+            run(app, "deck.phrase_sync", json!({"deck": d.id(), "bars": bars}));
+        }
         for (b, step, arrow) in [(lb, -1i32, "‹"), (rb, 1, "›")] {
             let resp =
                 button(ui, b, arrow, false, t.accent, &format!("Deck {} Phrase {}", name(d), if step < 0 { "Shorter" } else { "Longer" }), 13.0);
@@ -646,8 +674,6 @@ fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
         p.galley(pos2(x0, cy - nh / 2.0), num, t.text);
         let sh = sec.size().y;
         p.galley(pos2(x0 + nw + 10.0, cy - sh / 2.0 + 1.0), sec, colour);
-        let corner = if k == 0 { pos2(half.min.x, cy) } else { pos2(half.max.x, cy) };
-        p.text(corner, if k == 0 { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER }, &of, mono(11.0), t.text_dim);
     }
 }
 
@@ -781,7 +807,8 @@ fn scrolling_wave(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position:
     let sr = app.engine.session().sample_rate.as_f64().max(1.0);
     let tempo = app.decks_view.tempo.get(d.index()).copied().filter(|t| *t > 0.0).unwrap_or(1.0);
     let phrase_bars = app.decks_view.phrase_bars(d);
-    let w = Scrolling { track: &track, state: &s, position, seconds, rate: sr, tempo, by_freq, tint, phrase_bars };
+    let armed = armed_on(app, d);
+    let w = Scrolling { track: &track, state: &s, position, seconds, rate: sr, tempo, by_freq, tint, phrase_bars, armed };
     if let Some(cache) = app.decks_view.waves.get_mut(d.index()) {
         deck_wave::scrolling(ui.painter(), wave, cache, &w);
     }
@@ -822,6 +849,71 @@ fn scrolling_wave(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position:
     if let Some(p) = dropped(ui, wave) {
         load(app, &p, Some(d), false);
     }
+}
+
+/// The action pre-triggered on deck `d`'s waveform: its own stop or jump, or the other deck's
+/// start waiting for `d`'s phrase.
+fn armed_on(app: &SoundApp, d: DeckId) -> Option<(f64, String)> {
+    let st = &app.engine.deck_status;
+    let own = st.decks.get(d.index()).and_then(|s| s.pre).and_then(|p| match p {
+        PreTrigger::Stop { at } => Some((at, "STOP".to_string())),
+        PreTrigger::Jump { at, .. } => Some((at, "JUMP".to_string())),
+        PreTrigger::Play { .. } => None,
+    });
+    own.or_else(|| {
+        DeckId::ALL.into_iter().filter(|o| *o != d).find_map(|o| match st.decks.get(o.index()).and_then(|s| s.pre) {
+            Some(PreTrigger::Play { other, at }) if other == d => Some((at, format!("▶ {}", name(o)))),
+            _ => None,
+        })
+    })
+}
+
+/// Pre-triggers `action` on deck `d` for its next phrase (or calls off the one armed when it is
+/// the same kind), telling the status line.
+fn pre_trigger(app: &mut SoundApp, d: DeckId, action: &str, extra: Value) {
+    let bars = app.decks_view.phrase_bars(d);
+    let mut p = json!({"deck": d.id(), "action": action, "bars": bars});
+    if let (Some(o), Some(x)) = (p.as_object_mut(), extra.as_object()) {
+        for (k, v) in x {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    match app.run("deck.pretrigger", p) {
+        Ok(v) if action == "cancel" => {
+            let _ = v;
+            app.ui.status = format!("Deck {}: pre-trigger called off", name(d));
+        }
+        Ok(v) if v.get("now").and_then(Value::as_bool) == Some(true) => {
+            app.ui.status = format!("Deck {}: playing now (nothing else plays: no phrase to wait for)", name(d));
+        }
+        Ok(v) if v.get("armed").and_then(Value::as_bool) == Some(false) => {
+            app.ui.status = format!("Deck {} isn't playing: nothing to stop", name(d));
+        }
+        Ok(v) => {
+            let on = v.get("on").and_then(Value::as_str).unwrap_or("").to_uppercase();
+            let bars = v.get("bars_to_go").and_then(Value::as_f64).unwrap_or(0.0);
+            let what = match action {
+                "play" => format!("plays on Deck {on}'s next phrase"),
+                "stop" => "stops at the next phrase".into(),
+                "loop" => "loops from the next phrase".into(),
+                _ => "jumps at the next phrase".into(),
+            };
+            app.ui.status = format!("Deck {}: {what} (in {bars:.1} bars). SHIFT+click again calls it off", name(d));
+        }
+        Err(e) => app.ui.status = e,
+    }
+}
+
+/// A key's armed pulse: an amber outline that breathes.
+fn armed_outline(ui: &Ui, r: Rect) {
+    let pulse = (ui.input(|i| i.time) * 6.0).sin() as f32 * 0.5 + 0.5;
+    ui.painter().rect_stroke(
+        r.expand(2.0),
+        5.0,
+        Stroke::new(2.5, Color32::from_rgb(255, 176, 32).gamma_multiply(0.35 + 0.65 * pulse)),
+        egui::StrokeKind::Outside,
+    );
+    ui.ctx().request_repaint();
 }
 
 /// Where a deck's beat grid came from, in words.
@@ -899,7 +991,11 @@ fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64
         }
         let bars = app.decks_view.phrase_bars(d);
         if let Some(at) = deck_wave::phrase_chips(ui, chips, Id::new(("decks_chips", d.id())), tr, position, bars) {
-            run(app, "deck.seek", json!({"deck": d.id(), "at": at / sr}));
+            if ui.input(|inp| inp.modifiers.shift) && s.playing {
+                pre_trigger(app, d, "jump", json!({"to": at / sr}));
+            } else {
+                run(app, "deck.seek", json!({"deck": d.id(), "at": at / sr}));
+            }
         }
         if (ov_resp.clicked() || ov_resp.dragged())
             && let Some(p) = ov_resp.interact_pointer_pos()
@@ -1151,11 +1247,26 @@ fn foot_keys(app: &mut SoundApp, ui: &mut Ui, row1: Rect, row2: Rect, d: DeckId,
         ));
     }
     learnable(app, ui, &play, &[(deck_target(d, DeckControl::Play), "")]);
-    if play.on_hover_text(if s.playing { "Pause (Space when this deck is focused)" } else { "Play (Space when this deck is focused)" }).clicked()
-        && loaded
-    {
+    let armed_play = matches!(s.pre, Some(PreTrigger::Play { .. } | PreTrigger::Stop { .. }));
+    if armed_play {
+        armed_outline(ui, play_r);
+    }
+    let tip = if s.playing {
+        "Pause (Space when this deck is focused). SHIFT+click: stop at the next phrase"
+    } else {
+        "Play (Space when this deck is focused). SHIFT+click: play on the other deck's next phrase"
+    };
+    if play.on_hover_text(tip).clicked() && loaded {
         app.decks_view.focus = i;
-        run(app, if s.playing { "deck.pause" } else { "deck.play" }, json!({"deck": d.id()}));
+        if ui.input(|inp| inp.modifiers.shift) {
+            match (armed_play, s.playing) {
+                (true, _) => pre_trigger(app, d, "cancel", json!({})),
+                (false, true) => pre_trigger(app, d, "stop", json!({})),
+                (false, false) => pre_trigger(app, d, "play", json!({})),
+            }
+        } else {
+            run(app, if s.playing { "deck.pause" } else { "deck.play" }, json!({"deck": d.id()}));
+        }
     }
     let cue = button(ui, cue_r, "CUE", s.previewing, t.accent, &format!("Deck {n} Cue"), 16.0).on_hover_text(format!(
         "Stopped: sets the cue here and plays while held. Playing: back to the cue, paused. Key: {}",
@@ -1198,8 +1309,10 @@ fn foot_keys(app: &mut SoundApp, ui: &mut Ui, row1: Rect, row2: Rect, d: DeckId,
     let lb =
         button(ui, c_r, &fraction(size), on || s.loop_on, Color32::from_rgb(0x2e, 0xc4, 0x6a), &format!("Deck {n} Loop {}", beats_label(size)), 17.0);
     learnable(app, ui, &lb, &[(deck_target(d, DeckControl::Loop4), "")]);
-    if lb.on_hover_text(format!("A {}-beat loop (again: exit)", beats_label(size))).clicked() {
-        if s.loop_on {
+    if lb.on_hover_text(format!("A {}-beat loop (again: exit). SHIFT+click: from the next phrase", beats_label(size))).clicked() {
+        if ui.input(|inp| inp.modifiers.shift) && s.playing && !s.loop_on {
+            pre_trigger(app, d, "loop", json!({"beats": size}));
+        } else if s.loop_on {
             run(app, "deck.loop", json!({"deck": d.id(), "action": "exit"}));
         } else {
             run(app, "deck.loop", json!({"deck": d.id(), "beats": size}));
@@ -1273,7 +1386,7 @@ fn foot_keys(app: &mut SoundApp, ui: &mut Ui, row1: Rect, row2: Rect, d: DeckId,
     for (text, action, tip, control) in
         [("IN", "in", "Loop in here", DeckControl::LoopIn), ("OUT", "out", "Loop out here: the loop starts", DeckControl::LoopOut)]
     {
-        let r = at.next(86.0);
+        let r = at.next(72.0);
         at.gap(6.0);
         let lb = button(ui, r, text, false, t.accent, &format!("Deck {n} Loop {text}"), 13.0);
         learnable(app, ui, &lb, &[(deck_target(d, control), "")]);
@@ -1281,12 +1394,22 @@ fn foot_keys(app: &mut SoundApp, ui: &mut Ui, row1: Rect, row2: Rect, d: DeckId,
             run(app, "deck.loop", json!({"deck": d.id(), "action": action}));
         }
     }
-    let ex = at.next(120.0);
+    let ex = at.next(100.0);
     let (text, action) = if s.loop_on { ("EXIT", "exit") } else { ("RELOOP", "reloop") };
     let exit = button(ui, ex, text, s.loop_on, Color32::from_rgb(255, 170, 40), &format!("Deck {n} Loop Exit"), 12.0);
     learnable(app, ui, &exit, &[(deck_target(d, DeckControl::Reloop), "")]);
     if exit.on_hover_text("Leave the loop, or go back into the last one").clicked() {
         run(app, "deck.loop", json!({"deck": d.id(), "action": action}));
+    }
+    at.gap(6.0);
+    let pl = at.next(110.0);
+    let bars = app.decks_view.phrase_bars(d);
+    if button(ui, pl, "LOOP PHRASE", false, Color32::from_rgb(0x2e, 0xc4, 0x6a), &format!("Deck {n} Phrase Loop"), 11.0)
+        .on_hover_text(format!("Loop the phrase playing ({bars} bars, from its first bar)"))
+        .clicked()
+        && loaded
+    {
+        run(app, "deck.phrase_loop", json!({"deck": d.id(), "bars": bars}));
     }
     let jump = jump_beats(app, d);
     let inner_end = if d == DeckId::A { row2.max.x } else { row2.min.x };
@@ -1457,7 +1580,23 @@ fn pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, slot:
     if track.is_none() {
         return;
     }
+    let armed = matches!(s.pre, Some(PreTrigger::Jump { to, .. }) if at.is_some_and(|a| (a - to).abs() < 1.0));
+    if armed {
+        armed_outline(ui, r);
+    }
     let shift = ui.input(|inp| inp.modifiers.shift);
+    // Playing, SHIFT pre-triggers a jump to it on the next phrase (again: off); stopped, it
+    // clears the pad.
+    if shift && s.playing && set {
+        if resp.clicked() {
+            if armed {
+                pre_trigger(app, d, "cancel", json!({}));
+            } else {
+                pre_trigger(app, d, "jump", json!({"hotcue": slot + 1}));
+            }
+        }
+        return;
+    }
     pointer_hold(app, ui, &resp, d, Held::Pad { slot, release: set }, shift);
 }
 
@@ -1571,6 +1710,8 @@ fn perf_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, 
             ) {
                 if playing {
                     run(app, "deck.loop", json!({"deck": d.id(), "action": "exit"}));
+                } else if ui.input(|inp| inp.modifiers.shift) && s.playing {
+                    pre_trigger(app, d, "loop", json!({"beats": b}));
                 } else {
                     run(app, "deck.loop", json!({"deck": d.id(), "beats": b}));
                 }

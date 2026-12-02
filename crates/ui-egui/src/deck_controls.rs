@@ -138,6 +138,9 @@ pub enum Button {
     Cue,
     /// Back to the start (SHIFT + CUE); also lets go of a held CUE.
     ToStart,
+    /// Pre-trigger for the next phrase (SHIFT + PLAY): a stopped deck plays on the other deck's,
+    /// a playing one stops; again (one armed) calls it off.
+    PreTrigger,
     Sync,
     SyncOff,
     /// The next pitch range (8, 16, 50 %).
@@ -366,6 +369,16 @@ impl DeckControls {
                 }
             }
             Button::ToStart => out.push(run("deck.seek", d, json!({"at": 0.0}))),
+            Button::PreTrigger => {
+                let action = if s.pre.is_some() {
+                    "cancel"
+                } else if s.playing {
+                    "stop"
+                } else {
+                    "play"
+                };
+                out.push(run("deck.pretrigger", d, json!({"action": action})));
+            }
             Button::Sync => {
                 let on = self.flip(d, 1, s.synced, ctx.now);
                 out.push(run("deck.sync", d, json!({"on": on})));

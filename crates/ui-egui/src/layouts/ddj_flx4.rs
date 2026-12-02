@@ -131,6 +131,9 @@ pub enum Ctl {
     Cue,
     /// SHIFT + CUE: back to the start.
     ToStart,
+    /// SHIFT + PLAY: pre-trigger for the next phrase (a stopped deck plays on the other's, a
+    /// playing one stops); again calls it off.
+    PreTrigger,
     Shift,
     /// The platter turned: fine search paused, nudge playing.
     JogTop,
@@ -232,7 +235,7 @@ macro_rules! deck {
     ($d:expr, $ch:expr, $cfx:expr) => {
         [
             note("play", $d, No, $ch, 0x0B, Ctl::Play),
-            note("play_shift", $d, Yes, $ch, 0x0E, Ctl::Unmapped),
+            note("play_shift", $d, Yes, $ch, 0x0E, Ctl::PreTrigger),
             note("cue", $d, No, $ch, 0x0C, Ctl::Cue),
             note("cue_shift", $d, Yes, $ch, 0x48, Ctl::ToStart),
             note("shift", $d, No, $ch, 0x3F, Ctl::Shift),
@@ -584,6 +587,7 @@ fn button(c: Ctl) -> Option<Button> {
         Ctl::Play => Button::Play,
         Ctl::Cue => Button::Cue,
         Ctl::ToStart => Button::ToStart,
+        Ctl::PreTrigger => Button::PreTrigger,
         Ctl::LoopIn => Button::LoopIn,
         Ctl::LoopOut => Button::LoopOut,
         Ctl::Loop4 => Button::Loop4,

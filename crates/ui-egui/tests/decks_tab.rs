@@ -685,7 +685,7 @@ fn a_crate_is_built_around_a_track_and_listed_as_its_own() {
     assert_eq!(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta"]);
     assert!(rows[1].why.as_deref().is_some_and(|w| w.contains("8A→9A")), "{:?}", rows[1].why);
     // The Crates menu names it and shows it.
-    assert!(h.query_by_label("Crate: Around Alpha ▾").is_some());
+    assert!(h.query_by_label("Crate: Around Alpha").is_some());
     // Beta into a new crate of its own, then that crate deleted.
     steps(&mut h, 4);
     h.get_by_label("Track Beta").click_secondary();
@@ -698,4 +698,63 @@ fn a_crate_is_built_around_a_track_and_listed_as_its_own() {
     assert_eq!(l["crates"].as_array().map(Vec::len), Some(2), "{l}");
     h.state_mut().run("crate.delete", json!({"name": "Crate 1"})).unwrap();
     assert_eq!(h.state_mut().engine.execute("crate.list", &json!({})).unwrap()["crates"][0]["name"], "Around Alpha");
+}
+
+/// Pre-triggering: SHIFT+Play on the stopped deck starts it on the playing deck's next phrase;
+/// SHIFT+Play on the playing deck stops it at its next; SHIFT+Play again calls one off; SHIFT on a
+/// hot cue pad jumps there on the next phrase; LOOP PHRASE loops the phrase playing; SYNC puts a
+/// deck in phrase with the other.
+#[test]
+fn shift_pre_triggers_on_the_next_phrase_and_phrase_keys_act_on_phrases() {
+    let dir = Scratch::new("pretrigger");
+    let mut h = harness(&dir.0, 40.0);
+    wait_row(&mut h, "Alpha");
+    double_click(&mut h, "Track Alpha");
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    h.get_by_label("Track Beta").click();
+    steps(&mut h, 2);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "beta" && s["decks"][1]["loading"] == false);
+    click(&mut h, "Deck A Play");
+    until(&mut h, "A plays", |s| s["decks"][0]["playing"] == true);
+    // B waits for A's next phrase (8 bars of 120 bpm: 16 s), then plays.
+    h.get_by_label("Deck B Play").click_modifiers(Modifiers::SHIFT);
+    steps(&mut h, 2);
+    let st = until(&mut h, "B armed", |s| s["decks"][1]["pre"]["action"] == "play");
+    assert_eq!(st["decks"][1]["pre"]["on"], "a");
+    assert!(st["decks"][1]["playing"] == false && h.state().ui.status.contains("plays on Deck A's next phrase"), "{}", h.state().ui.status);
+    // Again: called off.
+    h.get_by_label("Deck B Play").click_modifiers(Modifiers::SHIFT);
+    steps(&mut h, 2);
+    until(&mut h, "B called off", |s| s["decks"][1]["pre"].is_null());
+    // A stops at its next phrase.
+    h.get_by_label("Deck A Play").click_modifiers(Modifiers::SHIFT);
+    steps(&mut h, 2);
+    let st = until(&mut h, "A armed", |s| s["decks"][0]["pre"]["action"] == "stop");
+    assert!((st["decks"][0]["pre"]["at"].as_f64().unwrap() - 16.0).abs() < 0.05, "{st}");
+    // Hot cue C (set here) is a jump on the next phrase, replacing the stop.
+    h.state_mut().run("deck.hotcue", json!({"deck": "a", "n": 3, "action": "set"})).unwrap();
+    steps(&mut h, 4);
+    h.get_by_label("Deck A Hot Cue C").click_modifiers(Modifiers::SHIFT);
+    steps(&mut h, 2);
+    until(&mut h, "A jump armed", |s| s["decks"][0]["pre"]["action"] == "jump");
+    // LOOP PHRASE: the phrase playing (bars 1–8: 0–16 s) loops.
+    click(&mut h, "Deck A Phrase Loop");
+    let st = until(&mut h, "phrase loop", |s| s["decks"][0]["loop"]["on"] == true);
+    assert!(
+        st["decks"][0]["loop"]["in"].as_f64().unwrap().abs() < 0.05 && (st["decks"][0]["loop"]["out"].as_f64().unwrap() - 16.0).abs() < 0.05,
+        "{st}"
+    );
+    // Phrase SYNC on B: a refusal says B needs A playing; B jumps to A's place in its phrase.
+    h.state_mut().run("deck.loop", json!({"deck": "a", "action": "exit"})).unwrap();
+    click(&mut h, "Deck B Play");
+    until(&mut h, "B plays", |s| s["decks"][1]["playing"] == true);
+    click(&mut h, "Deck B Phrase Sync");
+    let st = until(&mut h, "in phrase", |s| {
+        let (a, b) = (s["decks"][0]["position"].as_f64().unwrap_or(0.0), s["decks"][1]["position"].as_f64().unwrap_or(0.0));
+        // Alpha at 120 bpm, Beta at 126: the same beat count into their 8-bar phrases.
+        let (ba, bb) = (a * 2.0 % 32.0, b * 2.1 % 32.0);
+        (ba - bb).abs() < 1.2 || (ba - bb).abs() > 30.8
+    });
+    let _ = st;
 }
