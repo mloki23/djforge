@@ -671,6 +671,44 @@ fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
                 app.decks_view.step_phrase(d, step);
             }
         }
+        // MIX: a phrase-mixing move set up on this deck (as the incoming).
+        let mix_r = if k == 0 {
+            Rect::from_min_size(pos2(half.max.x - 42.0, half.min.y + 8.0), vec2(42.0, 20.0))
+        } else {
+            Rect::from_min_size(pos2(half.min.x, half.min.y + 8.0), vec2(42.0, 20.0))
+        };
+        let mixing = matches!(s.pre, Some(PreTrigger::Play { .. }));
+        let mresp = button(ui, mix_r, "MIX", mixing, t.accent, &format!("Deck {} Mix Style", name(d)), 9.5)
+            .on_hover_text(format!("Set up a phrase mix with Deck {} as the incoming (right-click or click: the styles)", name(d)));
+        let open_menu = mresp.clicked();
+        egui::Popup::menu(&mresp).open_memory(if open_menu { Some(egui::SetOpenCommand::Toggle) } else { None }).show(|ui| {
+            ui.label(egui::RichText::new(format!("Deck {} comes in:", name(d))).strong());
+            for (id, title, what) in soundcraft_engine::cmd::MIX_STYLES {
+                if ui.button(*title).on_hover_text(*what).clicked() {
+                    match app.run("deck.mix_style", json!({"deck": d.id(), "style": id})) {
+                        Ok(v) if v.get("armed") == Some(&json!(false)) => app.ui.status = v["why"].as_str().unwrap_or("").to_string(),
+                        Ok(v) => {
+                            app.ui.status = format!(
+                                "{title}: Deck {} starts as Deck {} reaches {} (in {:.1} bars). SHIFT+Play calls it off",
+                                name(d),
+                                name(deck_of(1 - k)),
+                                v["point"].as_str().unwrap_or("its point"),
+                                v["bars_to_go"].as_f64().unwrap_or(0.0)
+                            );
+                        }
+                        Err(e) => app.ui.status = e,
+                    }
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui.button("Call Off").clicked() {
+                for dd in DeckId::ALL {
+                    run(app, "deck.pretrigger", json!({"deck": dd.id(), "action": "cancel"}));
+                }
+                ui.close();
+            }
+        });
         // SYNC: this deck in phrase with the other (lit while they are).
         let sync_r = if k == 0 {
             Rect::from_min_size(pos2(half.min.x, half.min.y + 8.0), vec2(42.0, 20.0))

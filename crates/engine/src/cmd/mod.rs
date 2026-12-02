@@ -19,8 +19,10 @@ pub(crate) mod deck_sections;
 pub mod deck_seq;
 pub(crate) mod deck_stems;
 pub(crate) mod magic_cues;
+pub(crate) mod mix_styles;
 pub use deck_sections::LABELS as SECTION_LABELS;
 pub use magic_cues::PRESETS as MAGIC_PRESETS;
+pub use mix_styles::STYLES as MIX_STYLES;
 pub mod deck_record;
 pub mod deck_sampler;
 pub(crate) mod decks;
@@ -196,6 +198,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(deck_sections::specs());
         v.extend(deck_stems::specs());
         v.extend(magic_cues::specs());
+        v.extend(mix_styles::specs());
         v.extend(deck_sampler::specs());
         v.extend(deck_record::specs());
         v.extend(live_build::specs());

@@ -944,3 +944,32 @@ fn play_starts_on_the_other_decks_bar_early_or_late() {
     let st = until(&mut h, "B caught up", |s| s["decks"][1]["playing"] == true && s["decks"][1]["position"].as_f64().unwrap() > 0.3);
     assert!(in_bars(&st), "{st}");
 }
+
+/// A mix style: Drop Swap puts the incoming on its drop, armed for the playing track's drop,
+/// which stops there; on that sample B plays from its drop and A stops.
+#[test]
+fn a_drop_swap_starts_the_incoming_drop_on_the_playing_drop() {
+    let dir = Scratch::new("dropswap");
+    let mut h = harness(&dir.0, 40.0);
+    wait_row(&mut h, "Alpha");
+    double_click(&mut h, "Track Alpha");
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    h.get_by_label("Track Beta").click();
+    steps(&mut h, 2);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "beta" && s["decks"][1]["loading"] == false);
+    // A plays, three seconds before its drop (16 s).
+    h.state_mut().run("deck.seek", json!({"deck": "a", "at": 13.0})).unwrap();
+    click(&mut h, "Deck A Play");
+    until(&mut h, "A plays", |s| s["decks"][0]["playing"] == true);
+    let v = h.state_mut().run("deck.mix_style", json!({"deck": "b", "style": "drop_swap"})).unwrap();
+    assert_eq!(v["point"], "its drop", "{v}");
+    let st = until(&mut h, "armed", |s| s["decks"][1]["pre"]["action"] == "play" && s["decks"][0]["pre"]["action"] == "stop");
+    assert!((st["decks"][1]["position"].as_f64().unwrap() - 15.24).abs() < 0.05, "B on its drop: {st}");
+    assert!((st["decks"][0]["pre"]["at"].as_f64().unwrap() - 16.0).abs() < 0.05, "{st}");
+    let st = until(&mut h, "swapped", |s| s["decks"][1]["playing"] == true && s["decks"][0]["playing"] == false);
+    assert!((st["decks"][0]["position"].as_f64().unwrap() - 16.0).abs() < 0.1, "A stopped on its drop: {st}");
+    // Refused politely on the deck that plays (B now).
+    let v = h.state_mut().run("deck.mix_style", json!({"deck": "b", "style": "seamless"})).unwrap();
+    assert_eq!(v["armed"], false, "{v}");
+}

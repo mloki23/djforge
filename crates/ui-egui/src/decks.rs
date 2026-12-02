@@ -93,6 +93,9 @@ pub fn palette() -> Vec<PaletteEntry> {
         add("Phrase Nudge a Bar On".into(), "deck.phrase_nudge", json!({"bars": 1}));
         add("Clear the Section Sequence".into(), "deck.sequence", json!({"action": "clear"}));
         add("All Stems On".into(), "deck.stems", json!({"action": "all"}));
+        for (id, title, _) in soundcraft_engine::cmd::MIX_STYLES {
+            add(format!("Mix Style: {title}"), "deck.mix_style", json!({"style": id}));
+        }
         add("Magic Cues (Electronic)".into(), "deck.magic_cues", json!({"preset": "electronic"}));
         add("Magic Cues (Mix Points)".into(), "deck.magic_cues", json!({"preset": "mix_points"}));
         add("Sync Off".into(), "deck.sync", json!({"on": false}));
