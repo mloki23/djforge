@@ -5,18 +5,23 @@
 //! Each bar's bass (below ~150 Hz), whole and treble energy are measured, the bars grouped into
 //! phrases of [`PHRASE_BARS`] on the grid (starting on its first downbeat, or four bars on when
 //! the music changes there), and each phrase compared with the track's loud parts:
-//! - full (its bass and level near the loudest): a groove, or a drop when it follows a break;
+//! - full (its bass and level near the loudest): a groove, or a drop when it follows a
+//!   breakdown or buildup;
 //! - before the first full phrase with its treble in (hats and leads): the intro; after the
 //!   last: the outro;
-//! - in between, without the bass: a break, its last phrase a build when its level climbs.
+//! - in between, without the bass: a breakdown, its last phrase a buildup when its level
+//!   climbs; an intro's last phrase too, when it climbs into the first full one.
+//!
+//! The labels follow electronic music's building blocks: Intro, Buildup, Drop, Groove,
+//! Breakdown, Buildup, Drop, Outro.
 //!
 //! Phrases with the same label in a row make one section.
 
 /// Bars in a phrase.
 pub const PHRASE_BARS: i64 = 8;
 
-/// A section: where it starts and ends (samples) and its label (`intro`, `groove`, `break`,
-/// `build`, `drop` or `outro`).
+/// A section: where it starts and ends (samples) and its label (`intro`, `buildup`, `drop`,
+/// `groove`, `breakdown` or `outro`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Section {
     pub start: f64,
@@ -233,6 +238,14 @@ fn label(p: &[Phrase]) -> Vec<&'static str> {
     // drop on the full phrases after a break.
     let mut i = first;
     let mut drop_from: Option<(usize, f64)> = None;
+    // An intro that climbs into the first full phrase: its last phrase builds up, and the music
+    // drops there (Intro → Buildup → Drop).
+    if first >= 2 && p.get(first - 1).is_some_and(|x| x.climbs) {
+        if let Some(o) = out.get_mut(first - 1) {
+            *o = "buildup";
+        }
+        drop_from = Some((first, p.get(first).map_or(0.0, |x| db(x.level))));
+    }
     while i <= last {
         let x = p.get(i).copied();
         if full.get(i).copied().unwrap_or(false) {
@@ -261,11 +274,11 @@ fn label(p: &[Phrase]) -> Vec<&'static str> {
         }
         for k in run.clone() {
             if let Some(o) = out.get_mut(k) {
-                *o = "break";
+                *o = "breakdown";
             }
         }
         if let Some(o) = out.get_mut(i - 1).filter(|_| p.get(i - 1).is_some_and(|x| x.climbs)) {
-            *o = "build";
+            *o = "buildup";
         }
         // The full phrase after it drops.
         if i <= last {
@@ -332,8 +345,23 @@ mod tests {
             0,
         );
         let s = sections(&[&audio], RATE, 0.0, BAR);
-        assert_eq!(labels(&s), vec![("intro", 0), ("groove", 16), ("break", 32), ("build", 40), ("drop", 48), ("outro", 64)]);
+        assert_eq!(labels(&s), vec![("intro", 0), ("groove", 16), ("breakdown", 32), ("buildup", 40), ("drop", 48), ("outro", 64)]);
         assert_eq!(s.last().map(|x| x.end), Some(audio.len() as f64));
+    }
+
+    #[test]
+    fn an_intro_that_climbs_builds_up_and_the_first_full_phrase_drops() {
+        let audio = track(
+            &[
+                (16, 0.8, 0.0, 0.2, 0.0, false),   // intro
+                (8, 0.0, 0.0, 0.0, 0.05, true),    // the intro's riser
+                (16, 0.8, 0.45, 0.35, 0.1, false), // drop
+                (16, 0.8, 0.0, 0.2, 0.0, false),   // outro
+            ],
+            0,
+        );
+        let s = sections(&[&audio], RATE, 0.0, BAR);
+        assert_eq!(labels(&s), vec![("intro", 0), ("buildup", 16), ("drop", 24), ("outro", 40)]);
     }
 
     #[test]

@@ -738,6 +738,12 @@ fn shift_pre_triggers_on_the_next_phrase_and_phrase_keys_act_on_phrases() {
     h.get_by_label("Deck A Hot Cue C").click_modifiers(Modifiers::SHIFT);
     steps(&mut h, 2);
     until(&mut h, "A jump armed", |s| s["decks"][0]["pre"]["action"] == "jump");
+    // Ctrl+click pre-aligns it: a jump now, so the cue lands on the next phrase (the armed jump
+    // goes with the seek).
+    h.get_by_label("Deck A Hot Cue C").click_modifiers(Modifiers::CTRL);
+    steps(&mut h, 2);
+    assert!(h.state().ui.status.contains("pre-aligned"), "{}", h.state().ui.status);
+    until(&mut h, "pre-aligned", |s| s["decks"][0]["pre"].is_null());
     // LOOP PHRASE: the phrase playing (bars 1–8: 0–16 s) loops.
     click(&mut h, "Deck A Phrase Loop");
     let st = until(&mut h, "phrase loop", |s| s["decks"][0]["loop"]["on"] == true);

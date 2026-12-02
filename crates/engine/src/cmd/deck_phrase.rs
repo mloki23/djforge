@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pre-Trigger on the Next Phrase",
             [],
             None,
-            "{deck: a|b, action: play|stop|jump|loop|cancel, hotcue?: 1..8 (jump: to this hot cue), to?: seconds (jump: to here), beats?: loop length (default the phrase), bars?: phrase length 1..64 (default 8)} — arms an action for the start of the next phrase (phrases counted from each section's start), fired on its exact sample: play (a stopped deck starts on the other deck's next phrase; at once when the other isn't playing), stop (a playing deck), jump (a playing deck), loop (a loop from the next phrase; on a stopped deck it waits there). One at a time per deck: a new one replaces it; cancel (or a seek, load or pause) calls it off. Returns {deck, action, at (seconds, on the deck whose phrase it waits for), on: a|b, bars_to_go}",
+            "{deck: a|b, action: play|stop|jump|align|loop|cancel, hotcue?: 1..8 (jump, align: this hot cue), to?: seconds (jump, align: here), beats?: loop length (default the phrase), bars?: phrase length 1..64 (default 8)} — arms an action for the start of the next phrase (phrases counted from each section's start), fired on its exact sample: play (a stopped deck starts on the other deck's next phrase; at once when the other isn't playing), stop (a playing deck), jump (a playing deck), align (pre-align, a playing deck: jumps now so the hot cue or place lands exactly on the next phrase's start, the bars before it playing on the way), loop (a loop from the next phrase; on a stopped deck it waits there). One at a time per deck: a new one replaces it; cancel (or a seek, load or pause) calls it off. Returns {deck, action, at (seconds, on the deck whose phrase it waits for), on: a|b, bars_to_go}",
             always,
             pretrigger
         ),
@@ -98,9 +98,11 @@ fn pretrigger(e: &mut Engine, p: &Value) -> Result<Value> {
             e.messages.push(format!("Deck {} isn't playing: nothing to stop", deck.id().to_uppercase()));
             return Ok(json!({"deck": deck.id(), "action": "stop", "armed": false}));
         }
-        "jump" if !playing(e, deck) => return Err(bad(CMD, format!("deck {} isn't playing: seek instead", deck.id().to_uppercase()))),
-        "play" | "stop" | "jump" | "loop" => {}
-        _ => return Err(bad(CMD, "`action` must be play, stop, jump, loop or cancel")),
+        "jump" | "align" if !playing(e, deck) => {
+            return Err(bad(CMD, format!("deck {} isn't playing: seek instead", deck.id().to_uppercase())));
+        }
+        "play" | "stop" | "jump" | "align" | "loop" => {}
+        _ => return Err(bad(CMD, "`action` must be play, stop, jump, align, loop or cancel")),
     }
     let (t, pos) = gridded(e, CMD, on)?;
     let at = t.next_phrase(pos, bars).ok_or_else(|| bad(CMD, "no phrase ahead"))?;
@@ -113,7 +115,7 @@ fn pretrigger(e: &mut Engine, p: &Value) -> Result<Value> {
         "stop" => {
             send(e, DeckCmd::PreTrigger { deck, what: Some(PreTrigger::Stop { at }) });
         }
-        "jump" => {
+        "jump" | "align" => {
             let to = match (p.get("hotcue").and_then(Value::as_u64), num(CMD, p, "to", 0.0..=86_400.0)?) {
                 (Some(n), _) => {
                     let n = usize::try_from(n)
@@ -129,7 +131,14 @@ fn pretrigger(e: &mut Engine, p: &Value) -> Result<Value> {
                 (None, Some(secs)) => secs * rate,
                 (None, None) => return Err(bad(CMD, "a jump needs `hotcue` or `to`")),
             };
-            send(e, DeckCmd::PreTrigger { deck, what: Some(PreTrigger::Jump { at, to }) });
+            if action == "align" {
+                // Pre-align: jump now, as far before the target as the next phrase is ahead, so
+                // the target lands on that phrase's start (the bars before it play on the way).
+                let from = (to - (at - pos)).max(0.0);
+                send(e, DeckCmd::Seek { deck, at: from });
+            } else {
+                send(e, DeckCmd::PreTrigger { deck, what: Some(PreTrigger::Jump { at, to }) });
+            }
         }
         _ => {
             // A loop from the next phrase: the phrase long, or `beats`.
