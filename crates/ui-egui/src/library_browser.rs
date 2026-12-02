@@ -33,6 +33,8 @@ pub enum Source {
     Folder { root: String, path: String },
     /// The tracks that mix with a deck's.
     Compatible(DeckId),
+    /// A crate (`crate.*`), by name.
+    Crate(String),
 }
 
 /// A library row, as `library.list` gives it.
@@ -130,6 +132,9 @@ pub struct Browser {
     /// The selection moved by key: scroll to it.
     reveal: bool,
     pub error: Option<String>,
+    /// The crates (name, tracks, minutes), read again after any change to them.
+    pub crates: Vec<(String, usize, Option<f64>)>,
+    crates_read: bool,
 }
 
 impl Browser {
@@ -191,6 +196,11 @@ fn query(app: &SoundApp) -> (&'static str, Value, String) {
             p["folder"] = json!(path);
             "library.list"
         }
+        Source::Crate(name) => {
+            p["source"] = json!("crate");
+            p["crate"] = json!(name);
+            "library.list"
+        }
         Source::Compatible(d) => {
             p["deck"] = json!(d.id());
             let s = app.engine.deck_status.decks.get(d.index()).copied().unwrap_or_default();
@@ -210,6 +220,9 @@ fn query(app: &SoundApp) -> (&'static str, Value, String) {
 pub fn refresh(app: &mut SoundApp, now: f64) {
     if !app.decks_view.browser.roots_read {
         read_roots(app);
+    }
+    if !app.decks_view.browser.crates_read {
+        read_crates(app);
     }
     if app.decks_view.browser.running.as_ref().is_some_and(|(_, q)| q.finished())
         && let Some((key, q)) = app.decks_view.browser.running.take()
@@ -277,6 +290,31 @@ fn take(app: &mut SoundApp, r: soundcraft_engine::Result<Value>) {
     }
 }
 
+/// The crates, for the Crates menu and a row's Add to Crate.
+fn read_crates(app: &mut SoundApp) {
+    app.decks_view.browser.crates_read = true;
+    let Ok(v) = app.engine.execute("crate.list", &json!({})) else { return };
+    app.decks_view.browser.crates = v
+        .get("crates")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| {
+                    let name = c.get("name")?.as_str()?.to_string();
+                    let n = c.get("tracks").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+                    Some((name, n, c.get("minutes").and_then(Value::as_f64)))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+}
+
+/// Minutes as "3 h 05" or "47 min".
+fn hours(m: f64) -> String {
+    let m = m.round().max(0.0) as u64;
+    if m >= 60 { format!("{} h {:02}", m / 60, m % 60) } else { format!("{m} min") }
+}
+
 fn read_roots(app: &mut SoundApp) {
     let b = &mut app.decks_view.browser;
     b.roots_read = true;
@@ -339,6 +377,14 @@ enum Act {
     AddFolder,
     RemoveFolder(String),
     Analyse(String),
+    /// Build a crate around a track (its path).
+    BuildCrate(String),
+    /// A track added to a crate, or to a new one.
+    AddToCrate(String, String),
+    NewCrate(String),
+    RemoveFromCrate(String, String),
+    RenameCrate(String, String),
+    DeleteCrate(String),
 }
 
 /// Draws the browser in `ui`'s rect.
@@ -377,6 +423,46 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                 act = Some(Act::Source(Source::Compatible(d)));
             }
         }
+        // The crates: a menu of them (the one shown named on it), to show, rename or delete.
+        let shown = match &b.source {
+            Source::Crate(n) => Some(n.clone()),
+            _ => None,
+        };
+        let crates = b.crates.clone();
+        let label = shown.as_ref().map_or_else(|| "Crates ▾".to_string(), |n| format!("Crate: {n} ▾"));
+        let menu = ui.menu_button(egui::RichText::new(label).strong().color(if shown.is_some() { t.accent } else { t.text }), |ui| {
+            if crates.is_empty() {
+                ui.label("No crates yet. Right-click a track: Build a 2-Hour Crate Around This");
+            }
+            for (name, n, minutes) in &crates {
+                let text = format!("{name}   ({n} tracks{})", minutes.map_or_else(String::new, |m| format!(", {}", hours(m))));
+                if ui.selectable_label(shown.as_deref() == Some(name.as_str()), text).clicked() {
+                    act = Some(Act::Source(Source::Crate(name.clone())));
+                    ui.close();
+                }
+            }
+            if let Some(name) = &shown {
+                ui.separator();
+                let id = ui.id().with(("crate_rename", name.as_str()));
+                let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| name.clone());
+                ui.horizontal(|ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(180.0));
+                    if ui.button("Rename").clicked() && !text.trim().is_empty() && text.trim() != name {
+                        act = Some(Act::RenameCrate(name.clone(), text.trim().to_string()));
+                        ui.close();
+                    }
+                });
+                ui.data_mut(|d| d.insert_temp(id, text));
+                ui.menu_button("Delete This Crate", |ui| {
+                    if ui.button(format!("Yes, Delete \"{name}\" (its tracks are left alone)")).clicked() {
+                        act = Some(Act::DeleteCrate(name.clone()));
+                        ui.close();
+                    }
+                });
+            }
+        });
+        menu.response.on_hover_text("Crates: lists of tracks to play from (right-click a track to build one around it)");
         if ui.small_button("+ Folder").on_hover_text("Add a folder to the browser").clicked() {
             act = Some(Act::AddFolder);
         }
@@ -498,12 +584,47 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                 app.decks_view.browser.selected = Some(k);
             }
             let path = row.path.clone();
+            let crate_names: Vec<String> = app.decks_view.browser.crates.iter().map(|c| c.0.clone()).collect();
+            let in_crate = match &app.decks_view.browser.source {
+                Source::Crate(n) => Some(n.clone()),
+                _ => None,
+            };
             resp.context_menu(|ui| {
                 for d in DeckId::ALL {
                     if ui.button(format!("Load to Deck {}", d.id().to_uppercase())).clicked() {
                         act = Some(Act::Load(path.clone(), Some(d)));
                         ui.close();
                     }
+                }
+                ui.separator();
+                if ui
+                    .button("Build a 2-Hour Crate Around This")
+                    .on_hover_text("A crate of the tracks that mix with this one and each other (key, tempo, energy): about 3 hours to choose from")
+                    .clicked()
+                {
+                    act = Some(Act::BuildCrate(path.clone()));
+                    ui.close();
+                }
+                ui.menu_button("Add to Crate", |ui| {
+                    for name in &crate_names {
+                        if ui.button(name).clicked() {
+                            act = Some(Act::AddToCrate(name.clone(), path.clone()));
+                            ui.close();
+                        }
+                    }
+                    if !crate_names.is_empty() {
+                        ui.separator();
+                    }
+                    if ui.button("New Crate").clicked() {
+                        act = Some(Act::NewCrate(path.clone()));
+                        ui.close();
+                    }
+                });
+                if let Some(name) = &in_crate
+                    && ui.button("Remove from This Crate").clicked()
+                {
+                    act = Some(Act::RemoveFromCrate(name.clone(), path.clone()));
+                    ui.close();
                 }
                 ui.separator();
                 if ui
@@ -668,7 +789,74 @@ fn apply(app: &mut SoundApp, a: Act) {
             }
             reread(app);
         }
+        Act::BuildCrate(seed) => match app.run("crate.build", json!({"seed": seed, "minutes": 120})) {
+            Ok(v) => {
+                let name = v.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let n = v.get("tracks").and_then(Value::as_array).map_or(0, Vec::len);
+                let got = v.get("minutes").and_then(Value::as_f64).unwrap_or(0.0);
+                let wanted = v.get("wanted").and_then(Value::as_f64).unwrap_or(120.0);
+                let short = if got < wanted * 1.5 - 1.0 { " (all that mixes well with it in the library)" } else { "" };
+                app.ui.status = format!("Crate \"{name}\": {n} tracks, {} to choose from for a {} set{short}", hours(got), hours(wanted));
+                show_crate(app, name);
+            }
+            Err(e) => app.ui.status = e,
+        },
+        Act::AddToCrate(name, path) => {
+            match app.run("crate.add", json!({"name": name, "tracks": [path]})) {
+                Ok(v) if v.get("added").and_then(Value::as_u64) == Some(0) => app.ui.status = format!("Already in the crate \"{name}\""),
+                Ok(_) => app.ui.status = format!("Added to the crate \"{name}\""),
+                Err(e) => app.ui.status = e,
+            }
+            crates_changed(app);
+        }
+        Act::NewCrate(path) => {
+            let taken: Vec<String> = app.decks_view.browser.crates.iter().map(|c| c.0.to_lowercase()).collect();
+            let name = (1..).map(|k| format!("Crate {k}")).find(|n| !taken.contains(&n.to_lowercase())).unwrap_or_else(|| "Crate".into());
+            match app.run("crate.create", json!({"name": name, "tracks": [path]})) {
+                Ok(_) => {
+                    app.ui.status = format!("New crate \"{name}\" (rename it in the Crates menu)");
+                    show_crate(app, name);
+                }
+                Err(e) => app.ui.status = e,
+            }
+        }
+        Act::RemoveFromCrate(name, path) => {
+            if let Err(e) = app.run("crate.remove", json!({"name": name, "tracks": [path]})) {
+                app.ui.status = e;
+            }
+            crates_changed(app);
+        }
+        Act::RenameCrate(name, to) => match app.run("crate.rename", json!({"name": name, "to": to})) {
+            Ok(_) => show_crate(app, to),
+            Err(e) => app.ui.status = e,
+        },
+        Act::DeleteCrate(name) => {
+            match app.run("crate.delete", json!({"name": name})) {
+                Ok(_) => {
+                    app.ui.status = format!("Deleted the crate \"{name}\"");
+                    app.decks_view.browser.source = Source::Library;
+                }
+                Err(e) => app.ui.status = e,
+            }
+            crates_changed(app);
+        }
     }
+}
+
+/// The crates changed: read them again, and the rows shown.
+fn crates_changed(app: &mut SoundApp) {
+    app.decks_view.browser.crates_read = false;
+    reread(app);
+}
+
+/// Shows crate `name` in its own order.
+fn show_crate(app: &mut SoundApp, name: String) {
+    let b = &mut app.decks_view.browser;
+    b.source = Source::Crate(name);
+    b.sort = None;
+    b.offset = 0;
+    b.selected = None;
+    crates_changed(app);
 }
 
 #[cfg(test)]

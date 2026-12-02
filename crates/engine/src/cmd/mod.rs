@@ -18,6 +18,7 @@ pub mod deck_record;
 pub mod deck_sampler;
 pub(crate) mod decks;
 pub(crate) mod dj;
+pub(crate) mod dj_crates;
 mod edit;
 mod edit_more;
 mod event;
@@ -187,6 +188,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(deck_record::specs());
         v.extend(live_build::specs());
         v.extend(library::specs());
+        v.extend(dj_crates::specs());
         v.extend(jobs::specs());
         v.extend(agent::specs());
         v

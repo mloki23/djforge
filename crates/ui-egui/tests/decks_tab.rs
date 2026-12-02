@@ -659,3 +659,43 @@ fn section_cues_fill_the_pads_and_the_pad_modes_play() {
     release(&mut h, "Deck A FX Pad Roll ¼");
     until(&mut h, "roll off", |s| s["fx"]["on"] == false);
 }
+
+/// A crate built around a track from its right-click menu: the seed and what mixes with it, as
+/// a list of its own in the Crates menu; a track added to a new crate, renamed, then deleted.
+#[test]
+fn a_crate_is_built_around_a_track_and_listed_as_its_own() {
+    use soundcraft_ui_egui::library_browser::Source;
+    let dir = Scratch::new("crates");
+    let mut h = harness(&dir.0, 40.0);
+    wait_row(&mut h, "Alpha");
+    wait_row(&mut h, "Beta");
+    h.get_by_label("Track Alpha").click_secondary();
+    steps(&mut h, 2);
+    click(&mut h, "Build a 2-Hour Crate Around This");
+    assert_eq!(h.state().decks_view.browser.source, Source::Crate("Around Alpha".into()), "{}", h.state().ui.status);
+    assert!(h.state().ui.status.contains("2 tracks"), "{}", h.state().ui.status);
+    // The crate lists the seed first, then Beta (9A, 126 bpm) with why.
+    let start = std::time::Instant::now();
+    // (The library's rows show until the crate's are in.)
+    while h.state().decks_view.browser.rows.get(1).is_none_or(|r| r.why.is_none()) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(8), "no crate rows: {:?}", h.state().decks_view.browser.error);
+        step(&mut h);
+    }
+    let rows = h.state().decks_view.browser.rows.clone();
+    assert_eq!(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["Alpha", "Beta"]);
+    assert!(rows[1].why.as_deref().is_some_and(|w| w.contains("8A→9A")), "{:?}", rows[1].why);
+    // The Crates menu names it and shows it.
+    assert!(h.query_by_label("Crate: Around Alpha ▾").is_some());
+    // Beta into a new crate of its own, then that crate deleted.
+    steps(&mut h, 4);
+    h.get_by_label("Track Beta").click_secondary();
+    steps(&mut h, 3);
+    h.get_by_label_contains("Add to Crate").hover();
+    steps(&mut h, 2);
+    click(&mut h, "New Crate");
+    assert_eq!(h.state().decks_view.browser.source, Source::Crate("Crate 1".into()), "{}", h.state().ui.status);
+    let l = h.state_mut().engine.execute("crate.list", &json!({})).unwrap();
+    assert_eq!(l["crates"].as_array().map(Vec::len), Some(2), "{l}");
+    h.state_mut().run("crate.delete", json!({"name": "Crate 1"})).unwrap();
+    assert_eq!(h.state_mut().engine.execute("crate.list", &json!({})).unwrap()["crates"][0]["name"], "Around Alpha");
+}

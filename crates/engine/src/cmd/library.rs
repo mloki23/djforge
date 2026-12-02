@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library List",
             [],
             None,
-            "{source?, folder?, query?, bpm_min?, bpm_max?, keys?, energy_min?, energy_max?, status?, sort?, desc?, offset?, limit?} — tracks to load on the decks: mixforge's library (read only; what it analysed) or the audio files (mp3, wav, flac, aiff, m4a, ogg) directly in a folder, joined to mixforge's analysis by path. source?: mixforge|folder (default mixforge), folder? (for source folder), query? (words that must all be in the title, artist or file name, any case), bpm_min?/bpm_max? (the track's own tempo), keys? (Camelot keys, any of them: \"8A\" or [\"8A\", \"9A\"]), energy_min?/energy_max? (1–10), status?: any|analysed|unanalysed (a folder's files mixforge hasn't analysed; tracks lacking a value a filter asks about are left out), sort?: title|artist|bpm|key|energy|length|name (default title; key in Camelot order; unknowns last), desc?: bool, offset? (default 0), limit? (default 200, at most 1000). Returns {source, total, offset, rows: [{path, name, title, artist, bpm, key (Camelot), key_source: mik|mixforge|tag|null, energy (1–10), energy_source: mik|mixforge|tag|null, length_s, analysed, stale (the file changed since mixforge analysed it), outdated (analysed by another mixforge version: it analyses the file again), missing (no file there)}], from_copy (the library was busy: a copy was read), loading (the libraries are being read again off the UI thread: these rows are the last read's; ask again), library_error, mik_error}, and for a folder {folder, folders: [{path, name}] (its subfolders), truncated}. Key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). A folder's files aren't decoded: sort, search and the rest use the analysis and the file names, and the tags of the rows returned fill in their title, artist, bpm, key and energy. A file reached by another path than mixforge analysed it under (a mapped drive and its network path) is listed as not analysed",
+            "{source?, folder?, crate?, query?, bpm_min?, bpm_max?, keys?, energy_min?, energy_max?, status?, sort?, desc?, offset?, limit?} — tracks to load on the decks: mixforge's library (read only; what it analysed) or the audio files (mp3, wav, flac, aiff, m4a, ogg) directly in a folder, joined to mixforge's analysis by path. source?: mixforge|folder|crate (default mixforge), folder? (for source folder), crate? (for source crate: its name; its tracks in the crate's order unless sorted, each with `why` it is there when given; see crate.*), query? (words that must all be in the title, artist or file name, any case), bpm_min?/bpm_max? (the track's own tempo), keys? (Camelot keys, any of them: \"8A\" or [\"8A\", \"9A\"]), energy_min?/energy_max? (1–10), status?: any|analysed|unanalysed (a folder's files mixforge hasn't analysed; tracks lacking a value a filter asks about are left out), sort?: title|artist|bpm|key|energy|length|name (default title; key in Camelot order; unknowns last), desc?: bool, offset? (default 0), limit? (default 200, at most 1000). Returns {source, total, offset, rows: [{path, name, title, artist, bpm, key (Camelot), key_source: mik|mixforge|tag|null, energy (1–10), energy_source: mik|mixforge|tag|null, length_s, analysed, stale (the file changed since mixforge analysed it), outdated (analysed by another mixforge version: it analyses the file again), missing (no file there)}], from_copy (the library was busy: a copy was read), loading (the libraries are being read again off the UI thread: these rows are the last read's; ask again), library_error, mik_error}, and for a folder {folder, folders: [{path, name}] (its subfolders), truncated}. Key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). A folder's files aren't decoded: sort, search and the rest use the analysis and the file names, and the tags of the rows returned fill in their title, artist, bpm, key and energy. A file reached by another path than mixforge analysed it under (a mapped drive and its network path) is listed as not analysed",
             always,
             list
         ),
@@ -285,6 +285,33 @@ pub(crate) struct Snapshot {
     mik_error: Option<String>,
 }
 
+impl Snapshot {
+    /// Every track, as read.
+    pub(crate) fn tracks(&self) -> &[LibraryTrack] {
+        &self.tracks
+    }
+
+    /// The track at `path` (any spelling of it).
+    pub(crate) fn find(&self, path: &str) -> Option<&LibraryTrack> {
+        self.by_key.get(&path_key(path)).and_then(|i| self.tracks.get(*i))
+    }
+}
+
+/// A library track for tests elsewhere in the engine.
+#[cfg(test)]
+pub(crate) fn test_track(path: &str, title: &str, artist: &str, bpm: f64, key: &str, energy: f64, length_s: f64) -> LibraryTrack {
+    LibraryTrack {
+        title: title.into(),
+        artist: artist.into(),
+        bpm: Some(bpm),
+        key: Some(key.into()),
+        energy: Some(energy),
+        length_s: Some(length_s),
+        analysed: true,
+        ..LibraryTrack::plain(path.into())
+    }
+}
+
 /// The stamps of mixforge's library and MIK's.
 type Stamps = (Option<db::Stamp>, Option<db::Stamp>);
 
@@ -310,6 +337,8 @@ pub struct LibraryState {
     added: Vec<PathBuf>,
     /// Where the added folders are kept; `None` keeps them for this run only.
     prefs: Option<PathBuf>,
+    /// The crates ([`super::dj_crates`]).
+    pub(crate) crates: super::dj_crates::CrateStore,
 }
 
 impl LibraryState {
@@ -337,6 +366,23 @@ impl LibraryState {
         self.music = music;
         self.added = prefs.as_deref().map(read_folders).unwrap_or_default();
         self.prefs = prefs;
+    }
+
+    /// The libraries as last read (a new read started when they changed), if any.
+    pub(crate) fn snapshot_now(&mut self) -> Option<Arc<Snapshot>> {
+        self.refresh(false);
+        self.snapshot.clone()
+    }
+
+    /// The libraries as last read for `cmd`: refused when mixforge's isn't set up.
+    pub(crate) fn snapshot_for(&mut self, cmd: &str) -> Result<Arc<Snapshot>> {
+        if self.db.is_none() {
+            return Err(bad(cmd, "mixforge's library isn't set up: djforge reads it when it runs as the app"));
+        }
+        self.refresh(true);
+        Ok(self.snapshot.clone().unwrap_or_else(|| {
+            Arc::new(Snapshot { tracks: Arc::default(), by_key: Arc::default(), mik: Arc::default(), from_copy: false, error: None, mik_error: None })
+        }))
     }
 
     /// A read under way.
@@ -621,6 +667,8 @@ enum Sort {
 
 struct Query {
     folder: Option<String>,
+    /// A crate's name (source crate).
+    crate_name: Option<String>,
     words: Vec<String>,
     filter: Filter,
     sort: Option<Sort>,
@@ -630,12 +678,17 @@ struct Query {
 }
 
 fn query_of(cmd: &str, p: &Value) -> Result<Query> {
-    let folder = match str_param(p, "source") {
-        None | Some("mixforge") => None,
+    let (folder, crate_name) = match str_param(p, "source") {
+        None | Some("mixforge") => (None, None),
         Some("folder") => {
-            Some(str_param(p, "folder").filter(|f| !f.is_empty()).ok_or_else(|| bad(cmd, "`folder` required for source folder"))?.to_string())
+            let f = str_param(p, "folder").filter(|f| !f.is_empty()).ok_or_else(|| bad(cmd, "`folder` required for source folder"))?;
+            (Some(f.to_string()), None)
         }
-        Some(_) => return Err(bad(cmd, "`source` must be mixforge or folder")),
+        Some("crate") => {
+            let c = str_param(p, "crate").filter(|f| !f.trim().is_empty()).ok_or_else(|| bad(cmd, "`crate` required for source crate: its name"))?;
+            (None, Some(c.to_string()))
+        }
+        Some(_) => return Err(bad(cmd, "`source` must be mixforge, folder or crate")),
     };
     let words = str_param(p, "query").unwrap_or("").split_whitespace().map(str::to_lowercase).collect();
     let sort = match str_param(p, "sort") {
@@ -665,7 +718,7 @@ fn query_of(cmd: &str, p: &Value) -> Result<Query> {
     if limit == 0 || limit > MAX_LIMIT {
         return Err(bad(cmd, format!("`limit` must be 1..={MAX_LIMIT}")));
     }
-    Ok(Query { folder, words, filter: filter_of(cmd, p)?, sort, desc, offset, limit })
+    Ok(Query { folder, crate_name, words, filter: filter_of(cmd, p)?, sort, desc, offset, limit })
 }
 
 /// What `bpm_min`, `bpm_max`, `keys`, `energy_min`, `energy_max` and `status` keep.
@@ -809,6 +862,8 @@ struct Prepared {
     loading: bool,
     /// `library.compatible`: the deck, its tempo and key.
     compatible: Option<(soundcraft_mix::DeckId, f64, Option<String>)>,
+    /// A crate listed: its name and tracks in order.
+    crate_list: Option<(String, Vec<super::dj_crates::Entry>)>,
 }
 
 const SEARCH: &str = "library.search";
@@ -834,15 +889,19 @@ fn prepare(e: &mut Engine, cmd: &str, p: &Value) -> Result<Prepared> {
         return Err(bad(SEARCH, "`query` required: words to find in the title, artist or file name"));
     }
     let q = query_of(cmd, p)?;
-    let (snap, loading) = if q.folder.is_none() {
+    let crate_list = match &q.crate_name {
+        Some(name) => Some(super::dj_crates::crate_entries(e, cmd, name)?),
+        None => None,
+    };
+    let (snap, loading) = if q.folder.is_none() && crate_list.is_none() {
         let (snap, loading) = library(e, cmd)?;
         (Some(snap), loading)
     } else {
-        // Without mixforge's library a folder still lists (with MIK's key and energy when set up).
+        // Without mixforge's library a folder or a crate still lists (with MIK's key and energy when set up).
         e.library.refresh(true);
         (e.library.snapshot.clone(), e.library.loading())
     };
-    Ok(Prepared { q, snap, loading, compatible })
+    Ok(Prepared { q, snap, loading, compatible, crate_list })
 }
 
 impl Prepared {
@@ -850,6 +909,30 @@ impl Prepared {
     fn run(self) -> Result<Value> {
         let mut l = self.listing()?;
         let q = &self.q;
+        if let Some((name, entries)) = &self.crate_list {
+            // In the crate's order unless sorted; each with why it is there.
+            if let Some(sort) = q.sort {
+                sort_rows(&mut l.tracks, sort, q.desc);
+            }
+            let why: HashMap<String, &str> = entries.iter().filter_map(|x| Some((path_key(&x.path), x.why.as_deref()?))).collect();
+            let rows = l
+                .tracks
+                .iter()
+                .skip(q.offset)
+                .take(q.limit)
+                .map(|t| {
+                    let mut r = row(t);
+                    if let (Some(w), Some(o)) = (why.get(&path_key(&t.path)), r.as_object_mut()) {
+                        o.insert("why".into(), json!(w));
+                    }
+                    r
+                })
+                .collect();
+            let mut out = listed(&l, q, rows);
+            out["source"] = json!("crate");
+            out["crate"] = json!(name);
+            return Ok(out);
+        }
         let Some((deck, bpm, key)) = &self.compatible else {
             sort_rows(&mut l.tracks, q.sort.unwrap_or(Sort::Title), q.desc);
             let rows = page(&l.tracks, q);
@@ -861,6 +944,24 @@ impl Prepared {
     fn listing(&self) -> Result<Listing> {
         let q = &self.q;
         let snap = self.snap.as_ref();
+        let join = |path: &str| {
+            let key = path_key(path);
+            match snap.and_then(|s| s.by_key.get(&key).and_then(|i| s.tracks.get(*i))) {
+                Some(r) => LibraryTrack { path: path.to_string(), ..r.clone() },
+                None => LibraryTrack::plain(path.to_string()).with_mik(snap.and_then(|s| s.mik.get(&key))),
+            }
+        };
+        if let Some((_, entries)) = &self.crate_list {
+            let tracks = entries.iter().map(|x| join(&x.path)).filter(|t| matches(t, &q.words) && q.filter.keeps(t)).collect();
+            return Ok(Listing {
+                tracks,
+                from_copy: snap.is_some_and(|s| s.from_copy),
+                folder: None,
+                library_error: snap.and_then(|s| s.error.clone()),
+                mik_error: snap.and_then(|s| s.mik_error.clone()),
+                loading: self.loading,
+            });
+        }
         let Some(folder) = &q.folder else {
             let tracks = snap.map(|s| s.tracks.iter().filter(|t| matches(t, &q.words) && q.filter.keeps(t)).cloned().collect()).unwrap_or_default();
             return Ok(Listing {
@@ -873,20 +974,8 @@ impl Prepared {
             });
         };
         let (dirs, files, truncated) = crate::io::list_folder(folder, MAX_FOLDER_ENTRIES)?;
-        let tracks = files
-            .iter()
-            .filter(|p| is_audio(p))
-            .map(|p| {
-                let path = p.to_string_lossy().into_owned();
-                let key = path_key(&path);
-                let row = snap.and_then(|s| s.by_key.get(&key).and_then(|i| s.tracks.get(*i)));
-                match row {
-                    Some(r) => LibraryTrack { path, ..r.clone() },
-                    None => LibraryTrack::plain(path).with_mik(snap.and_then(|s| s.mik.get(&key))),
-                }
-            })
-            .filter(|t| matches(t, &q.words) && q.filter.keeps(t))
-            .collect();
+        let tracks =
+            files.iter().filter(|p| is_audio(p)).map(|p| join(&p.to_string_lossy())).filter(|t| matches(t, &q.words) && q.filter.keeps(t)).collect();
         Ok(Listing {
             tracks,
             from_copy: snap.is_some_and(|s| s.from_copy),

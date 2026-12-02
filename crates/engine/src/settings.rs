@@ -109,5 +109,7 @@ pub fn set_up_library(engine: &mut Engine) {
         engine.set_live_registry(dir.join("live-recordings.json"));
         // The sampler's pads and volume.
         engine.set_sampler_bank(dir.join("sampler.json"));
+        // The crates: lists of tracks to play from.
+        engine.set_crates_file(dir.join("crates.json"));
     }
 }

@@ -106,6 +106,9 @@ fn an_agent_searches_suggests_plans_and_checks_the_library_through_mcp() {
         "analyze_tracks",
         "job_status",
         "cancel_job",
+        "build_crate",
+        "save_crate",
+        "list_crates",
     ] {
         assert!(tools.iter().any(|n| n == t), "no {t} tool");
     }
@@ -131,6 +134,18 @@ fn an_agent_searches_suggests_plans_and_checks_the_library_through_mcp() {
     tool(&mut s, "cancel_job", json!({"job": job}));
     let (err, v) = call(&mut s, "job_status", json!({"job": job, "wait_seconds": 5}));
     assert!(err && v.as_str().unwrap().contains("cancelled"), "{v}");
+    // Crates: one built around Rise (Glow mixes with it; Fall, 128 bpm 3B, doesn't), one the agent
+    // picked, then Rise's listed through library_search.
+    let v = tool(&mut s, "build_crate", json!({"seed": paths[0], "minutes": 60}));
+    let titles: Vec<&str> = v["tracks"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect();
+    assert_eq!((v["name"].as_str(), titles), (Some("Around Rise"), vec!["Rise", "Glow"]));
+    tool(&mut s, "save_crate", json!({"name": "Peak", "tracks": [{"path": paths[1], "why": "9A, the peak"}], "note": "for 1am"}));
+    let (err, v) = call(&mut s, "save_crate", json!({"name": "peak", "tracks": [paths[0]]}));
+    assert!(err && v.as_str().unwrap().contains("exists"), "{v}");
+    let l = tool(&mut s, "list_crates", json!({}));
+    assert_eq!(l["crates"][1]["made"], "agent", "{l}");
+    let v = tool(&mut s, "library_search", json!({"crate": "Peak"}));
+    assert_eq!((v["rows"][0]["title"].as_str(), v["rows"][0]["why"].as_str()), (Some("Glow"), Some("9A, the peak")));
     // A refused command is an error the agent can read.
     let (err, v) = call(&mut s, "suggest_tracks", json!({"from": paths[0], "direction": "sideways"}));
     assert!(err && v.as_str().unwrap().contains("direction"), "{v}");

@@ -22,7 +22,13 @@ transitions, save_session, then prep_tracks / export_set to play it out. The DJ 
 your picks (key relation, tempo, energy), and leave the final say to them. Housekeeping is report-only: library_health \
 lists what needs attention, and analyze_tracks re-analyses with mixforge (its own cache); never change tags or music \
 files. Long work runs as a job: a tool waits up to wait_seconds, and if it is still running returns {job, progress}; \
-call job_status to wait more, cancel_job to stop. The live decks are the DJ's: these tools don't play them.";
+call job_status to wait more, cancel_job to stop. The live decks are the DJ's: these tools don't play them.
+
+Crates are lists of tracks the DJ plays from (tabs in the Decks tab's library). For 'a two-hour mix around this track', \
+build_crate makes one at once (the seed and what mixes with it and each other, about 1.5x the time to choose from); or \
+pick the tracks yourself with library_search / suggest_tracks and save_crate them, each with a short why (key relation, \
+tempo, energy). list_crates lists them and library_search {crate} shows one. A crate of the same name is never replaced \
+unless the DJ asks (replace).";
 
 pub struct Server<B: Backend> {
     pub backend: B,
@@ -90,8 +96,8 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "library_search",
-            "DJ. Search the decks' library (mixforge's analysed tracks, or a folder's audio files with `folder`), filtered by BPM, Camelot keys, energy and analysis. Rows: path, title, artist, bpm, key (Camelot), key_source, energy, length_s, analysed, stale, outdated, missing.",
-            json!({"query": {"type": "string", "description": "words to find in title, artist or file name"}, "folder": {"type": "string"},
+            "DJ. Search the decks' library (mixforge's analysed tracks, a folder's audio files with `folder`, or a crate's tracks in its order with `crate`), filtered by BPM, Camelot keys, energy and analysis. Rows: path, title, artist, bpm, key (Camelot), key_source, energy, length_s, analysed, stale, outdated, missing.",
+            json!({"query": {"type": "string", "description": "words to find in title, artist or file name"}, "folder": {"type": "string"}, "crate": {"type": "string", "description": "a crate's name (see list_crates)"},
                 "bpm_min": {"type": "number"}, "bpm_max": {"type": "number"}, "keys": {"type": "array", "items": {"type": "string"}, "description": "Camelot keys, e.g. [\"8A\", \"9A\"]"},
                 "energy_min": {"type": "number"}, "energy_max": {"type": "number"}, "status": {"type": "string", "enum": ["any", "analysed", "unanalysed"]},
                 "sort": {"type": "string", "enum": ["title", "artist", "bpm", "key", "energy", "length", "name"]}, "desc": {"type": "boolean"},
@@ -132,6 +138,27 @@ pub fn tool_definitions() -> Vec<Value> {
             "export_set",
             "DJ. Export the open set for playing out: prepped copies plus a rekordbox XML (default). \"mixxx\" also writes Mixxx's library (a playlist, with a backup first; Mixxx must be closed) — only when the DJ asks for it.",
             json!({"targets": {"type": "array", "items": {"type": "string", "enum": ["rekordbox", "mixxx"]}}, "stems": {"type": "boolean"}, "out": {"type": "string"}, "wait_seconds": {"type": "number"}}),
+            &[],
+        ),
+        tool(
+            "build_crate",
+            "DJ. A crate (a list to play from, shown in the Decks tab's library) for a set around one track: the seed first, then the library's tracks that mix with it and with each other (Camelot key same/±1/relative best, tempo within 5 % of the seed's, energy close), best first, each with why, lasting `minutes` x `extra` (default 120 x 1.5) so the DJ has choice. One version of each song; DJ mixes (over 15 min) left out. Comes up short when the library holds no more good matches (see minutes vs wanted).",
+            json!({"seed": {"type": "string", "description": "path of the track to build around"}, "minutes": {"type": "number", "description": "the set's length (default 120)"},
+                "extra": {"type": "number", "description": "how much more to hold than the set (default 1.5)"}, "name": {"type": "string", "description": "default \"Around <title>\""},
+                "replace": {"type": "boolean", "description": "replace a crate of that name (default: a new name)"}}),
+            &["seed"],
+        ),
+        tool(
+            "save_crate",
+            "DJ. Save tracks you picked as a crate (a list to play from in the Decks tab), in this order, each with a short why. Refused when a crate has the name unless replace.",
+            json!({"name": {"type": "string"}, "tracks": {"type": "array", "items": {"type": "object", "properties": {"path": {"type": "string"}, "why": {"type": "string"}}, "required": ["path"]}},
+                "note": {"type": "string", "description": "a word on the crate (what it's for)"}, "seed": {"type": "string"}, "replace": {"type": "boolean"}}),
+            &["name", "tracks"],
+        ),
+        tool(
+            "list_crates",
+            "DJ. The crates: name, how many tracks, their length, who made it (you, djforge, agent) and the seed. library_search {crate: name} lists one's tracks.",
+            json!({}),
             &[],
         ),
         tool(
@@ -311,10 +338,21 @@ impl<B: Backend> Server<B> {
                     p["source"] = json!("folder");
                     p["folder"] = f;
                 }
+                if let Some(c) = a("crate").filter(|c| !c.is_null()) {
+                    p["source"] = json!("crate");
+                    p["crate"] = c;
+                }
                 let has_query = p.get("query").and_then(Value::as_str).is_some_and(|q| !q.trim().is_empty());
                 self.exec_library(if has_query { "library.search" } else { "library.list" }, p)
             }
             "library_folders" => self.exec("library.folders", json!({})),
+            "build_crate" => self.exec_library("crate.build", params(&[])),
+            "save_crate" => {
+                let mut p = params(&[]);
+                p["made"] = json!("agent");
+                self.exec("crate.create", p)
+            }
+            "list_crates" => self.exec("crate.list", json!({})),
             "suggest_tracks" => self.run_job("library.suggest", params(&["wait_seconds"]), wait(120.0)),
             "plan_set" => self.run_job("dj.plan_set", params(&["wait_seconds"]), wait(300.0)),
             "import_set" => self.exec("dj.import_set", args.clone()),
