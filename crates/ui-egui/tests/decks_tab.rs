@@ -553,6 +553,7 @@ fn sectioned(bpm: f64, labels: &[(&str, f64)], title: &str) -> std::sync::Arc<so
         bpm: Some(bpm),
         key: Some("8A".into()),
         cues: [None; 8],
+        cue_loops: [None; soundcraft_mix::HOT_CUES],
         title: title.into(),
         artist: "djforge".into(),
         path: format!("{title}.wav"),
@@ -815,6 +816,13 @@ fn magic_cues_land_on_the_sections_and_on_load() {
     assert_eq!(st["decks"][0]["hot_cues"][1], json!(16.0), "{st}");
     assert!(st["decks"][0]["hot_cues"][3].is_null(), "pads left over are cleared: {st}");
     assert!((st["decks"][0]["hot_cues"][7].as_f64().unwrap() - 5.0).abs() < 0.6, "the user's own stays: {st}");
+    // A saved loop on pad C: the state reports it (2 bars), and the trance preset puts its
+    // hook loop's on a pad (the fixture has no breakdown: no hook loop, and pad C's goes).
+    h.state_mut().run("deck.hotcue", json!({"deck": "a", "n": 3, "action": "loop", "beats": 8})).unwrap();
+    until(&mut h, "saved loop", |s| s["decks"][0]["hot_loops"][2] == json!(8.0));
+    let v = h.state_mut().run("deck.magic_cues", json!({"deck": "a", "preset": "trance"})).unwrap();
+    assert!(v["set"].as_array().is_some_and(|a| a.iter().any(|x| x["section"] == "Drop")), "{v}");
+    until(&mut h, "the preset's loops", |s| s["decks"][0]["hot_loops"][2].is_null());
     // Apply on load: Beta gets them as it loads.
     h.state_mut().ui.magic_cues_on_load = Some("electronic".into());
     h.get_by_label("Track Beta").click();

@@ -1879,7 +1879,12 @@ fn pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, slot:
     let down = resp.is_pointer_button_down_on();
     let sr = app.engine.session().sample_rate.as_f64().max(1.0);
     let cue = cue_name(slot, s, track, sr);
-    let time = at.map(|a| library_browser::clock(a / sr)).unwrap_or_default();
+    let saved = s.hot_loop.get(slot).copied().flatten();
+    let time = match saved {
+        Some(b) if b >= 4.0 => format!("LOOP {}", beats_label(b / 4.0)),
+        Some(b) => format!("LOOP {}b", beats_label(b)),
+        None => at.map(|a| library_browser::clock(a / sr)).unwrap_or_default(),
+    };
     pad_tile(ui, r, &resp, colour, set, down && set, &letter.to_string(), &time, cue.as_deref().unwrap_or("—"), true);
     let on = set;
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &label));
@@ -1901,6 +1906,25 @@ fn pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, slot:
         learn_menu(app, ui, &targets);
         if set && track.is_some() {
             ui.separator();
+            ui.menu_button("Saved Loop", |ui| {
+                for (text, beats) in [
+                    ("Off", None),
+                    ("1 Bar", Some(4.0)),
+                    ("2 Bars", Some(8.0)),
+                    ("4 Bars", Some(16.0)),
+                    ("8 Bars", Some(32.0)),
+                    ("16 Bars", Some(64.0)),
+                ] {
+                    if ui
+                        .radio(saved == beats, text)
+                        .on_hover_text("The pad loops from its cue this long when pressed (kept for the track)")
+                        .clicked()
+                    {
+                        run(app, "deck.hotcue", json!({"deck": d.id(), "n": slot + 1, "action": "loop", "beats": beats}));
+                        ui.close();
+                    }
+                }
+            });
             if ui.button(&clear).clicked() {
                 run(app, "deck.hotcue", json!({"deck": d.id(), "n": slot + 1, "action": "clear"}));
                 ui.close();

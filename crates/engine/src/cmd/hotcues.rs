@@ -71,6 +71,8 @@ pub(crate) struct Recalled {
     pub cues: Option<Stored>,
     /// The sections the user edited (start, end in seconds, label), when they did.
     pub sections: Option<Vec<(f64, f64, String)>>,
+    /// Each hot cue's saved loop (beats).
+    pub loops: [Option<f64>; HOT_CUES],
     /// Cues kept for audio the file at this path held before (newest last): `{cues, until?, …}`.
     pub previous: Vec<Value>,
     /// The entry was found by fingerprint, or its size and time are old: it is to be brought up
@@ -154,11 +156,31 @@ pub(crate) fn recall(store: &Path, id: &TrackId) -> Recalled {
         }
         previous.push(old);
     }
-    let Some(e) = found.as_ref().and_then(|k| tracks.get(k)) else { return Recalled { cues: None, sections: None, previous, relink: false } };
+    let Some(e) = found.as_ref().and_then(|k| tracks.get(k)) else {
+        return Recalled { cues: None, sections: None, loops: [None; HOT_CUES], previous, relink: false };
+    };
     let relink = found.as_deref() != Some(here.as_str())
         || stamp_of(e) != Some(id.stamp)
         || e.get("fp").and_then(Value::as_str) != Some(id.fp_text().as_str());
-    Recalled { cues: Some(cues_of(e)), sections: sections_of(e), previous, relink }
+    Recalled { cues: Some(cues_of(e)), sections: sections_of(e), loops: loops_of(e), previous, relink }
+}
+
+/// Each slot's saved loop (beats) an entry holds.
+fn loops_of(e: &Value) -> [Option<f64>; HOT_CUES] {
+    let mut out = [None; HOT_CUES];
+    for (slot, b) in e.get("loops").and_then(Value::as_object).into_iter().flatten() {
+        if let (Some(i), Some(b)) = (slot.parse::<usize>().ok().and_then(|n| n.checked_sub(1)), b.as_f64().filter(|b| b.is_finite() && *b > 0.0))
+            && let Some(o) = out.get_mut(i)
+        {
+            *o = Some(b);
+        }
+    }
+    out
+}
+
+/// Keeps saved loops (slot, beats or `None` for none) for the track `id`.
+pub(crate) fn save_loops(store: &Path, id: &TrackId, loops: &[(usize, Option<f64>)]) -> Result<()> {
+    save_with(store, id, &[], loops, None)
 }
 
 /// The sections an entry holds, when the user edited them.
@@ -178,7 +200,7 @@ fn sections_of(e: &Value) -> Option<Vec<(f64, f64, String)>> {
 /// Keeps the track's edited sections (`None`: forgets them, the analysis's come back).
 pub(crate) fn save_sections(store: &Path, id: &TrackId, sections: Option<&[(f64, f64, String)]>) -> Result<()> {
     let value = sections.map(|s| json!(s.iter().map(|(a, b, l)| json!({"start": a, "end": b, "label": l})).collect::<Vec<_>>()));
-    save_with(store, id, &[], Some(value))
+    save_with(store, id, &[], &[], Some(value))
 }
 
 /// Brings the track's entry up to date (its path, size, time and fingerprint) without changing
@@ -192,11 +214,17 @@ pub(crate) fn relink(store: &Path, id: &TrackId) -> Result<()> {
 /// path for other audio goes to the path's `previous` list. A store that can't be read is moved
 /// aside, not overwritten.
 pub(crate) fn save(store: &Path, id: &TrackId, changes: &[(usize, Option<f64>)]) -> Result<()> {
-    save_with(store, id, changes, None)
+    save_with(store, id, changes, &[], None)
 }
 
 /// [`save`], also setting the entry's `sections` (`Some(None)`: removing them).
-fn save_with(store: &Path, id: &TrackId, changes: &[(usize, Option<f64>)], sections: Option<Option<Value>>) -> Result<()> {
+fn save_with(
+    store: &Path,
+    id: &TrackId,
+    changes: &[(usize, Option<f64>)],
+    loops: &[(usize, Option<f64>)],
+    sections: Option<Option<Value>>,
+) -> Result<()> {
     crate::file_access::unconfined(|| {
         let mut v = match crate::io::read_text(store) {
             Ok(text) => match serde_json::from_str::<Value>(&text).ok().filter(Value::is_object) {
@@ -258,6 +286,20 @@ fn save_with(store: &Path, id: &TrackId, changes: &[(usize, Option<f64>)], secti
             o.insert("seconds".into(), json!(id.seconds));
             o.insert("env".into(), json!(id.envelope));
             o.insert("cues".into(), Value::Object(cues));
+            if !loops.is_empty() {
+                let mut kept = o.get("loops").and_then(Value::as_object).cloned().unwrap_or_default();
+                for (slot, b) in loops.iter().filter(|(s, _)| *s < HOT_CUES) {
+                    match b {
+                        Some(b) => kept.insert((slot + 1).to_string(), json!(b)),
+                        None => kept.remove(&(slot + 1).to_string()),
+                    };
+                }
+                if kept.is_empty() {
+                    o.remove("loops");
+                } else {
+                    o.insert("loops".into(), Value::Object(kept));
+                }
+            }
             match &sections {
                 Some(Some(s)) => {
                     o.insert("sections".into(), s.clone());

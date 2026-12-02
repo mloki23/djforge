@@ -553,6 +553,7 @@ mod tests {
             bpm: Some(bpm),
             key: None,
             cues: [None; HOT_CUES],
+            cue_loops: [None; HOT_CUES],
             title: "T".into(),
             artist: String::new(),
             path: String::new(),

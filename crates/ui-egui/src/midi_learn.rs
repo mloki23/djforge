@@ -2478,6 +2478,7 @@ mod tests {
                 bpm: Some(128.0),
                 key: None,
                 cues: [None; soundcraft_mix::HOT_CUES],
+                cue_loops: [None; soundcraft_mix::HOT_CUES],
                 title: String::new(),
                 artist: String::new(),
                 path: String::new(),

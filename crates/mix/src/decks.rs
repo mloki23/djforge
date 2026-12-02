@@ -273,6 +273,8 @@ pub struct DeckTrack {
     pub key: Option<String>,
     /// Hot cues it comes with (source samples): mixforge's cues as A–D.
     pub cues: [Option<f64>; HOT_CUES],
+    /// The loop each hot cue starts when pressed (beats), when it has one (a saved loop).
+    pub cue_loops: [Option<f64>; HOT_CUES],
     pub title: String,
     pub artist: String,
     pub path: String,
@@ -948,6 +950,12 @@ pub enum DeckCmd {
         deck: DeckId,
         what: Option<PreTrigger>,
     },
+    /// Hot cue `n`'s saved loop (beats; `None`: none).
+    HotCueLoop {
+        deck: DeckId,
+        n: usize,
+        beats: Option<f64>,
+    },
     /// The stems muted (a bit each, in [`STEM_NAMES`] order), now.
     StemMute {
         deck: DeckId,
@@ -1068,6 +1076,8 @@ pub struct DeckState {
     pub stems: bool,
     pub stem_mute: u8,
     pub stem_pre: Option<(f64, u8)>,
+    /// Each hot cue's saved loop (beats).
+    pub hot_loop: [Option<f64>; HOT_CUES],
 }
 
 /// The decks and the mixer, as published for the UI.
@@ -1166,7 +1176,7 @@ pub struct DecksBlock {
 }
 
 /// Words per deck in a [`DecksState`]'s encoding.
-const DECK_WORDS: usize = 34;
+const DECK_WORDS: usize = 38;
 /// Words in a [`DecksState`]'s encoding (for lock-free publishing).
 pub const STATE_WORDS: usize = DECKS * DECK_WORDS + 13 + 1 + 3 * SAMPLER_SLOTS;
 
@@ -1243,6 +1253,10 @@ impl DecksState {
                 | u64::from(d.stem_pre.map_or(0, |x| x.1)) << 24);
             put(d.stem_pre.map_or(0.0, |x| x.0).to_bits());
             put(0);
+            for pair in d.hot_loop.chunks(2) {
+                let w = |x: Option<&Option<f64>>| f32w(x.copied().flatten().map_or(f32::NAN, |b| b as f32));
+                put(w(pair.first()) | w(pair.get(1)) << 32);
+            }
         }
         let mixer = u64::from(self.quantise) | u64::from(self.xfader_curve == XfadeCurve::Sharp) << 1 | u64::from(self.master_cue) << 2;
         for v in [f32w(self.xfader), mixer, f32w(self.master_db), f32w(self.master_level[0]), f32w(self.master_level[1])] {
@@ -1318,6 +1332,16 @@ impl DecksState {
             let at = f64::from_bits(get());
             d.stem_pre = (st & (1 << 16) != 0).then_some((at, ((st >> 24) & 0xFF) as u8));
             let _ = get();
+            for k in 0..HOT_CUES / 2 {
+                let w = get();
+                let one = |v: f32| v.is_finite().then_some(f64::from(v));
+                if let Some(x) = d.hot_loop.get_mut(2 * k) {
+                    *x = one(wf32(w));
+                }
+                if let Some(x) = d.hot_loop.get_mut(2 * k + 1) {
+                    *x = one(wf32(w >> 32));
+                }
+            }
         }
         out.xfader = wf32(get());
         let mixer = get();
@@ -1412,6 +1436,9 @@ pub(crate) struct Deck {
     pending: Option<(f64, f64)>,
     /// The action pre-triggered for a phrase (a jump's is also `pending`).
     pre: Option<PreTrigger>,
+    /// Each hot cue's saved loop (beats), and the one the pending jump starts when it lands.
+    hot_loop: [Option<f64>; HOT_CUES],
+    pending_loop: Option<f64>,
     /// Frames of the next block to leave silent before playing (a pre-triggered start).
     lead_in: usize,
     /// The stems muted (a bit each, in [`STEM_NAMES`] order), their gains now, and a change
@@ -1477,6 +1504,8 @@ impl Deck {
             lp: LoopSpan::default(),
             pending: None,
             pre: None,
+            hot_loop: [None; HOT_CUES],
+            pending_loop: None,
             lead_in: 0,
             stem_mute: 0,
             stem_g: [1.0; STEM_COUNT],
@@ -1589,6 +1618,8 @@ impl Deck {
     fn load(&mut self, deck: Box<PreparedDeck>) -> Option<Box<PreparedDeck>> {
         let start = deck.track.start();
         self.hot = deck.track.cues;
+        self.hot_loop = deck.track.cue_loops;
+        self.pending_loop = None;
         let old = self.loaded.replace(deck);
         self.active = 0;
         self.playing = false;
@@ -1922,6 +1953,8 @@ impl Deck {
                 let fire_at = at - xf as f64 * r;
                 let p = self.pos();
                 if p >= fire_at {
+                    let landing = self.pending.map(|(_, to)| to);
+                    let saved = if once { self.pending_loop.take() } else { None };
                     if once {
                         self.pending = None;
                         if matches!(self.pre, Some(PreTrigger::Jump { .. })) {
@@ -1929,6 +1962,10 @@ impl Deck {
                         }
                     }
                     self.fire(delta, xf);
+                    if let (Some(to), Some(b)) = (landing, saved) {
+                        self.loop_from(to, b);
+                        self.relink(xf);
+                    }
                     continue;
                 }
                 let m = ((fire_at - p) / r).ceil();
@@ -2023,10 +2060,14 @@ impl Deck {
                 {
                     self.lp.on = false;
                 }
+                let saved = self.hot_loop.get(n).copied().flatten();
                 if !self.playing {
                     // Stopped: it plays from the cue while held (CDJ).
                     self.playhead = to.clamp(0.0, self.frames());
                     self.unready();
+                    if let Some(b) = saved {
+                        self.loop_from(to, b);
+                    }
                     self.preview(to, clock, xf);
                     return;
                 }
@@ -2035,14 +2076,30 @@ impl Deck {
                     Some(g) => {
                         let at = g.pos_at(g.beat_at(p).ceil());
                         self.pending = Some((at, to));
+                        self.pending_loop = saved;
                         self.pre = None;
                         self.shadowing = false;
                     }
-                    None => self.jump(to, xf),
+                    None => {
+                        self.jump(to, xf);
+                        if let Some(b) = saved {
+                            self.loop_from(to, b);
+                        }
+                    }
                 }
                 self.relink(xf);
             }
         }
+    }
+
+    /// A loop of `beats` beats from source sample `at`, on (a hot cue's saved loop).
+    fn loop_from(&mut self, at: f64, beats: f64) {
+        let Some(g) = self.grid() else { return };
+        if !(beats.is_finite() && beats > 0.0) {
+            return;
+        }
+        let b = g.pos_at(g.beat_at(at) + beats.clamp(MIN_LOOP_BEATS, 512.0));
+        self.lp = LoopSpan { a: Some(at), b: Some(b), on: true };
     }
 
     fn set_loop(&mut self, action: LoopAction, quantise: bool, xf: usize) {
@@ -2203,6 +2260,7 @@ impl Deck {
             stems: self.loaded.as_ref().is_some_and(|l| l.track.stems.is_some()),
             stem_mute: self.stem_mute,
             stem_pre: self.stem_pre,
+            hot_loop: self.hot_loop,
             ..DeckState::default()
         }
     }
@@ -2744,6 +2802,7 @@ impl Decks {
                 d.pre = None;
                 match what {
                     Some(PreTrigger::Jump { at, to }) if at.is_finite() && to.is_finite() && d.playing => {
+                        d.pending_loop = None;
                         d.pending = Some((at, to.clamp(0.0, frames)));
                         d.shadowing = false;
                         d.pre = what;
@@ -2751,6 +2810,13 @@ impl Decks {
                     Some(PreTrigger::Stop { at }) if at.is_finite() && d.playing => d.pre = what,
                     Some(PreTrigger::Play { other, at }) if at.is_finite() && !d.playing && other != deck => d.pre = what,
                     _ => {}
+                }
+            }
+            DeckCmd::HotCueLoop { deck, n, beats } => {
+                if let Some(d) = self.deck(deck)
+                    && let Some(x) = d.hot_loop.get_mut(n)
+                {
+                    *x = beats.filter(|b| b.is_finite() && *b > 0.0);
                 }
             }
             DeckCmd::StemMute { deck, mask } => {
@@ -3405,6 +3471,7 @@ mod pre_trigger_tests {
             bpm: Some(120.0),
             key: None,
             cues: [None; HOT_CUES],
+            cue_loops: [None; HOT_CUES],
             title: String::new(),
             artist: String::new(),
             path: String::new(),
@@ -3543,6 +3610,23 @@ mod pre_trigger_tests {
     }
 
     #[test]
+    fn a_hot_cue_with_a_saved_loop_loops_where_it_lands() {
+        let mut d = decks();
+        d.apply(DeckCmd::Play(DeckId::A));
+        run(&mut d, 2);
+        d.apply(DeckCmd::Seek { deck: DeckId::A, at: 40.0 * BEAT });
+        d.apply(DeckCmd::HotCue { deck: DeckId::A, n: 7, action: HotCueAction::Set, seq: 1 });
+        d.apply(DeckCmd::HotCueLoop { deck: DeckId::A, n: 7, beats: Some(4.0) });
+        d.apply(DeckCmd::Seek { deck: DeckId::A, at: 4.0 * BEAT });
+        run(&mut d, 2);
+        d.apply(DeckCmd::HotCue { deck: DeckId::A, n: 7, action: HotCueAction::Jump, seq: 0 });
+        run(&mut d, 600); // ~6.4 s: well past 4 beats (2 s) from the cue were it not looping
+        let s = d.state().decks[0];
+        assert!(s.loop_on && s.position >= 40.0 * BEAT - 1.0 && s.position < 44.0 * BEAT, "{}", s.position);
+        assert_eq!(s.hot_loop[7], Some(4.0));
+    }
+
+    #[test]
     fn the_pre_trigger_survives_the_state_words() {
         let mut st = DecksState::default();
         st.decks[1].pre = Some(PreTrigger::Play { other: DeckId::A, at: 1234.5 });
@@ -3550,9 +3634,12 @@ mod pre_trigger_tests {
         st.decks[0].stems = true;
         st.decks[0].stem_mute = 0b0101;
         st.decks[0].stem_pre = Some((44.5, 0b1000));
+        st.decks[0].hot_loop[7] = Some(32.0);
+        st.decks[1].hot_loop[2] = Some(0.5);
         let back = DecksState::decode(&st.encode());
         assert_eq!((back.decks[0].pre, back.decks[1].pre), (st.decks[0].pre, st.decks[1].pre));
         assert_eq!((back.decks[0].stems, back.decks[0].stem_mute, back.decks[0].stem_pre), (true, 0b0101, Some((44.5, 0b1000))));
+        assert_eq!((back.decks[0].hot_loop, back.decks[1].hot_loop[2]), (st.decks[0].hot_loop, Some(0.5)));
     }
 }
 
@@ -3577,6 +3664,7 @@ mod tests {
             bpm: Some(bpm),
             key: None,
             cues: [None; HOT_CUES],
+            cue_loops: [None; HOT_CUES],
             title: String::new(),
             artist: String::new(),
             path: String::new(),
@@ -4874,6 +4962,7 @@ mod sampler_tests {
             bpm: Some(bpm),
             key: None,
             cues: [None; HOT_CUES],
+            cue_loops: [None; HOT_CUES],
             title: String::new(),
             artist: String::new(),
             path: String::new(),

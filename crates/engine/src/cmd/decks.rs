@@ -388,12 +388,18 @@ fn transport(e: &mut Engine, p: &Value, cmd: &str) -> Result<Value> {
                 .and_then(|n| usize::try_from(n).ok())
                 .filter(|n| (1..=HOT_CUES).contains(n))
                 .ok_or_else(|| bad(cmd, format!("`n` must be 1..={HOT_CUES}")))?;
+            if str_param(p, "action") == Some("loop") {
+                // A saved loop: the pad starts it where it lands; kept for the track.
+                let beats = num(cmd, p, "beats", 0.0..=512.0)?.filter(|b| *b > 0.0);
+                keep_loops(e, deck, &[(n - 1, beats)]);
+                return Ok(send(e, DeckCmd::HotCueLoop { deck, n: n - 1, beats }));
+            }
             let action = match str_param(p, "action") {
                 None | Some("jump") => HotCueAction::Jump,
                 Some("set") => HotCueAction::Set,
                 Some("clear") => HotCueAction::Clear,
                 Some("release") => HotCueAction::Release,
-                Some(_) => return Err(bad(cmd, "`action` must be set, jump, release or clear")),
+                Some(_) => return Err(bad(cmd, "`action` must be set, jump, release, clear or loop")),
             };
             let seq = if matches!(action, HotCueAction::Set | HotCueAction::Clear) { note_hotcue_edit(e, deck, n - 1) } else { 0 };
             DeckCmd::HotCue { deck, n: n - 1, action, seq }
@@ -442,6 +448,7 @@ fn section_cues(e: &mut Engine, p: &Value) -> Result<Value> {
     let snap = |at: f64| track.grid.as_ref().map_or(at, |g| g.pos_at(g.beat_at(at).round()));
     let sections: Vec<(f64, String)> =
         track.sections.iter().skip((bank - 1) * HOT_CUES).take(HOT_CUES).map(|x| (snap(x.start).max(0.0), x.label.clone())).collect();
+    let sections: Vec<(f64, String, Option<f64>)> = sections.into_iter().map(|(a, l)| (a, l, None)).collect();
     let (set, kept) = place_cues(e, deck, &track, &sections, replace);
     let _ = rate;
     Ok(json!({"deck": deck.id(), "bank": bank, "banks": banks, "set": set, "kept": kept}))
@@ -451,7 +458,13 @@ fn section_cues(e: &mut Engine, p: &Value) -> Result<Value> {
 /// of the user's own unless `replace`; pads left over are cleared, so the set reads as a whole.
 /// A pad is the user's when its cue is none djforge would place: not mixforge's for its slot,
 /// not on a section's start, and none of the magic cues' places. Returns (set, kept slots).
-pub(crate) fn place_cues(e: &mut Engine, deck: DeckId, track: &DeckTrack, cues: &[(f64, String)], replace: bool) -> (Vec<Value>, Vec<usize>) {
+pub(crate) fn place_cues(
+    e: &mut Engine,
+    deck: DeckId,
+    track: &DeckTrack,
+    cues: &[(f64, String, Option<f64>)],
+    replace: bool,
+) -> (Vec<Value>, Vec<usize>) {
     let rate = e.session().sample_rate.as_f64().max(1.0);
     let st = e.deck_status.decks.get(deck.index()).copied().unwrap_or_default();
     let ours: Vec<f64> = super::magic_cues::all_places(track);
@@ -461,15 +474,21 @@ pub(crate) fn place_cues(e: &mut Engine, deck: DeckId, track: &DeckTrack, cues: 
     };
     let free: Vec<usize> = (0..HOT_CUES).filter(|s| replace || !own(*s)).collect();
     let mut set = Vec::new();
-    for (slot, (at, label)) in free.iter().zip(cues.iter()) {
+    let mut loops = Vec::new();
+    for (slot, (at, label, lp)) in free.iter().zip(cues.iter()) {
         let seq = note_hotcue_edit(e, deck, *slot);
         e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::HotCueAt { deck, n: *slot, at: *at, seq })));
-        set.push(json!({"slot": slot + 1, "section": label, "seconds": at / rate}));
+        e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::HotCueLoop { deck, n: *slot, beats: *lp })));
+        loops.push((*slot, *lp));
+        set.push(json!({"slot": slot + 1, "section": label, "seconds": at / rate, "loop_beats": lp}));
     }
     for slot in free.iter().skip(cues.len()) {
         let seq = note_hotcue_edit(e, deck, *slot);
         e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::HotCue { deck, n: *slot, action: HotCueAction::Clear, seq })));
+        e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::HotCueLoop { deck, n: *slot, beats: None })));
+        loops.push((*slot, None));
     }
+    keep_loops(e, deck, &loops);
     let kept: Vec<usize> = (0..HOT_CUES).filter(|s| !free.contains(s)).map(|s| s + 1).collect();
     (set, kept)
 }
@@ -477,6 +496,15 @@ pub(crate) fn place_cues(e: &mut Engine, deck: DeckId, track: &DeckTrack, cues: 
 /// A hot cue set or cleared: its number, sent with it. It is kept for the track once the deck
 /// reports it applied it (see [`Engine::set_deck_status`]); a later edit of the slot replaces one
 /// still waiting.
+/// Keeps saved loops of deck `deck`'s track (slot, beats or none) in the hot cue store.
+pub(crate) fn keep_loops(e: &mut Engine, deck: DeckId, loops: &[(usize, Option<f64>)]) {
+    let (Some(store), Some(Some((id, _)))) = (e.hotcues.clone(), e.deck_files.get(deck.index()).cloned()) else { return };
+    if let Err(err) = super::hotcues::save_loops(&store, &id, loops) {
+        log::warn!("saved loop not kept: {err}");
+        e.messages.push(format!("Saved loop not kept: {err}"));
+    }
+}
+
 fn note_hotcue_edit(e: &mut Engine, deck: DeckId, slot: usize) -> u64 {
     e.hotcue_seq = e.hotcue_seq.wrapping_add(1).max(1);
     let (i, seq) = (deck.index(), e.hotcue_seq);
@@ -948,6 +976,7 @@ fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPl
         bpm,
         key,
         cues: hot,
+        cue_loops: recalled.loops,
         title: tags.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| file_stem(path)),
         artist: tags.artist.clone().unwrap_or_default(),
         path: path.to_string(),
@@ -1061,7 +1090,7 @@ fn state(e: &mut Engine, _: &Value) -> Result<Value> {
                 "bpm": s.bpm, "rate": s.rate, "pitch": s.pitch * 100.0, "range": s.range * 100.0,
                 "master_tempo": s.key_lock, "synced": s.synced, "master": s.master,
                 "phase_error": s.phase_error, "phase_error_ms": s.phase_error.zip(beat_ms).map(|(e, b)| e * b),
-                "cue": secs(s.cue), "hot_cues": hot,
+                "cue": secs(s.cue), "hot_cues": hot, "hot_loops": s.hot_loop,
                 "loop": {"in": s.loop_in.map(secs), "out": s.loop_out.map(secs), "on": s.loop_on},
                 "level": s.level,
                 "pre": s.pre.map(|x| match x {

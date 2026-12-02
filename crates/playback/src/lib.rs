@@ -3812,6 +3812,7 @@ mod deck_tests {
             bpm: Some(128.0),
             key: None,
             cues: [None; HOT_CUES],
+            cue_loops: [None; HOT_CUES],
             title: "Tone".into(),
             artist: String::new(),
             path: String::new(),

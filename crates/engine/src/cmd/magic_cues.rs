@@ -5,6 +5,10 @@
 //!   first breakdown, the second buildup and drop, a groove after it, the outro.
 //! - **mix_points**: where to mix: Mix In (the first section), 16 bars before the first drop,
 //!   the first drop, 16 bars before the outro (Mix Out), the outro.
+//! - **trance**: a trance DJ's eight: bar 1, the breakdown, 32 bars before the drop, bar 33
+//!   of the drop, bar 33 of the intro, 16 bars before the drop, the drop's first beat, and an
+//!   8-bar loop on the breakdown (a vocal or hook to tease). The drop is the main one: the
+//!   first after the first breakdown.
 //! - **sections**: every section in order (the first eight).
 //!
 //! Each cue sits on a bar (an offset in bars from a section's start). A rule whose section the
@@ -17,7 +21,8 @@ use serde_json::json;
 use soundcraft_mix::{DeckTrack, HOT_CUES};
 
 /// The presets, by id, with their names.
-pub const PRESETS: &[(&str, &str)] = &[("electronic", "Electronic"), ("mix_points", "Mix Points"), ("sections", "Every Section")];
+pub const PRESETS: &[(&str, &str)] =
+    &[("electronic", "Electronic"), ("trance", "Trance"), ("mix_points", "Mix Points"), ("sections", "Every Section")];
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![cmd!(
@@ -25,7 +30,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Magic Cues",
         [],
         None,
-        "{deck: a|b, preset?: electronic|mix_points|sections (default electronic), replace?: bool (default false)} — hot cues placed by the preset's rules on the track's sections (electronic: intro, buildup, drop, breakdown, buildup 2, drop 2, groove, outro; mix_points: Mix In, 16 bars before the drop, the drop, Mix Out 16 bars before the outro, the outro; sections: every section), onto the pads not holding a cue of the user's own (all with `replace`); pads left over are cleared. A rule whose section the track lacks is skipped. Returns {deck, preset, set: [{slot, section (its name), seconds}], kept: [slots]}",
+        "{deck: a|b, preset?: electronic|trance|mix_points|sections (default electronic), replace?: bool (default false)} — hot cues placed by the preset's rules on the track's sections (electronic: intro, buildup, drop, breakdown, buildup 2, drop 2, groove, outro; trance: bar 1, breakdown, drop −32, drop bar 33, intro bar 33, drop −16, drop, an 8-bar loop on the breakdown; mix_points: Mix In, 16 bars before the drop, the drop, Mix Out 16 bars before the outro, the outro; sections: every section), onto the pads not holding a cue of the user's own (all with `replace`); pads left over are cleared. A rule whose section the track lacks is skipped. Returns {deck, preset, set: [{slot, section (its name), seconds}], kept: [slots]}",
         always,
         magic
     )]
@@ -41,17 +46,43 @@ fn bars_from(t: &DeckTrack, at: f64, bars: f64) -> f64 {
     t.grid.as_ref().map_or(at, |g| g.pos_at(g.beat_at(at).round() + bars * 4.0)).max(0.0)
 }
 
-/// The cues preset `preset` places on track `t`: (source samples, name), in pad order.
-pub(crate) fn places(t: &DeckTrack, preset: &str) -> Vec<(f64, String)> {
+/// The cues preset `preset` places on track `t`: (source samples, name, a saved loop in
+/// beats), in pad order.
+pub(crate) fn places(t: &DeckTrack, preset: &str) -> Vec<(f64, String, Option<f64>)> {
     let snap = |at: f64| t.grid.as_ref().map_or(at, |g| g.pos_at(g.beat_at(at).round())).max(0.0);
-    let mut out: Vec<(f64, String)> = Vec::new();
-    let mut push = |at: Option<f64>, name: &str| {
-        if let Some(a) = at.map(snap)
-            && !out.iter().any(|(x, _)| (x - a).abs() < 1.0)
+    // Where the track ends: its audio, or its last section's end.
+    let frames = t.sections.last().map_or(0.0, |x| x.end).max(t.frames() as f64);
+    let mut out: Vec<(f64, String, Option<f64>)> = Vec::new();
+    let mut push_loop = |at: Option<f64>, name: &str, lp: Option<f64>| {
+        if let Some(a) = at.map(snap).filter(|a| *a < frames)
+            && !out.iter().any(|(x, _, _)| (x - a).abs() < 1.0)
         {
-            out.push((a, name.to_string()));
+            out.push((a, name.to_string(), lp));
         }
     };
+    if preset == "trance" {
+        let start = t.grid.as_ref().map(|g| g.first()).filter(|f| *f >= 0.0).or_else(|| t.sections.first().map(|x| x.start));
+        let breakdown = nth(t, "breakdown", 0, 0.0);
+        // The main drop: the first after the first breakdown, else the first.
+        let drop = breakdown.and_then(|b| nth(t, "drop", 0, b)).or_else(|| nth(t, "drop", 0, 0.0));
+        push_loop(start, "Bar 1", None);
+        push_loop(breakdown, "Breakdown", None);
+        push_loop(drop.map(|d| bars_from(t, d, -32.0)), "Drop −32", None);
+        push_loop(drop.map(|d| bars_from(t, d, 32.0)), "Drop Bar 33", None);
+        push_loop(start.map(|s| bars_from(t, s, 32.0)), "Intro Bar 33", None);
+        push_loop(drop.map(|d| bars_from(t, d, -16.0)), "Drop −16", None);
+        push_loop(drop, "Drop", None);
+        push_loop(breakdown, "Hook Loop", Some(32.0));
+        // (The hook loop shares the breakdown's place: kept apart, it gets its own pad.)
+        if let (Some(b), false) = (breakdown.map(snap), out.iter().any(|(_, n, _)| n == "Hook Loop"))
+            && out.len() < HOT_CUES
+        {
+            out.push((b, "Hook Loop".into(), Some(32.0)));
+        }
+        out.truncate(HOT_CUES);
+        return out;
+    }
+    let mut push = |at: Option<f64>, name: &str| push_loop(at, name, None);
     match preset {
         "mix_points" => {
             let first = t.sections.first().map(|x| x.start);
@@ -102,7 +133,7 @@ fn magic(e: &mut Engine, p: &Value) -> Result<Value> {
     let deck = loaded(e, CMD, p)?;
     let preset = str_param(p, "preset").unwrap_or("electronic");
     if !PRESETS.iter().any(|(id, _)| *id == preset) {
-        return Err(bad(CMD, "`preset` must be electronic, mix_points or sections"));
+        return Err(bad(CMD, "`preset` must be electronic, trance, mix_points or sections"));
     }
     let replace = super::decks::bool_param(CMD, p, "replace", Some(false))?;
     let Some(track) = e.deck_tracks.get(deck.index()).cloned().flatten() else { return Err(bad(CMD, "the deck is empty")) };
@@ -138,6 +169,7 @@ mod tests {
             bpm: Some(120.0),
             key: None,
             cues: [None; HOT_CUES],
+            cue_loops: [None; HOT_CUES],
             title: String::new(),
             artist: String::new(),
             path: String::new(),
@@ -147,8 +179,30 @@ mod tests {
         }
     }
 
-    fn named(v: &[(f64, String)]) -> Vec<(String, f64)> {
-        v.iter().map(|(a, n)| (n.clone(), a / BEAT)).collect()
+    fn named(v: &[(f64, String, Option<f64>)]) -> Vec<(String, f64)> {
+        v.iter().map(|(a, n, _)| (n.clone(), a / BEAT)).collect()
+    }
+
+    #[test]
+    fn the_trance_preset_is_a_trance_djs_eight_with_a_hook_loop() {
+        // Intro 48 bars (0–192 beats), breakdown to 320, buildup to 448, the drop to 704, outro.
+        let t = track(&[("intro", 0.0), ("breakdown", 192.0), ("buildup", 320.0), ("drop", 448.0), ("outro", 704.0)], 832.0);
+        let p = places(&t, "trance");
+        let want: Vec<(String, f64)> = [
+            ("Bar 1", 0.0),
+            ("Breakdown", 192.0),
+            ("Drop −32", 320.0),
+            ("Drop Bar 33", 576.0),
+            ("Intro Bar 33", 128.0),
+            ("Drop −16", 384.0),
+            ("Drop", 448.0),
+            ("Hook Loop", 192.0),
+        ]
+        .iter()
+        .map(|(n, b)| (n.to_string(), *b))
+        .collect();
+        assert_eq!(named(&p), want);
+        assert_eq!(p.last().map(|x| x.2), Some(Some(32.0)), "an 8-bar loop");
     }
 
     #[test]
