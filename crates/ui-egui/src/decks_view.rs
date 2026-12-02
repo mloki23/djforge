@@ -534,6 +534,10 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ];
     feed_meters(app, ui.input(|i| i.stable_dt).clamp(0.0, 0.25));
     magic_on_load(app);
+    let start = app.ui.play_start.clone().unwrap_or_else(|| "bar".into());
+    if app.engine.play_start != start {
+        app.engine.play_start = start;
+    }
     let wave_h = (full.height() * 0.25).clamp(150.0, 260.0);
     // The phrase meter's height comes out of the mixer's, not the decks'.
     let mid_h = (full.height() * 0.41).clamp(360.0, 430.0) - (PHRASE_H - 94.0) + FX_H + PHRASE_H + 8.0;
@@ -1575,8 +1579,23 @@ fn foot_keys(app: &mut SoundApp, ui: &mut Ui, row1: Rect, row2: Rect, d: DeckId,
                 (false, true) => pre_trigger(app, d, "stop", json!({})),
                 (false, false) => pre_trigger(app, d, "play", json!({})),
             }
+        } else if s.playing {
+            run(app, "deck.pause", json!({"deck": d.id()}));
         } else {
-            run(app, if s.playing { "deck.pause" } else { "deck.play" }, json!({"deck": d.id()}));
+            match app.run("deck.play", json!({"deck": d.id()})) {
+                Ok(v) if v.get("late_beats").and_then(Value::as_f64).is_some_and(|l| l > 0.0) => {
+                    app.ui.status = format!(
+                        "Deck {n}: started {:.2} beats late, caught up on the {}",
+                        v["late_beats"].as_f64().unwrap_or(0.0),
+                        v["start"].as_str().unwrap_or("bar")
+                    );
+                }
+                Ok(v) if v.get("start").is_some() => {
+                    app.ui.status = format!("Deck {n}: starts on the other deck's next {}", v["start"].as_str().unwrap_or("bar"));
+                }
+                Ok(_) => {}
+                Err(e) => app.ui.status = e,
+            }
         }
     }
     let cue = button(ui, cue_r, "CUE", s.previewing, t.accent, &format!("Deck {n} Cue"), 16.0).on_hover_text(format!(
@@ -2521,8 +2540,21 @@ fn mixer(app: &mut SoundApp, ui: &mut Ui, r: Rect) {
     };
     let qr = Rect::from_center_size(pos2(c.center().x, body.max.y - 62.0), vec2(centre_w - 10.0, 20.0));
     let q = st.quantise;
-    if button(ui, qr, "QUANTISE", q, t.accent, "Quantise", 9.0).on_hover_text("Quantise cues, hot cues and loops to the beat (both decks)").clicked()
-    {
+    let start = app.ui.play_start.clone().unwrap_or_else(|| "bar".into());
+    let qresp = button(ui, qr, "QUANTISE", q, t.accent, "Quantise", 9.0).on_hover_text(format!(
+        "Quantise cues, hot cues and loops to the beat (both decks); Play starts on the other deck's next {start} (right-click: beat, bar, phrase or free)"
+    ));
+    qresp.context_menu(|ui| {
+        ui.label("Play starts on the other deck's");
+        for (id, text) in [("beat", "Next Beat"), ("bar", "Next Bar"), ("phrase", "Next Phrase"), ("free", "Free (at once)")] {
+            if ui.radio(start == id, text).clicked() {
+                app.ui.play_start = Some(id.to_string());
+                run(app, "deck.play_start", json!({"start": id}));
+                ui.close();
+            }
+        }
+    });
+    if qresp.clicked() {
         run(app, "deck.quantise", json!({"on": !q}));
     }
     let cr = Rect::from_center_size(pos2(c.center().x, body.max.y - 38.0), vec2(centre_w - 10.0, 20.0));

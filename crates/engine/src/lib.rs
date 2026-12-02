@@ -258,6 +258,9 @@ pub struct Engine {
     pub deck_seq: [cmd::deck_seq::Sequence; 2],
     /// Where the decks find split tracks' stems (`None`: they load without).
     pub(crate) deck_stem_cache: Option<std::path::PathBuf>,
+    /// What a stopped deck's Play starts on while the other plays (quantise on): free, beat,
+    /// bar or phrase.
+    pub play_start: String,
     /// The last hot cue edit's number.
     pub(crate) hotcue_seq: u64,
     /// Recording the live mix (`decks.record`).
@@ -320,6 +323,7 @@ impl Engine {
             hotcue_edits: Vec::new(),
             deck_seq: Default::default(),
             deck_stem_cache: None,
+            play_start: "bar".into(),
             hotcue_seq: 0,
             live_rec: Default::default(),
             sampler: Default::default(),

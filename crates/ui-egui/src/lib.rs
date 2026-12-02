@@ -229,6 +229,9 @@ pub struct UiState {
     pub magic_cues_on_load: Option<String>,
     /// The magic cues preset the decks' MAGIC key places.
     pub magic_cues_preset: Option<String>,
+    /// What a stopped deck's Play starts on while the other plays (quantise on): free, beat,
+    /// bar or phrase (`None`: bar).
+    pub play_start: Option<String>,
     /// Tint the DJ decks' clips with their deck's colour (`ui.deck_colours`); `None` follows the
     /// palette: on in djforge Dark only ([`theme::Palette::tints_decks`]).
     pub deck_colours: Option<bool>,
@@ -332,6 +335,7 @@ impl Default for UiState {
             waveform_bands: None,
             magic_cues_on_load: None,
             magic_cues_preset: None,
+            play_start: None,
             deck_colours: None,
             agents: false,
             agents_play_decks: false,

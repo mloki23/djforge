@@ -899,3 +899,40 @@ fn a_split_track_plays_its_stems_on_the_deck() {
     click(&mut h, "Deck A Stems All On");
     until(&mut h, "all on", |s| s["decks"][0]["stems"]["muted"] == json!([]) && s["decks"][0]["stems"]["pre_at"].is_null());
 }
+
+/// Quantised start: with quantise on, Play on the stopped deck lands on the playing deck's bar
+/// (120 bpm: 2 s), waiting when early and catching up when up to a beat late.
+#[test]
+fn play_starts_on_the_other_decks_bar_early_or_late() {
+    let dir = Scratch::new("qstart");
+    let mut h = harness(&dir.0, 40.0);
+    wait_row(&mut h, "Alpha");
+    double_click(&mut h, "Track Alpha");
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    h.get_by_label("Track Alpha").click();
+    steps(&mut h, 2);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+    until(&mut h, "Alpha on B", |s| s["decks"][1]["track"]["title"] == "alpha" && s["decks"][1]["loading"] == false);
+    click(&mut h, "Deck A Play");
+    until(&mut h, "A plays", |s| s["decks"][0]["playing"] == true);
+    // Bars apart: A's and B's places differ by whole bars.
+    let in_bars = |s: &Value| {
+        let d = (s["decks"][0]["position"].as_f64().unwrap() - s["decks"][1]["position"].as_f64().unwrap()).rem_euclid(2.0);
+        d.min(2.0 - d) < 0.03
+    };
+    // Early (more than a beat into A's bar): B waits for the next bar.
+    until(&mut h, "A well into a bar", |s| (0.8..1.6).contains(&s["decks"][0]["position"].as_f64().unwrap().rem_euclid(2.0)));
+    let v = h.state_mut().run("deck.play", json!({"deck": "b"})).unwrap();
+    assert_eq!(v["late_beats"], 0, "{v}");
+    let st = until(&mut h, "B started", |s| s["decks"][1]["playing"] == true && s["decks"][1]["position"].as_f64().unwrap() > 0.2);
+    assert!(in_bars(&st), "{st}");
+    // Late (within a beat of A's bar): B starts at once, moved on.
+    h.state_mut().run("deck.pause", json!({"deck": "b"})).unwrap();
+    h.state_mut().run("deck.seek", json!({"deck": "b", "at": 0.0})).unwrap();
+    until(&mut h, "B back", |s| s["decks"][1]["playing"] == false && s["decks"][1]["position"].as_f64() == Some(0.0));
+    until(&mut h, "A just past a bar", |s| (0.1..0.35).contains(&s["decks"][0]["position"].as_f64().unwrap().rem_euclid(2.0)));
+    let v = h.state_mut().run("deck.play", json!({"deck": "b"})).unwrap();
+    assert!(v["late_beats"].as_f64().is_some_and(|l| l > 0.1 && l < 1.0), "{v}");
+    let st = until(&mut h, "B caught up", |s| s["decks"][1]["playing"] == true && s["decks"][1]["position"].as_f64().unwrap() > 0.3);
+    assert!(in_bars(&st), "{st}");
+}

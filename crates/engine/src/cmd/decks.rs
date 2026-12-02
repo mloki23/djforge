@@ -32,7 +32,24 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             load
         ),
-        cmd!(noundo "deck.play", "Play Deck", [], None, "{deck: a|b} — plays the deck from its playhead (on its exact sample); the arrangement stops", always, |e, p| transport(e, p, "deck.play")),
+        cmd!(
+            noundo "deck.play",
+            "Play Deck",
+            [],
+            None,
+            "{deck: a|b, start?: free|beat|bar|phrase (default: the decks' quantised start, see deck.play_start)} — plays the deck from its playhead; the arrangement stops. With quantise on and the other deck playing (both with a beat grid), a stopped deck starts on the other's grid: pressed early it waits for the other's next beat, bar or phrase and starts on its exact sample; pressed up to a beat late it starts at once, its playhead moved on as far as it was late, so its cue lands on the one just gone. Returns {queued} or {deck, start, at (seconds, on the other deck), late_beats}",
+            always,
+            play
+        ),
+        cmd!(
+            noundo "deck.play_start",
+            "Deck Quantised Start",
+            [],
+            None,
+            "{start: free|beat|bar|phrase} — what a stopped deck's Play starts on while the other plays and quantise is on (default bar). Returns {start}",
+            always,
+            play_start
+        ),
         cmd!(noundo "deck.pause", "Pause Deck", [], None, "{deck: a|b} — pauses the deck (a 2 ms fade); the playhead stays", always, |e, p| transport(e, p, "deck.pause")),
         cmd!(
             noundo "deck.cue",
@@ -255,6 +272,70 @@ fn grid_of_deck(e: &Engine, d: DeckId) -> bool {
 pub(crate) fn send(e: &mut Engine, cmd: DeckCmd) -> Value {
     e.transport_requests.push(TransportRequest::Deck(DeckRequest(cmd)));
     json!({"queued": format!("{cmd:?}")})
+}
+
+/// What a quantised start lands on: beats of the other deck's grid (`phrase`: its phrase).
+fn start_unit(start: &str) -> Option<f64> {
+    match start {
+        "beat" => Some(1.0),
+        "bar" => Some(4.0),
+        "phrase" => Some(f64::from(super::deck_phrase::DEFAULT_PHRASE_BARS) * 4.0),
+        _ => None,
+    }
+}
+
+fn play_start(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "deck.play_start";
+    let start = str_param(p, "start")
+        .filter(|s| *s == "free" || start_unit(s).is_some())
+        .ok_or_else(|| bad(CMD, "`start` must be free, beat, bar or phrase"))?;
+    e.play_start = start.to_string();
+    Ok(json!({"start": start}))
+}
+
+/// `deck.play`: a stopped deck, with quantise on and the other deck playing, starts on the
+/// other's grid (early: waits for its next boundary; up to a beat late: starts now, moved on).
+fn play(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "deck.play";
+    need_audio(e, CMD)?;
+    let deck = loaded(e, CMD, p)?;
+    if e.transport.playing {
+        e.messages.push("The arrangement stopped: a deck plays".into());
+    }
+    let start = str_param(p, "start").map_or_else(|| e.play_start.clone(), str::to_string);
+    let other = if deck == DeckId::A { DeckId::B } else { DeckId::A };
+    let st = e.deck_status;
+    let (me, them) = (st.decks.get(deck.index()).copied().unwrap_or_default(), st.decks.get(other.index()).copied().unwrap_or_default());
+    let (mt, ot) = (e.deck_tracks.get(deck.index()).cloned().flatten(), e.deck_tracks.get(other.index()).cloned().flatten());
+    let quantised = st.quantise && !me.playing && them.playing && start_unit(&start).is_some();
+    let (Some(unit), true, Some(mt), Some(ot)) = (start_unit(&start), quantised, mt, ot) else {
+        return Ok(send(e, DeckCmd::Play(deck)));
+    };
+    let (Some(mg), Some(og)) = (mt.grid.as_ref(), ot.grid.as_ref()) else { return Ok(send(e, DeckCmd::Play(deck))) };
+    let rate = e.session().sample_rate.as_f64().max(1.0);
+    let beat = og.beat_at(them.position);
+    // The other deck's boundaries: its phrases (from each section's start), else whole units.
+    let last = if start == "phrase" {
+        ot.phrase_at(beat, super::deck_phrase::DEFAULT_PHRASE_BARS).map_or((beat / unit).floor() * unit, |(_, s)| s)
+    } else {
+        (beat / unit + 1e-6).floor() * unit
+    };
+    let late = beat - last;
+    if late <= 1.0 {
+        // Just late: now, as far on as it was late, so the cue lands on the boundary just gone.
+        let to = mg.pos_at(mg.beat_at(me.position) + late);
+        e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::Seek { deck, at: to })));
+        send(e, DeckCmd::Play(deck));
+        return Ok(json!({"deck": deck.id(), "start": start, "at": og.pos_at(last) / rate, "late_beats": (late * 100.0).round() / 100.0}));
+    }
+    // Early: on the next boundary's exact sample.
+    let next = if start == "phrase" {
+        ot.next_phrase(them.position, super::deck_phrase::DEFAULT_PHRASE_BARS).unwrap_or_else(|| og.pos_at(last + unit))
+    } else {
+        og.pos_at(last + unit)
+    };
+    send(e, DeckCmd::PreTrigger { deck, what: Some(soundcraft_mix::PreTrigger::Play { other, at: next }) });
+    Ok(json!({"deck": deck.id(), "start": start, "at": next / rate, "late_beats": 0}))
 }
 
 /// The deck transport commands (play, cue, seek, jog, pitch, sync, cues, loops).
