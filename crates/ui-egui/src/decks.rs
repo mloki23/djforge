@@ -82,6 +82,7 @@ pub fn palette() -> Vec<PaletteEntry> {
         add("Call Off the Pre-Trigger".into(), "deck.pretrigger", json!({"action": "cancel"}));
         add("Loop the Phrase".into(), "deck.phrase_loop", json!({}));
         add("Phrase Sync".into(), "deck.phrase_sync", json!({}));
+        add("Reset Sections".into(), "deck.sections", json!({"action": "reset"}));
         add("Sync Off".into(), "deck.sync", json!({"on": false}));
         add("Master Tempo On".into(), "deck.master_tempo", json!({"on": true}));
         add("Master Tempo Off".into(), "deck.master_tempo", json!({"on": false}));

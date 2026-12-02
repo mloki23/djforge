@@ -19,6 +19,9 @@
 //! `previous` list when the new audio's cues are first kept, and `deck.load` reports the
 //! previous cues so they can be restored.
 //!
+//! An entry may also hold the track's sections as the user edited them (`sections`: start, end
+//! in seconds and label, in order); they replace the analysis's when the track loads.
+//!
 //! For each slot an entry holds the user's cue (seconds into the track as the deck decodes it)
 //! or `null` when they cleared it; a slot they never touched is left out, and the computed cue
 //! (the set's, mixforge's) fills it.
@@ -66,6 +69,8 @@ impl TrackId {
 #[derive(Debug, Default)]
 pub(crate) struct Recalled {
     pub cues: Option<Stored>,
+    /// The sections the user edited (start, end in seconds, label), when they did.
+    pub sections: Option<Vec<(f64, f64, String)>>,
     /// Cues kept for audio the file at this path held before (newest last): `{cues, until?, …}`.
     pub previous: Vec<Value>,
     /// The entry was found by fingerprint, or its size and time are old: it is to be brought up
@@ -149,11 +154,31 @@ pub(crate) fn recall(store: &Path, id: &TrackId) -> Recalled {
         }
         previous.push(old);
     }
-    let Some(e) = found.as_ref().and_then(|k| tracks.get(k)) else { return Recalled { cues: None, previous, relink: false } };
+    let Some(e) = found.as_ref().and_then(|k| tracks.get(k)) else { return Recalled { cues: None, sections: None, previous, relink: false } };
     let relink = found.as_deref() != Some(here.as_str())
         || stamp_of(e) != Some(id.stamp)
         || e.get("fp").and_then(Value::as_str) != Some(id.fp_text().as_str());
-    Recalled { cues: Some(cues_of(e)), previous, relink }
+    Recalled { cues: Some(cues_of(e)), sections: sections_of(e), previous, relink }
+}
+
+/// The sections an entry holds, when the user edited them.
+fn sections_of(e: &Value) -> Option<Vec<(f64, f64, String)>> {
+    let list = e.get("sections")?.as_array()?;
+    let out: Vec<(f64, f64, String)> = list
+        .iter()
+        .filter_map(|s| {
+            let (a, b) = (s.get("start")?.as_f64()?, s.get("end")?.as_f64()?);
+            let label = s.get("label")?.as_str()?.to_string();
+            (a.is_finite() && b.is_finite() && b > a && a >= 0.0).then_some((a, b, label))
+        })
+        .collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// Keeps the track's edited sections (`None`: forgets them, the analysis's come back).
+pub(crate) fn save_sections(store: &Path, id: &TrackId, sections: Option<&[(f64, f64, String)]>) -> Result<()> {
+    let value = sections.map(|s| json!(s.iter().map(|(a, b, l)| json!({"start": a, "end": b, "label": l})).collect::<Vec<_>>()));
+    save_with(store, id, &[], Some(value))
 }
 
 /// Brings the track's entry up to date (its path, size, time and fingerprint) without changing
@@ -167,6 +192,11 @@ pub(crate) fn relink(store: &Path, id: &TrackId) -> Result<()> {
 /// path for other audio goes to the path's `previous` list. A store that can't be read is moved
 /// aside, not overwritten.
 pub(crate) fn save(store: &Path, id: &TrackId, changes: &[(usize, Option<f64>)]) -> Result<()> {
+    save_with(store, id, changes, None)
+}
+
+/// [`save`], also setting the entry's `sections` (`Some(None)`: removing them).
+fn save_with(store: &Path, id: &TrackId, changes: &[(usize, Option<f64>)], sections: Option<Option<Value>>) -> Result<()> {
     crate::file_access::unconfined(|| {
         let mut v = match crate::io::read_text(store) {
             Ok(text) => match serde_json::from_str::<Value>(&text).ok().filter(Value::is_object) {
@@ -228,6 +258,15 @@ pub(crate) fn save(store: &Path, id: &TrackId, changes: &[(usize, Option<f64>)])
             o.insert("seconds".into(), json!(id.seconds));
             o.insert("env".into(), json!(id.envelope));
             o.insert("cues".into(), Value::Object(cues));
+            match &sections {
+                Some(Some(s)) => {
+                    o.insert("sections".into(), s.clone());
+                }
+                Some(None) => {
+                    o.remove("sections");
+                }
+                None => {}
+            }
             if previous.is_empty() {
                 o.remove("previous");
             } else {
@@ -292,6 +331,25 @@ mod tests {
 
     fn id() -> TrackId {
         TrackId { path: "/m/a.mp3".into(), stamp: (100, 5), fp: 0xabc, seconds: 300.0, envelope: vec![-20, -12, -60] }
+    }
+
+    #[test]
+    fn edited_sections_are_kept_beside_the_cues_and_forgotten_on_reset() {
+        let dir = std::env::temp_dir().join(format!("djforge-sections-{}", std::process::id()));
+        let _ = crate::io::make_dir(&dir);
+        let store = dir.join("cue-store.json");
+        save(&store, &id(), &[(0, Some(12.5))]).unwrap();
+        let s = vec![(0.0, 30.0, "intro".to_string()), (30.0, 300.0, "drop".to_string())];
+        save_sections(&store, &id(), Some(&s)).unwrap();
+        let r = recall(&store, &id());
+        assert_eq!(r.sections, Some(s));
+        assert_eq!(r.cues.and_then(|c| c[0]), Some(Some(12.5)), "the cues stay");
+        // A cue edit keeps the sections; a reset forgets them.
+        save(&store, &id(), &[(1, Some(40.0))]).unwrap();
+        assert!(recall(&store, &id()).sections.is_some());
+        save_sections(&store, &id(), None).unwrap();
+        assert!(recall(&store, &id()).sections.is_none());
+        let _ = crate::io::remove_tree(&dir);
     }
 
     #[test]

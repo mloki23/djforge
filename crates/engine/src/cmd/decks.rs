@@ -828,6 +828,15 @@ fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPl
     };
     // Ours when it found a structure (more than one section), else mixforge's (when it has them).
     let sections = if own.len() > 1 || mixforge_sections.is_empty() { own } else { mixforge_sections };
+    // Sections the user edited for this track win over the analysis's.
+    let sections = match recalled.sections.as_ref() {
+        Some(s) => s
+            .iter()
+            .map(|(a, b, label)| soundcraft_mix::Section { start: a * sr, end: (b * sr).min(frames as f64), label: label.clone() })
+            .filter(|x| x.end > x.start)
+            .collect(),
+        None => sections,
+    };
     let track = Arc::new(DeckTrack {
         source: Arc::new(SourceAudio::new(buf)),
         grid,

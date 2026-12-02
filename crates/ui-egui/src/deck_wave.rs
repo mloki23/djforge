@@ -559,14 +559,25 @@ pub fn overview(
     p.vline(played, rect.y_range(), Stroke::new(1.5, Color32::WHITE));
 }
 
+/// What a click on the phrase chips asked for.
+#[derive(Debug, Default)]
+pub struct ChipClick {
+    /// The start (source samples) of a chip clicked.
+    pub clicked: Option<f64>,
+    /// The start of a chip right-clicked (its section's menu opens).
+    pub menu: Option<f64>,
+    /// The strip's response (for its menu).
+    pub response: Option<egui::Response>,
+}
+
 /// The track's phrases (of `bars` bars, counted from each section's start) as chips across
 /// `rect`, the overview's width, in their section's colour: a section's first chip named, the
 /// rest their length in bars; the one playing filled, those played dim. A chip's section shows
-/// on hover. Returns the start (samples) of a chip clicked. Nothing without sections or a grid.
-pub fn phrase_chips(ui: &egui::Ui, rect: Rect, id: egui::Id, track: &DeckTrack, position: f64, bars: u32) -> Option<f64> {
-    let g = track.grid.as_ref()?;
+/// on hover. Nothing without sections or a grid.
+pub fn phrase_chips(ui: &egui::Ui, rect: Rect, id: egui::Id, track: &DeckTrack, position: f64, bars: u32) -> ChipClick {
+    let Some(g) = track.grid.as_ref() else { return ChipClick::default() };
     if track.sections.is_empty() {
-        return None;
+        return ChipClick::default();
     }
     let t = Tokens::current();
     let frames = track.frames().max(1) as f64;
@@ -576,6 +587,7 @@ pub fn phrase_chips(ui: &egui::Ui, rect: Rect, id: egui::Id, track: &DeckTrack, 
     let p = ui.painter();
     let step = f64::from(bars.max(1)) * 4.0;
     let mut clicked = None;
+    let mut menu = None;
     let mut hovered = None;
     for x in &track.sections {
         let (b0, b1) = (g.beat_at(x.start).round(), g.beat_at(x.end).round());
@@ -602,6 +614,9 @@ pub fn phrase_chips(ui: &egui::Ui, rect: Rect, id: egui::Id, track: &DeckTrack, 
                 if resp.clicked() {
                     clicked = Some(s0);
                 }
+                if resp.secondary_clicked() {
+                    menu = Some(s0);
+                }
             }
             first = false;
             b = e;
@@ -609,10 +624,11 @@ pub fn phrase_chips(ui: &egui::Ui, rect: Rect, id: egui::Id, track: &DeckTrack, 
         }
     }
     p.rect_stroke(rect, 3.0, Stroke::new(1.0, t.border.gamma_multiply(0.5)), egui::StrokeKind::Inside);
-    if let Some(h) = hovered {
-        resp.on_hover_text(format!("{h}: click to go there"));
-    }
-    clicked
+    let resp = match hovered {
+        Some(h) => resp.on_hover_text(format!("{h}: click to go there (SHIFT: on the next phrase, Ctrl: pre-align). Right-click: edit the section")),
+        None => resp,
+    };
+    ChipClick { clicked, menu, response: Some(resp) }
 }
 
 #[cfg(test)]

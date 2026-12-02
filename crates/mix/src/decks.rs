@@ -260,7 +260,7 @@ impl BeatGrid {
 
 /// A track loaded on a deck: its audio (at the session's rate), beat grid and what is known of
 /// it. Shared between the host (which shows it) and the deck playing it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeckTrack {
     pub source: Arc<SourceAudio>,
     pub grid: Option<BeatGrid>,

@@ -167,6 +167,8 @@ pub struct DecksView {
     pub fx_hold: Option<FxHold>,
     /// Each deck's loop size (an index into `LOOP_SIZES`; `None`: 4 beats).
     loop_size: [Option<usize>; 2],
+    /// Where each deck's section menu was opened (source samples).
+    section_menu: [Option<f64>; 2],
     /// Each deck's phrase length (bars; 0: the default).
     phrase: [u32; 2],
     /// The sampler's pads were asked back from the bank (once the audio engine is up).
@@ -998,7 +1000,14 @@ fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64
             deck_wave::overview(ui.painter(), ov, cache, tr, &s, position, by_freq, tint);
         }
         let bars = app.decks_view.phrase_bars(d);
-        if let Some(at) = deck_wave::phrase_chips(ui, chips, Id::new(("decks_chips", d.id())), tr, position, bars) {
+        let hit = deck_wave::phrase_chips(ui, chips, Id::new(("decks_chips", d.id())), tr, position, bars);
+        if let (Some(at), Some(x)) = (hit.menu, app.decks_view.section_menu.get_mut(i)) {
+            *x = Some(at);
+        }
+        if let Some(resp) = &hit.response {
+            section_menu(app, resp, d, tr, sr, bars);
+        }
+        if let Some(at) = hit.clicked {
             if ui.input(|inp| inp.modifiers.ctrl) && s.playing {
                 pre_trigger(app, d, "align", json!({"to": at / sr}));
             } else if ui.input(|inp| inp.modifiers.shift) && s.playing {
@@ -1043,6 +1052,57 @@ fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64
     if let Some(p) = dropped(ui, r) {
         load(app, &p, Some(d), false);
     }
+}
+
+/// The phrase chips' right-click menu: the section there renamed, split at the chip, made longer
+/// or shorter by a phrase, deleted, or all reset to the analysis's (`deck.sections`).
+fn section_menu(app: &mut SoundApp, resp: &Response, d: DeckId, tr: &DeckTrack, sr: f64, bars: u32) {
+    let at = app.decks_view.section_menu.get(d.index()).copied().flatten();
+    resp.context_menu(|ui| {
+        let Some(at) = at else {
+            ui.label("Right-click a section");
+            return;
+        };
+        let title = deck_wave::section_holding(tr, at).map_or_else(|| "Section".to_string(), |x| deck_wave::section_name(&x.label));
+        ui.label(egui::RichText::new(title).strong());
+        let mut act: Option<Value> = None;
+        ui.menu_button("Rename", |ui| {
+            for l in soundcraft_engine::cmd::SECTION_LABELS {
+                if ui.button(deck_wave::section_name(l)).clicked() {
+                    act = Some(json!({"action": "rename", "label": l}));
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("Split Here").on_hover_text("Two sections from this phrase on, both named alike (rename one)").clicked() {
+            act = Some(json!({"action": "split"}));
+        }
+        if ui.button(format!("Extend by {bars} Bars")).clicked() {
+            act = Some(json!({"action": "extend", "bars": bars}));
+        }
+        if ui.button(format!("Shorten by {bars} Bars")).clicked() {
+            act = Some(json!({"action": "shorten", "bars": bars}));
+        }
+        if ui.button("Delete Section").on_hover_text("The section before takes it over").clicked() {
+            act = Some(json!({"action": "delete"}));
+        }
+        ui.separator();
+        if ui.button("Reset All Sections").on_hover_text("Back to the analysis's sections (when the track loads again)").clicked() {
+            act = Some(json!({"action": "reset"}));
+        }
+        if let Some(mut p) = act {
+            p["deck"] = json!(d.id());
+            p["at"] = json!(at / sr);
+            match app.run("deck.sections", p) {
+                Ok(v) if v.get("reload").is_some() => {
+                    app.ui.status = format!("Deck {}: the analysis's sections come back when the track loads again", name(d))
+                }
+                Ok(_) => app.ui.status = format!("Deck {}: sections edited (kept for the track)", name(d)),
+                Err(e) => app.ui.status = e,
+            }
+            ui.close();
+        }
+    });
 }
 
 /// A Camelot key's colour, round the wheel by its number: minor (A) deeper, major (B) lighter.

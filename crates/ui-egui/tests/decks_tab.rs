@@ -764,3 +764,29 @@ fn shift_pre_triggers_on_the_next_phrase_and_phrase_keys_act_on_phrases() {
     });
     let _ = st;
 }
+
+/// Sections edited from the deck: renamed and split, then the section cues follow them.
+#[test]
+fn sections_are_edited_on_the_deck() {
+    let dir = Scratch::new("sections");
+    let mut h = harness(&dir.0, 40.0);
+    wait_row(&mut h, "Alpha");
+    double_click(&mut h, "Track Alpha");
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    // mixforge's fixture sections: intro 0–16 s, drop 16–32 s, outro after (120 bpm: 8 bars each).
+    let v = h.state_mut().run("deck.sections", json!({"deck": "a", "action": "rename", "at": 20.0, "label": "buildup"})).unwrap();
+    assert_eq!(v["sections"][1]["label"], "buildup", "{v}");
+    let v = h.state_mut().run("deck.sections", json!({"deck": "a", "action": "split", "at": 8.0})).unwrap();
+    let labels: Vec<&str> = v["sections"].as_array().unwrap().iter().map(|x| x["label"].as_str().unwrap()).collect();
+    assert_eq!(labels, ["intro", "intro", "buildup", "outro"], "{v}");
+    let v = h.state_mut().run("deck.sections", json!({"deck": "a", "action": "rename", "at": 9.0, "label": "drop"})).unwrap();
+    assert!((v["sections"][1]["start"].as_f64().unwrap() - 8.0).abs() < 0.01, "{v}");
+    // decks.state shows them, and the section cues land on them.
+    steps(&mut h, 2);
+    let st = state(&mut h);
+    assert_eq!(st["decks"][0]["track"]["sections"][1]["label"], "drop", "{st}");
+    let v = h.state_mut().run("deck.section_cues", json!({"deck": "a", "replace": true})).unwrap();
+    assert_eq!(v["set"].as_array().map(Vec::len), Some(4), "{v}");
+    let err = h.state_mut().run("deck.sections", json!({"deck": "a", "action": "rename", "label": "chorus"})).unwrap_err();
+    assert!(err.contains("label"), "{err}");
+}

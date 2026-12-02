@@ -15,6 +15,8 @@ mod clip_list;
 mod clip_more;
 mod deck_cues;
 pub(crate) mod deck_phrase;
+pub(crate) mod deck_sections;
+pub use deck_sections::LABELS as SECTION_LABELS;
 pub mod deck_record;
 pub mod deck_sampler;
 pub(crate) mod decks;
@@ -186,6 +188,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(prod::specs());
         v.extend(decks::specs());
         v.extend(deck_phrase::specs());
+        v.extend(deck_sections::specs());
         v.extend(deck_sampler::specs());
         v.extend(deck_record::specs());
         v.extend(live_build::specs());
