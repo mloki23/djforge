@@ -790,3 +790,36 @@ fn sections_are_edited_on_the_deck() {
     let err = h.state_mut().run("deck.sections", json!({"deck": "a", "action": "rename", "label": "chorus"})).unwrap_err();
     assert!(err.contains("label"), "{err}");
 }
+
+/// MAGIC CUES puts the electronic preset's cues on the track's sections (mixforge's computed
+/// cues give way, a cue of the user's own stays); with Apply on Load each track gets them.
+#[test]
+fn magic_cues_land_on_the_sections_and_on_load() {
+    let dir = Scratch::new("magic");
+    let mut h = harness(&dir.0, 40.0);
+    wait_row(&mut h, "Alpha");
+    double_click(&mut h, "Track Alpha");
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    // A cue of the user's own on pad H.
+    h.state_mut().run("deck.seek", json!({"deck": "a", "at": 5.0})).unwrap();
+    steps(&mut h, 4);
+    h.state_mut().run("deck.hotcue", json!({"deck": "a", "n": 8, "action": "set"})).unwrap();
+    until(&mut h, "H set", |s| s["decks"][0]["hot_cues"][7].is_number());
+    click(&mut h, "Deck A Magic Cues");
+    // The fixture's sections: intro 0, drop 16, outro 32 (seconds).
+    let st = until(&mut h, "magic cues", |s| s["decks"][0]["hot_cues"][2] == json!(32.0));
+    assert_eq!(st["decks"][0]["hot_cues"][0], json!(0.0), "{st}");
+    assert_eq!(st["decks"][0]["hot_cues"][1], json!(16.0), "{st}");
+    assert!(st["decks"][0]["hot_cues"][3].is_null(), "pads left over are cleared: {st}");
+    assert!((st["decks"][0]["hot_cues"][7].as_f64().unwrap() - 5.0).abs() < 0.6, "the user's own stays: {st}");
+    // Apply on load: Beta gets them as it loads.
+    h.state_mut().ui.magic_cues_on_load = Some("electronic".into());
+    h.get_by_label("Track Beta").click();
+    steps(&mut h, 2);
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "beta" && s["decks"][1]["loading"] == false);
+    // (mixforge's computed cues fill two pads; the preset's intro, drop and outro three, on
+    // Beta's own bars at 126 bpm.)
+    let st = until(&mut h, "magic on load", |s| s["decks"][1]["hot_cues"][2].as_f64().is_some_and(|x| (x - 32.4).abs() < 0.1));
+    assert!(st["decks"][1]["hot_cues"][1].as_f64().is_some_and(|x| (x - 15.24).abs() < 0.1), "{st}");
+}

@@ -169,6 +169,8 @@ pub struct DecksView {
     loop_size: [Option<usize>; 2],
     /// Where each deck's section menu was opened (source samples).
     section_menu: [Option<f64>; 2],
+    /// The load each deck's magic cues were last put on (on load).
+    magic_done: [u64; 2],
     /// Each deck's phrase length (bars; 0: the default).
     phrase: [u32; 2],
     /// The sampler's pads were asked back from the bank (once the audio engine is up).
@@ -525,6 +527,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         steady_tempo(&states[1].0, free[1], bpm(1), &states[0].0, free[0], bpm(0)),
     ];
     feed_meters(app, ui.input(|i| i.stable_dt).clamp(0.0, 0.25));
+    magic_on_load(app);
     let wave_h = (full.height() * 0.25).clamp(150.0, 260.0);
     // The phrase meter's height comes out of the mixer's, not the decks'.
     let mid_h = (full.height() * 0.41).clamp(360.0, 430.0) - (PHRASE_H - 94.0) + FX_H + PHRASE_H + 8.0;
@@ -1051,6 +1054,70 @@ fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64
     foot_keys(app, ui, foot1, foot2, d, &s, track.as_deref());
     if let Some(p) = dropped(ui, r) {
         load(app, &p, Some(d), false);
+    }
+}
+
+/// The magic cues preset the MAGIC key places (an id of `cmd::MAGIC_PRESETS`).
+fn magic_preset(app: &SoundApp) -> String {
+    app.ui.magic_cues_preset.clone().unwrap_or_else(|| "electronic".into())
+}
+
+/// MAGIC: puts the preset's cues on the pads (pads with the user's own cues are kept). Its
+/// right-click menu picks the preset, replaces every pad, and puts the cues on each track as it
+/// loads.
+fn magic_button(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) {
+    let t = Tokens::current();
+    let preset = magic_preset(app);
+    let pname = soundcraft_engine::cmd::MAGIC_PRESETS.iter().find(|(id, _)| *id == preset).map_or("Electronic", |x| x.1);
+    let on_load = app.ui.magic_cues_on_load.is_some();
+    let resp = button(ui, r, "MAGIC CUES", on_load, t.accent, &format!("Deck {} Magic Cues", name(d)), 10.0);
+    if resp.clicked() {
+        run(app, "deck.magic_cues", json!({"deck": d.id(), "preset": preset}));
+    }
+    let resp = resp.on_hover_text(format!(
+        "Magic cues ({pname}): hot cues on the track's intro, buildups, drops, breakdown and outro. Pads with your own cues are kept. Right-click: the preset, apply on load{}",
+        if on_load { " (on: each track gets them as it loads)" } else { "" }
+    ));
+    resp.context_menu(|ui| {
+        for (id, label) in soundcraft_engine::cmd::MAGIC_PRESETS {
+            if ui.radio(preset == *id, *label).clicked() {
+                app.ui.magic_cues_preset = Some((*id).to_string());
+                if app.ui.magic_cues_on_load.is_some() {
+                    app.ui.magic_cues_on_load = Some((*id).to_string());
+                }
+                ui.close();
+            }
+        }
+        ui.separator();
+        let mut auto = on_load;
+        if ui.checkbox(&mut auto, "Apply on Load").on_hover_text("Each track gets the preset's cues as it loads (your own cues are kept)").changed() {
+            app.ui.magic_cues_on_load = auto.then(|| magic_preset(app));
+            ui.close();
+        }
+        if ui.button("Replace All Pads").clicked() {
+            run(app, "deck.magic_cues", json!({"deck": d.id(), "preset": preset, "replace": true}));
+            ui.close();
+        }
+    });
+}
+
+/// With magic cues on load, a deck's track gets them once, when its load shows (its state then
+/// holds the track's own cues, which are kept).
+fn magic_on_load(app: &mut SoundApp) {
+    let Some(preset) = app.ui.magic_cues_on_load.clone() else { return };
+    for d in DeckId::ALL {
+        let i = d.index();
+        let (s, track) = deck(app, d);
+        let done = app.decks_view.magic_done.get(i).copied().unwrap_or(0);
+        if s.load == 0 || s.load == done || track.is_none() || app.engine.deck_loading_on(d) {
+            continue;
+        }
+        if let Some(x) = app.decks_view.magic_done.get_mut(i) {
+            *x = s.load;
+        }
+        if track.is_some_and(|t| !t.sections.is_empty()) {
+            let _ = app.run("deck.magic_cues", json!({"deck": d.id(), "preset": preset}));
+        }
     }
 }
 
@@ -1701,7 +1768,10 @@ fn pad_mode_row(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) -> PadView 
 fn pad_footer(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, view: PadView) {
     let t = Tokens::current();
     if view == PadView::HotCue {
-        section_buttons(app, ui, Rect::from_min_size(r.min, vec2(200.0_f32.min(r.width()), r.height())), d);
+        section_buttons(app, ui, Rect::from_min_size(r.min, vec2(148.0_f32.min(r.width()), r.height())), d);
+        if r.width() > 230.0 {
+            magic_button(app, ui, Rect::from_min_max(pos2(r.min.x + 154.0, r.min.y), pos2((r.min.x + 154.0 + 120.0).min(r.max.x), r.max.y)), d);
+        }
     }
     if view == PadView::Sampler {
         let vr = Rect::from_min_max(pos2(r.max.x - 120.0, r.min.y), r.max);
@@ -1848,8 +1918,8 @@ fn section_buttons(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) {
     let n = track.as_ref().map_or(0, |t| t.sections.len());
     let banks = n.div_ceil(HOT_CUES).max(1);
     let bank = app.decks_view.section_bank.get(i).copied().unwrap_or(0).min(banks - 1);
-    let star = Rect::from_min_size(r.min, vec2(120.0, r.height()));
-    let resp = button(ui, star, "SECTION CUES", false, t.accent, &format!("Deck {} Hot Cues on Sections", name(d)), 10.0);
+    let star = Rect::from_min_size(r.min, vec2(84.0, r.height()));
+    let resp = button(ui, star, "SECTIONS", false, t.accent, &format!("Deck {} Hot Cues on Sections", name(d)), 10.0);
     let apply = |app: &mut SoundApp, bank: usize, replace: bool| {
         run(app, "deck.section_cues", json!({"deck": d.id(), "bank": bank + 1, "replace": replace}));
     };

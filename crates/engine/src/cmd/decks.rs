@@ -361,28 +361,36 @@ fn section_cues(e: &mut Engine, p: &Value) -> Result<Value> {
     let snap = |at: f64| track.grid.as_ref().map_or(at, |g| g.pos_at(g.beat_at(at).round()));
     let sections: Vec<(f64, String)> =
         track.sections.iter().skip((bank - 1) * HOT_CUES).take(HOT_CUES).map(|x| (snap(x.start).max(0.0), x.label.clone())).collect();
+    let (set, kept) = place_cues(e, deck, &track, &sections, replace);
+    let _ = rate;
+    Ok(json!({"deck": deck.id(), "bank": bank, "banks": banks, "set": set, "kept": kept}))
+}
+
+/// Puts `cues` (source samples, name) onto the deck's pads in order, past the pads holding a cue
+/// of the user's own unless `replace`; pads left over are cleared, so the set reads as a whole.
+/// A pad is the user's when its cue is none djforge would place: not mixforge's for its slot,
+/// not on a section's start, and none of the magic cues' places. Returns (set, kept slots).
+pub(crate) fn place_cues(e: &mut Engine, deck: DeckId, track: &DeckTrack, cues: &[(f64, String)], replace: bool) -> (Vec<Value>, Vec<usize>) {
+    let rate = e.session().sample_rate.as_f64().max(1.0);
     let st = e.deck_status.decks.get(deck.index()).copied().unwrap_or_default();
-    // A pad is the user's when it holds a cue other than mixforge's for its slot and not on a
-    // section's start (where this command puts them).
-    let on_section = |h: f64| track.sections.iter().any(|x| (snap(x.start) - h).abs() < 1.0);
+    let ours: Vec<f64> = super::magic_cues::all_places(track);
     let own = |slot: usize| match st.hot.get(slot).copied().flatten() {
-        Some(h) => !track.cues.get(slot).copied().flatten().is_some_and(|c| (c - h).abs() < 1.0) && !on_section(h),
+        Some(h) => !track.cues.get(slot).copied().flatten().is_some_and(|c| (c - h).abs() < 1.0) && !ours.iter().any(|x| (x - h).abs() < 1.0),
         None => false,
     };
     let free: Vec<usize> = (0..HOT_CUES).filter(|s| replace || !own(*s)).collect();
     let mut set = Vec::new();
-    for (slot, (at, label)) in free.iter().zip(sections.iter()) {
+    for (slot, (at, label)) in free.iter().zip(cues.iter()) {
         let seq = note_hotcue_edit(e, deck, *slot);
         e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::HotCueAt { deck, n: *slot, at: *at, seq })));
         set.push(json!({"slot": slot + 1, "section": label, "seconds": at / rate}));
     }
-    // Pads left over (fewer sections than free pads) are cleared, so the bank reads as a whole.
-    for slot in free.iter().skip(sections.len()) {
+    for slot in free.iter().skip(cues.len()) {
         let seq = note_hotcue_edit(e, deck, *slot);
         e.transport_requests.push(TransportRequest::Deck(DeckRequest(DeckCmd::HotCue { deck, n: *slot, action: HotCueAction::Clear, seq })));
     }
     let kept: Vec<usize> = (0..HOT_CUES).filter(|s| !free.contains(s)).map(|s| s + 1).collect();
-    Ok(json!({"deck": deck.id(), "bank": bank, "banks": banks, "set": set, "kept": kept}))
+    (set, kept)
 }
 
 /// A hot cue set or cleared: its number, sent with it. It is kept for the track once the deck

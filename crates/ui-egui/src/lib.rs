@@ -225,6 +225,10 @@ pub struct UiState {
     /// Colour waveforms by frequency (`ui.waveform_bands`); `None` follows the palette: on in
     /// djforge Dark, off in Light and SoundCraft Classic ([`theme::Palette::colours_waveforms`]).
     pub waveform_bands: Option<bool>,
+    /// The magic cues preset put on each track as it loads on a deck (`None`: off).
+    pub magic_cues_on_load: Option<String>,
+    /// The magic cues preset the decks' MAGIC key places.
+    pub magic_cues_preset: Option<String>,
     /// Tint the DJ decks' clips with their deck's colour (`ui.deck_colours`); `None` follows the
     /// palette: on in djforge Dark only ([`theme::Palette::tints_decks`]).
     pub deck_colours: Option<bool>,
@@ -326,6 +330,8 @@ impl Default for UiState {
             midi_layouts_off: Vec::new(),
             layout_headphone_level: Vec::new(),
             waveform_bands: None,
+            magic_cues_on_load: None,
+            magic_cues_preset: None,
             deck_colours: None,
             agents: false,
             agents_play_decks: false,
