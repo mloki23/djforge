@@ -19,7 +19,7 @@ use soundcraft_mix::DeckId;
 /// Rows a page holds.
 pub const PAGE: usize = 100;
 /// A row's height.
-const ROW_H: f32 = 20.0;
+const ROW_H: f32 = 28.0;
 /// Seconds the search text must stand still before it is asked.
 const DEBOUNCE_S: f64 = 0.15;
 
@@ -532,7 +532,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 /// Title, then the tempo and key a trance DJ reads first, then the rest. Kept in
 /// `draw_row`'s order.
 fn columns(w: f32) -> Vec<(&'static str, Option<&'static str>, f32, f32)> {
-    let fixed = 22.0 + 60.0 + 64.0 + 54.0 + 60.0;
+    let fixed = 22.0 + 60.0 + 76.0 + 54.0 + 60.0;
     let flex = (w - fixed).max(120.0);
     let (tw, aw) = ((flex * 0.55).min(520.0), flex - (flex * 0.55).min(520.0));
     let mut x = 0.0;
@@ -541,7 +541,7 @@ fn columns(w: f32) -> Vec<(&'static str, Option<&'static str>, f32, f32)> {
         ("", None, 22.0),
         ("Title", Some("title"), tw),
         ("BPM", Some("bpm"), 60.0),
-        ("Key", Some("key"), 64.0),
+        ("Key", Some("key"), 76.0),
         ("Artist", Some("artist"), aw),
         ("Energy", Some("energy"), 54.0),
         ("Length", Some("length"), 60.0),
@@ -557,7 +557,7 @@ fn draw_row(ui: &Ui, r: Rect, row: &Row, cols: &[(&'static str, Option<&'static 
     let p = ui.painter();
     let cell = |i: usize| cols.get(i).map(|c| (r.min.x + c.2, c.3)).unwrap_or((r.min.x, 0.0));
     let y = r.center().y;
-    let font = regular(12.0);
+    let font = regular(13.5);
     if let Some((c, tip)) = row.status() {
         let (x, _) = cell(0);
         let dot = pos2(x + 11.0, y);
@@ -580,7 +580,17 @@ fn draw_row(ui: &Ui, r: Rect, row: &Row, cols: &[(&'static str, Option<&'static 
         (Some(k), None) => k.clone(),
         _ => "–".into(),
     };
-    text(3, &key, dim);
+    // The key in its colour (round the Camelot wheel), as on the decks.
+    match row.key.as_deref().and_then(crate::decks_view::key_colour) {
+        Some(kc) if !row.missing => {
+            let (x, w) = cell(3);
+            let g = p.layout_no_wrap(key.clone(), bold(12.5), kc);
+            let chip = Rect::from_min_size(pos2(x + 2.0, y - g.size().y / 2.0 - 2.0), vec2((g.size().x + 10.0).min(w - 4.0), g.size().y + 4.0));
+            p.rect_filled(chip, 4.0, kc.gamma_multiply(0.16));
+            p.galley(pos2(chip.min.x + 5.0, chip.min.y + 2.0), g, kc);
+        }
+        _ => text(3, &key, dim),
+    }
     text(4, &row.artist, t.text_dim);
     text(5, &row.energy.map_or_else(|| "–".into(), |e| format!("{e:.0}")), dim);
     text(6, &row.length_s.map_or_else(|| "–".into(), clock), dim);

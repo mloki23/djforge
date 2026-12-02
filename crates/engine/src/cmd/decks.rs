@@ -95,7 +95,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hot Cues on Sections",
             [],
             None,
-            "{deck: a|b, bank?: 1.. (the sections 8 at a time: 1 the first 8), replace?: bool (default false)} — puts hot cues on the track's sections (mixforge's: intro, groove, build, drop…), each on its section's first beat, in order onto the pads; a pad holding a hot cue the user set is kept unless `replace` (mixforge's computed cues, and cues on a section's start, are replaced). Pads left over are cleared; a track without sections changes nothing (`banks`: 0). They are kept for the track as hot cues set by hand are. Returns {deck, bank, banks, set: [{slot, section, seconds}], kept: [slots]}",
+            "{deck: a|b, bank?: 1.. (the sections 8 at a time: 1 the first 8), replace?: bool (default false)} — puts hot cues on the track's sections (djforge's phrase analysis on load, else mixforge's: intro, groove, break, build, drop, outro), each on its section's first beat, in order onto the pads; a pad holding a hot cue the user set is kept unless `replace` (mixforge's computed cues, and cues on a section's start, are replaced). Pads left over are cleared; a track without sections changes nothing (`banks`: 0). They are kept for the track as hot cues set by hand are. Returns {deck, bank, banks, set: [{slot, section, seconds}], kept: [slots]}",
             always,
             section_cues
         ),
@@ -345,7 +345,7 @@ fn section_cues(e: &mut Engine, p: &Value) -> Result<Value> {
     let Some(track) = e.deck_tracks.get(deck.index()).cloned().flatten() else { return Err(bad(CMD, "the deck is empty")) };
     if track.sections.is_empty() {
         // Nothing to put on the pads: said, and nothing changes.
-        e.messages.push("This track has no sections: mixforge's analysis gives them".into());
+        e.messages.push("This track has no sections: they need its beat grid analysed (not from the BPM tag)".into());
         return Ok(json!({"deck": deck.id(), "bank": 1, "banks": 0, "set": [], "kept": [], "sections": 0}));
     }
     let banks = track.sections.len().div_ceil(HOT_CUES);
@@ -800,6 +800,34 @@ fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPl
         (None, None, Some(en)) => (Some(en), Some("tag")),
         (None, None, None) => (None, None),
     };
+    // mixforge's sections, moved by the MP3's priming as its grid and cues are; none without its grid.
+    let mixforge_sections: Vec<soundcraft_mix::Section> = if grid_from == Some("library") || grid_from == Some("mixforge") {
+        sections
+            .into_iter()
+            .map(|(a, b, label)| soundcraft_mix::Section {
+                start: ((a - priming) * sr).max(0.0),
+                end: ((b - priming) * sr).min(frames as f64),
+                label,
+            })
+            .filter(|s| s.end > s.start)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // djforge's own phrase analysis on an analysed grid (not the BPM tag's guess at it): the DJ's
+    // labels (intro, groove, break, build, drop, outro) on every track; else mixforge's.
+    let own: Vec<soundcraft_mix::Section> = match grid.as_ref() {
+        Some(g) if grid_from.is_some_and(|f| f != "tag") => {
+            let chans: Vec<&[f32]> = buf.channels.iter().map(Vec::as_slice).collect();
+            soundcraft_dsp::structure::sections(&chans, sr, g.first(), 4.0 * g.period_at(g.first()))
+                .into_iter()
+                .map(|x| soundcraft_mix::Section { start: x.start, end: x.end, label: x.label.to_string() })
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    // Ours when it found a structure (more than one section), else mixforge's (when it has them).
+    let sections = if own.len() > 1 || mixforge_sections.is_empty() { own } else { mixforge_sections };
     let track = Arc::new(DeckTrack {
         source: Arc::new(SourceAudio::new(buf)),
         grid,
@@ -810,21 +838,7 @@ fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPl
         artist: tags.artist.clone().unwrap_or_default(),
         path: path.to_string(),
         grid_from,
-        // mixforge's sections, moved by the MP3's priming as its grid and cues are; none
-        // without its grid.
-        sections: if grid_from == Some("library") || grid_from == Some("mixforge") {
-            sections
-                .into_iter()
-                .map(|(a, b, label)| soundcraft_mix::Section {
-                    start: ((a - priming) * sr).max(0.0),
-                    end: ((b - priming) * sr).min(frames as f64),
-                    label,
-                })
-                .filter(|s| s.end > s.start)
-                .collect()
-        } else {
-            Vec::new()
-        },
+        sections,
     });
     let prepared = Box::new(PreparedDeck::new(Arc::clone(&track), rate as f32));
     Ok(Loaded {

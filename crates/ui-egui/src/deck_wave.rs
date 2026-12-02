@@ -177,7 +177,7 @@ pub fn next_mark(track: &DeckTrack, s: &DeckState, position: f64) -> Option<(Str
 /// Phrase lengths offered (bars).
 pub const PHRASE_BARS: [u32; 4] = [4, 8, 16, 32];
 /// The phrase length to start with (bars).
-pub const DEFAULT_PHRASE_BARS: u32 = 16;
+pub const DEFAULT_PHRASE_BARS: u32 = 8;
 
 /// Where a deck stands in its phrase.
 #[derive(Debug, Clone, PartialEq)]
@@ -320,13 +320,14 @@ pub fn scrolling(painter: &Painter, rect: Rect, cache: &mut ColumnCache, w: &Scr
             continue;
         }
         let c = section_colour(&x.label);
-        p.rect_filled(Rect::from_x_y_ranges(x0.max(rect.min.x)..=x1.min(rect.max.x), rect.max.y - 4.0..=rect.max.y), 0.0, c.gamma_multiply(0.85));
-        if x0 >= rect.min.x - 1.0 {
-            p.vline(x0, rect.max.y - 16.0..=rect.max.y, Stroke::new(1.0, c));
-            // Its name in a chip at the top, where it starts.
-            let name = p.layout_no_wrap(section_name(&x.label), crate::theme::bold(9.5), Color32::WHITE);
-            let chip = Rect::from_min_size(pos2(x0 + 16.0, rect.min.y + 1.0), name.size() + vec2(8.0, 2.0));
-            p.rect_filled(chip, 2.0, c.gamma_multiply(0.75));
+        if x0 >= rect.min.x - 80.0 {
+            // Where it starts: "1 Break", its first bar and its name in a chip at the top.
+            p.vline(x0, rect.y_range(), Stroke::new(1.5, c));
+            let num = p.layout_no_wrap("1".into(), crate::theme::mono(11.0), Color32::WHITE);
+            let name = p.layout_no_wrap(section_name(&x.label), crate::theme::bold(11.0), Color32::WHITE);
+            let chip = Rect::from_min_size(pos2(x0 + num.size().x + 7.0, rect.min.y + 2.0), name.size() + vec2(8.0, 2.0));
+            p.galley(pos2(x0 + 3.0, rect.min.y + 3.0), num, Color32::WHITE);
+            p.rect_filled(chip, 3.0, c.gamma_multiply(0.8));
             p.galley(chip.min + vec2(4.0, 1.0), name, Color32::WHITE);
         }
     }
@@ -390,10 +391,12 @@ pub fn scrolling(painter: &Painter, rect: Rect, cache: &mut ColumnCache, w: &Scr
             p.vline(x, rect.min.y..=rect.min.y + rect.height() * reach, stroke);
             if !bar {
                 p.vline(x, rect.max.y - rect.height() * reach..=rect.max.y, stroke);
-            } else if let Some((n, _)) = phrase_bar_at(w.track, b, w.phrase_bars) {
+            } else if let Some((n, _)) =
+                phrase_bar_at(w.track, b, w.phrase_bars).filter(|_| section_at(w.track, g.pos_at(b), g.period_at(g.pos_at(b)) / 2.0).is_none())
+            {
                 // The bar within its phrase; the phrase's first bar bright.
                 let c = if n == 1 { Color32::WHITE } else { Color32::from_white_alpha(150) };
-                p.text(pos2(x + 3.0, rect.min.y + 1.0), Align2::LEFT_TOP, n.to_string(), crate::theme::mono(10.0), c);
+                p.text(pos2(x + 3.0, rect.min.y + 3.0), Align2::LEFT_TOP, n.to_string(), crate::theme::mono(11.0), c);
             }
             b += 1.0;
             drawn += 1;
@@ -550,25 +553,60 @@ pub fn overview(
     p.vline(played, rect.y_range(), Stroke::new(1.5, Color32::WHITE));
 }
 
-/// The track's sections as a bar of their colours across `rect` (the overview's width), the
-/// played part dimmed; a section's name shows on hover. Nothing without sections.
-pub fn phrase_bar(ui: &egui::Ui, rect: Rect, track: &DeckTrack, position: f64) {
+/// The track's phrases (of `bars` bars, counted from each section's start) as chips across
+/// `rect`, the overview's width, in their section's colour: a section's first chip named, the
+/// rest their length in bars; the one playing filled, those played dim. A chip's section shows
+/// on hover. Returns the start (samples) of a chip clicked. Nothing without sections or a grid.
+pub fn phrase_chips(ui: &egui::Ui, rect: Rect, id: egui::Id, track: &DeckTrack, position: f64, bars: u32) -> Option<f64> {
+    let g = track.grid.as_ref()?;
+    if track.sections.is_empty() {
+        return None;
+    }
+    let t = Tokens::current();
     let frames = track.frames().max(1) as f64;
     let x_at = |pos: f64| rect.min.x + (pos / frames).clamp(0.0, 1.0) as f32 * rect.width();
+    let resp = ui.interact(rect, id, egui::Sense::click());
+    let pointer = resp.hover_pos();
     let p = ui.painter();
-    if track.sections.is_empty() {
-        return;
-    }
-    let hover = ui.input(|i| i.pointer.hover_pos()).filter(|h| rect.expand2(vec2(0.0, 3.0)).contains(*h));
+    let step = f64::from(bars.max(1)) * 4.0;
+    let mut clicked = None;
+    let mut hovered = None;
     for x in &track.sections {
-        let r = Rect::from_x_y_ranges(x_at(x.start)..=(x_at(x.end) - 1.0).max(x_at(x.start) + 1.0), rect.y_range());
+        let (b0, b1) = (g.beat_at(x.start).round(), g.beat_at(x.end).round());
         let c = section_colour(&x.label);
-        p.rect_filled(r, 1.0, if x.end <= position { c.gamma_multiply(0.45) } else { c });
-        if hover.is_some_and(|h| r.x_range().contains(h.x)) {
-            egui::Tooltip::always_open(ui.ctx().clone(), ui.layer_id(), ui.id().with(("phrase", x.start.to_bits())), egui::PopupAnchor::Pointer)
-                .show(|ui| ui.label(section_name(&x.label)));
+        let mut b = b0;
+        let mut first = true;
+        let mut chips = 0;
+        while b < b1 - 0.5 && chips < 4096 {
+            let e = (b + step).min(b1);
+            let (s0, s1) = (g.pos_at(b).max(x.start), g.pos_at(e).min(x.end));
+            let r = Rect::from_x_y_ranges(x_at(s0) + 1.0..=(x_at(s1) - 1.0).max(x_at(s0) + 2.0), rect.y_range());
+            let now = s0 <= position && position < s1;
+            let played = s1 <= position;
+            let fill = if now { c } else { c.gamma_multiply(if played { 0.12 } else { 0.22 }) };
+            p.rect_filled(r, 3.0, fill);
+            let text = if first { section_name(&x.label) } else { format!("{:.0}", ((e - b) / 4.0).round()) };
+            let ink = if now { Color32::BLACK } else { c.gamma_multiply(if played { 0.5 } else { 1.0 }) };
+            let galley = p.layout_no_wrap(text, if first { crate::theme::bold(10.5) } else { crate::theme::mono(10.0) }, ink);
+            if galley.size().x + 6.0 <= r.width() {
+                p.galley(pos2(r.min.x + 4.0, r.center().y - galley.size().y / 2.0), galley, ink);
+            }
+            if pointer.is_some_and(|h| r.contains(h)) {
+                hovered = Some(section_name(&x.label));
+                if resp.clicked() {
+                    clicked = Some(s0);
+                }
+            }
+            first = false;
+            b = e;
+            chips += 1;
         }
     }
+    p.rect_stroke(rect, 3.0, Stroke::new(1.0, t.border.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+    if let Some(h) = hovered {
+        resp.on_hover_text(format!("{h}: click to go there"));
+    }
+    clicked
 }
 
 #[cfg(test)]

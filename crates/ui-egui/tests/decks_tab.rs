@@ -575,40 +575,43 @@ fn decks_tab_visuals() {
     let Some(dir) = std::env::var_os("DJFORGE_DECKS_SHOT").map(PathBuf::from) else { return };
     std::fs::create_dir_all(&dir).unwrap();
     let track = sectioned;
-    let a = track(128.0, &[("intro", 0.0), ("groove", 16.0), ("buildup", 32.0), ("drop", 40.0), ("break", 56.0), ("outro", 72.0)], "Can Stop");
-    let b = track(128.0, &[("intro", 0.0), ("groove", 8.0), ("drop", 24.0), ("buildup", 40.0), ("drop", 48.0), ("outro", 64.0)], "Lost Sea");
-    let e = Engine::default();
-    let player = soundcraft_playback::Player::silent(e.session_arc());
-    let app = SoundApp::new(e, Some(player), Services::default());
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).wgpu().build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
-    h.input_mut().max_texture_side = Some(8192);
-    steps(&mut h, 3);
-    h.state_mut().run("window.decks", json!({})).unwrap();
-    for (i, t) in [a, b].into_iter().enumerate() {
-        let d = if i == 0 { soundcraft_mix::DeckId::A } else { soundcraft_mix::DeckId::B };
-        h.state_mut().engine.deck_tracks[i] = Some(std::sync::Arc::clone(&t));
-        h.state_mut().engine.deck_loads.push((d, Box::new(soundcraft_mix::PreparedDeck::new(t, 48_000.0))));
+    let a = || track(128.0, &[("intro", 0.0), ("groove", 16.0), ("buildup", 32.0), ("drop", 40.0), ("break", 56.0), ("outro", 72.0)], "Can Stop");
+    let b = || track(128.0, &[("intro", 0.0), ("groove", 8.0), ("drop", 24.0), ("buildup", 40.0), ("drop", 48.0), ("outro", 64.0)], "Lost Sea");
+    // The tests' window, and a wide one as on a laptop's full screen.
+    for (size, file) in [(vec2(1600.0, 1000.0), "decks-structure.png"), (vec2(1990.0, 1050.0), "decks-structure-wide.png")] {
+        let e = Engine::default();
+        let player = soundcraft_playback::Player::silent(e.session_arc());
+        let app = SoundApp::new(e, Some(player), Services::default());
+        let mut h = Harness::builder().with_size(size).wgpu().build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.input_mut().max_texture_side = Some(8192);
+        steps(&mut h, 3);
+        h.state_mut().run("window.decks", json!({})).unwrap();
+        for (i, t) in [a(), b()].into_iter().enumerate() {
+            let d = if i == 0 { soundcraft_mix::DeckId::A } else { soundcraft_mix::DeckId::B };
+            h.state_mut().engine.deck_tracks[i] = Some(std::sync::Arc::clone(&t));
+            h.state_mut().engine.deck_loads.push((d, Box::new(soundcraft_mix::PreparedDeck::new(t, 48_000.0))));
+        }
+        steps(&mut h, 5);
+        // Into each track, then play.
+        h.state_mut().run("deck.seek", json!({"deck": "a", "at": 4.0 * 4.0 * 39.0 * 60.0 / 128.0 / 4.0})).unwrap();
+        h.state_mut().run("deck.seek", json!({"deck": "b", "at": 4.0 * 23.0 * 60.0 / 128.0})).unwrap();
+        h.state_mut().run("deck.play", json!({"deck": "a"})).unwrap();
+        h.state_mut().run("deck.play", json!({"deck": "b"})).unwrap();
+        for _ in 0..120 {
+            step(&mut h);
+        }
+        click(&mut h, "Deck A Hot Cues on Sections");
+        click(&mut h, "Deck B pads: FX");
+        steps(&mut h, 20);
+        h.render().unwrap().save(dir.join(file)).unwrap();
     }
-    steps(&mut h, 5);
-    // Into each track, then play.
-    h.state_mut().run("deck.seek", json!({"deck": "a", "at": 4.0 * 4.0 * 39.0 * 60.0 / 128.0 / 4.0})).unwrap();
-    h.state_mut().run("deck.seek", json!({"deck": "b", "at": 4.0 * 23.0 * 60.0 / 128.0})).unwrap();
-    h.state_mut().run("deck.play", json!({"deck": "a"})).unwrap();
-    h.state_mut().run("deck.play", json!({"deck": "b"})).unwrap();
-    for _ in 0..120 {
-        step(&mut h);
-    }
-    click(&mut h, "Deck A Hot Cues on Sections");
-    click(&mut h, "Deck B pads: FX");
-    steps(&mut h, 20);
-    h.render().unwrap().save(dir.join("decks-structure.png")).unwrap();
 }
 
 #[test]

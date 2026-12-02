@@ -2,16 +2,17 @@
 //!
 //! - **Top:** each deck's big scrolling waveform ([`crate::deck_wave`]), Deck A above Deck B,
 //!   centred on a fixed playhead, at one time scale for both (zoom +/−), so synced beats line up.
-//! - **Middle:** the deck panels (track, BPM, key, times, overview, transport, sync, pitch fader,
-//!   hot cue pads, loops, beat jump, jog and Load) either side of the mixer (trim, EQ with kills,
-//!   filter, channel faders, crossfader, master, meters), with the Beat FX section atop the mixer
-//!   (effect ◀ ▶, BEAT ◀ ▶, CH A / B / M, LEVEL/DEPTH and FX ON, lit while on and pulsing while a
-//!   tail rings with FX off).
-//! - **Pads:** each deck's eight pads play its hot cues or, switched to SAMPLER, its half of the
-//!   sampler (Deck A slots 1–8, Deck B 9–16; `sampler.*`): click plays a pad (on the press),
-//!   Shift+click stops it, a library track dropped on one loads it, and its right-click menu
-//!   sets one-shot or loop, the loop's length, and clears it. The sampler's volume sits by the
-//!   switch.
+//! - **Middle:** the deck panels either side of the mixer (trim, EQ with kills, filter, channel
+//!   faders, crossfader, master, meters), laid out as djay Pro's: a header (the deck's letter,
+//!   title, artist and tempo, the time left large with the time played and the bar counter, the
+//!   key large in its Camelot colour), the overview with the track's phrases as chips under it
+//!   (click one to go there), then the outer column (SYNC, the tempo, pitch, MT, the pitch
+//!   fader), eight square pads in two rows of four, and the platter by the mixer (the track's
+//!   sections round its rim, the tempo, the section playing and the bars to the next); along the
+//!   foot Play, CUE, the loop ‹ size ›, the phrase jump ◀◀ ▶▶ and LOAD, then loop IN, OUT,
+//!   RELOOP and the beat jump. The phrase panel and the Beat FX section sit atop the mixer.
+//!   Sections come from djforge's own phrase analysis when a track loads
+//!   ([`soundcraft_dsp::structure`]), else from mixforge's.
 //! - **Bottom:** the library browser ([`crate::library_browser`]).
 //!
 //! Everything acts through the `deck.*` commands, so a click does what an agent or a MIDI
@@ -58,14 +59,12 @@ const DEFAULT_ZOOM: usize = 3;
 /// The height of a deck's loop and jump rows (the pitch range key lines up with the last).
 const KEY_ROW: f32 = 30.0;
 /// The height of the pads' mode switch (HOT CUE / SAMPLER).
-const PAD_TABS: f32 = 18.0;
+const PAD_TABS: f32 = 24.0;
 /// Loop lengths a sampler pad's menu offers (beats).
 const SAMPLE_BEATS: [f64; 7] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
 /// Beat jump sizes.
 const JUMPS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 const DEFAULT_JUMP: usize = 2;
-/// Beat loop lengths with buttons of their own (1/4 and 1/2 are in a menu).
-const LOOPS: [f64; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 /// A jog disc drag: this many points are a beat of search, and this many points a second a full
 /// nudge.
 const JOG_PX: f32 = 40.0;
@@ -165,6 +164,8 @@ pub struct DecksView {
     section_bank: [usize; 2],
     /// A FX pad held down.
     pub fx_hold: Option<FxHold>,
+    /// Each deck's loop size (an index into `LOOP_SIZES`; `None`: 4 beats).
+    loop_size: [Option<usize>; 2],
     /// Each deck's phrase length (bars; 0: the default).
     phrase: [u32; 2],
     /// The sampler's pads were asked back from the bank (once the audio engine is up).
@@ -554,20 +555,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 
 /// The phrase panel atop the mixer, between the decks: a strip of both decks' bars around now
 /// (Deck A above, B below; each phrase's start a tall mark in its section's colour, so phrases
-/// that line up show it), and under it each deck's place in its phrase ("1/16"), its section
-/// and the bars to the next, with ‹ PHRASE › to set the phrase length.
+/// that line up show it), and under it each deck's ‹ PHRASE n › (the phrase length), the bars to
+/// its next section large with the section it is in ("-6  Break"), and its bar in the phrase.
 fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
     let t = Tokens::current();
-    ui.painter().rect_filled(r, 4.0, t.panel_bg);
+    ui.painter().rect_filled(r, 6.0, t.panel_bg);
     let inner = r.shrink2(vec2(8.0, 5.0));
-    let strip = Rect::from_min_size(inner.min, vec2(inner.width(), 26.0));
+    let strip = Rect::from_min_size(inner.min, vec2(inner.width(), 24.0));
     let sr = app.engine.session().sample_rate.as_f64().max(1.0);
     let states = [deck(app, DeckId::A), deck(app, DeckId::B)];
     // The window: 8 bars either side at the tempo heard (the master deck's, else A's).
     let bpm = states.iter().find(|(s, _)| s.master && s.bpm > 0.0).or_else(|| states.iter().find(|(s, _)| s.bpm > 0.0)).map_or(120.0, |(s, _)| s.bpm);
     let half_s = 8.0 * 4.0 * 60.0 / bpm.max(20.0);
     let p = ui.painter().with_clip_rect(strip.intersect(ui.clip_rect()));
-    p.rect_filled(strip, 2.0, deck_wave::WAVE_BG);
+    p.rect_filled(strip, 3.0, deck_wave::WAVE_BG);
     let cx = strip.center().x;
     for (k, (s, track)) in states.iter().enumerate() {
         let Some(tr) = track.as_deref() else { continue };
@@ -600,7 +601,8 @@ fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
         }
     }
     p.vline(cx, strip.y_range(), Stroke::new(1.5, Color32::WHITE));
-    // Each deck's place: Deck A on the left, B on the right.
+    // Each deck's place: ‹ PHRASE n ›, then the bars to its next section large and the section
+    // it is in, in its colour, with the bar of the phrase. Deck A on the left, B on the right.
     let below = Rect::from_min_max(pos2(inner.min.x, strip.max.y + 4.0), inner.max);
     for (k, (s, track)) in states.iter().enumerate() {
         let d = deck_of(k);
@@ -612,43 +614,40 @@ fn phrase_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, shown: [f64; 2]) {
         let bars = app.decks_view.phrase_bars(d);
         let pos = shown.get(k).copied().unwrap_or(s.position);
         let here = track.as_deref().and_then(|tr| deck_wave::phrase(tr, pos, bars));
-        let p = ui.painter();
-        let (count, section, colour, next) = match &here {
+        let (count, section, colour, of) = match &here {
             Some(ph) => (
-                format!("{}/{}", ph.bar, ph.bars),
-                ph.section.as_ref().map_or_else(String::new, |x| x.0.clone()),
+                ph.to_next.map_or_else(|| format!("-{}", ph.bars + 1 - ph.bar), |n| format!("-{n}")),
+                ph.section.as_ref().map_or_else(|| "Phrase".to_string(), |x| x.0.clone()),
                 ph.section.as_ref().map_or(tint(d), |x| x.1),
-                ph.to_next.map(|n| format!("{} in {n} bar{}", ph.next.as_deref().unwrap_or("Next"), if n == 1 { "" } else { "s" })),
+                format!("{}/{}", ph.bar, ph.bars),
             ),
-            None => ("–".into(), String::new(), t.text_dim, None),
+            None => ("–".into(), String::new(), t.text_dim, String::new()),
         };
-        let align = if k == 0 { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
-        let x = if k == 0 { half.min.x } else { half.max.x };
-        let num = p.text(pos2(x, half.min.y), align, &count, mono(22.0), t.text);
-        let side_x = if k == 0 { num.max.x + 8.0 } else { num.min.x - 8.0 };
-        let side = if k == 0 { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
-        p.text(pos2(side_x, half.min.y + 1.0), side, &section, bold(12.5), colour);
-        if let Some(n) = &next {
-            p.text(pos2(side_x, half.min.y + 16.0), side, n, regular(10.0), t.text_dim);
-        }
-        // ‹ PHRASE ›: the phrase length.
-        let row = Rect::from_min_size(pos2(half.min.x, half.max.y - 16.0), vec2(half.width(), 16.0));
-        let (lb, rb) = if k == 0 {
-            (Rect::from_min_size(row.min, vec2(18.0, 16.0)), Rect::from_min_size(pos2(row.min.x + 76.0, row.min.y), vec2(18.0, 16.0)))
-        } else {
-            (
-                Rect::from_min_size(pos2(row.max.x - 94.0, row.min.y), vec2(18.0, 16.0)),
-                Rect::from_min_size(pos2(row.max.x - 18.0, row.min.y), vec2(18.0, 16.0)),
-            )
-        };
-        ui.painter().text(pos2((lb.max.x + rb.min.x) / 2.0, row.center().y), Align2::CENTER_CENTER, format!("PHRASE {bars}"), bold(9.0), t.text_dim);
+        // ‹ PHRASE n ›: the phrase length.
+        let row = Rect::from_min_size(half.min, vec2(half.width(), 18.0));
+        let lb = Rect::from_min_size(pos2(row.center().x - 58.0, row.min.y), vec2(20.0, 18.0));
+        let rb = Rect::from_min_size(pos2(row.center().x + 38.0, row.min.y), vec2(20.0, 18.0));
+        ui.painter().text(row.center(), Align2::CENTER_CENTER, format!("PHRASE {bars}"), bold(10.0), t.text_dim);
         for (b, step, arrow) in [(lb, -1i32, "‹"), (rb, 1, "›")] {
             let resp =
-                button(ui, b, arrow, false, t.accent, &format!("Deck {} Phrase {}", name(d), if step < 0 { "Shorter" } else { "Longer" }), 12.0);
+                button(ui, b, arrow, false, t.accent, &format!("Deck {} Phrase {}", name(d), if step < 0 { "Shorter" } else { "Longer" }), 13.0);
             if resp.clicked() {
                 app.decks_view.step_phrase(d, step);
             }
         }
+        // The bars to go large, the section beside it: "-6  Break".
+        let p = ui.painter();
+        let cy = (row.max.y + half.max.y) / 2.0 + 1.0;
+        let num = p.layout_no_wrap(count, mono(24.0), t.text);
+        let sec = p.layout_no_wrap(section, bold(16.0), colour);
+        let w = num.size().x + 10.0 + sec.size().x;
+        let x0 = half.center().x - w / 2.0;
+        let (nw, nh) = (num.size().x, num.size().y);
+        p.galley(pos2(x0, cy - nh / 2.0), num, t.text);
+        let sh = sec.size().y;
+        p.galley(pos2(x0 + nw + 10.0, cy - sh / 2.0 + 1.0), sec, colour);
+        let corner = if k == 0 { pos2(half.min.x, cy) } else { pos2(half.max.x, cy) };
+        p.text(corner, if k == 0 { Align2::LEFT_CENTER } else { Align2::RIGHT_CENTER }, &of, mono(11.0), t.text_dim);
     }
 }
 
@@ -690,21 +689,6 @@ fn feed_meters(app: &mut SoundApp, dt: f32) {
             }
         }
     }
-}
-
-/// A small rounded label ending at `right` (its top at `right.y`): filled in `c` when `filled`,
-/// else outlined. Returns its rect.
-fn chip(ui: &Ui, right: egui::Pos2, text: &str, c: Color32, filled: bool) -> Rect {
-    let t = Tokens::current();
-    let g = ui.painter().layout_no_wrap(text.to_string(), if filled { bold(11.0) } else { mono(11.0) }, if filled { t.text_dark } else { c });
-    let r = Rect::from_min_max(pos2(right.x - g.size().x - 14.0, right.y), pos2(right.x, right.y + g.size().y + 4.0));
-    if filled {
-        ui.painter().rect_filled(r, r.height() / 2.0, c);
-    } else {
-        ui.painter().rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, c.gamma_multiply(0.5)), egui::StrokeKind::Inside);
-    }
-    ui.painter().galley(pos2(r.min.x + 7.0, r.min.y + 2.0), g, c);
-    r
 }
 
 /// A key with text: lit in `on_colour` while `on`. Its accessible name is `label`.
@@ -871,6 +855,20 @@ fn bar_beat(beat: f64) -> Option<(i64, u8)> {
     Some((b.div_euclid(4) + 1, (b.rem_euclid(4) + 1) as u8))
 }
 
+/// A deck panel's rows: its header (title, artist, times, key), the overview and its phrase
+/// chips, and the two rows of keys along its foot (the first with captions under its groups).
+const HEAD_H: f32 = 54.0;
+const OVERVIEW_H: f32 = 40.0;
+const CHIPS_H: f32 = 18.0;
+const FOOT_ROW: f32 = 44.0;
+const CAPTION_H: f32 = 13.0;
+const FOOT2_ROW: f32 = 34.0;
+/// The outer column: SYNC, the tempo, the pitch fader.
+const OUTER_W: f32 = 92.0;
+/// Loop sizes ‹ › steps through (beats).
+const LOOP_SIZES: [f64; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+const DEFAULT_LOOP_SIZE: usize = 4;
+
 fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64) {
     let t = Tokens::current();
     let i = d.index();
@@ -878,87 +876,19 @@ fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64
     let sr = app.engine.session().sample_rate.as_f64().max(1.0);
     let focus = app.decks_view.focus == i;
     let tint = tint(d);
-    ui.painter().rect_filled(r, 4.0, t.panel_bg);
+    ui.painter().rect_filled(r, 6.0, t.panel_bg);
     if focus {
-        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, tint.gamma_multiply(0.6)), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r, 6.0, Stroke::new(1.0, tint.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     }
     // A click anywhere on the panel focuses it (for Space).
     if ui.input(|inp| inp.pointer.any_pressed() && inp.pointer.interact_pos().is_some_and(|p| r.contains(p))) {
         app.decks_view.focus = i;
     }
     let inner = r.shrink(10.0);
-    // Header: badge, title and artist; the tempo, pitch and key on the right.
-    let badge = Rect::from_min_size(inner.min, vec2(34.0, 34.0));
-    ui.painter().rect_filled(badge, 5.0, tint);
-    ui.painter().text(badge.center(), Align2::CENTER_CENTER, name(d), bold(19.0), Color32::BLACK);
-    let info_w = 190.0;
-    let title_w = (inner.width() - badge.width() - info_w - 16.0).max(40.0);
-    let tx = badge.max.x + 10.0;
-    let (title, artist) = track.as_ref().map_or(("No track".to_string(), String::new()), |t| (t.title.clone(), t.artist.clone()));
-    elided_text(
-        ui.painter(),
-        pos2(tx, inner.min.y - 1.0),
-        Align2::LEFT_TOP,
-        &title,
-        bold(16.0),
-        if track.is_some() { t.text } else { t.text_dim },
-        title_w,
-    );
-    elided_text(ui.painter(), pos2(tx, inner.min.y + 19.0), Align2::LEFT_TOP, &artist, regular(12.0), t.text_dim, title_w);
-    let right = inner.max.x;
-    let bpm =
-        if s.bpm > 0.0 { format!("{:.2}", s.bpm) } else { track.as_ref().and_then(|t| t.bpm).map_or_else(|| "–".into(), |b| format!("{b:.2}")) };
-    let bpm_r = ui.painter().text(pos2(right, inner.min.y - 4.0), Align2::RIGHT_TOP, bpm, mono(26.0), if s.synced { tint } else { t.text });
-    ui.painter().text(pos2(bpm_r.min.x - 6.0, bpm_r.max.y - 4.0), Align2::RIGHT_BOTTOM, "BPM", bold(9.0), t.text_dim);
-    // Chips under the tempo: the pitch and its range, then the key.
-    let info = app.decks_view.info.get(i).cloned().flatten();
-    let key_src = info.as_ref().and_then(|v| v.get("key_source")).and_then(Value::as_str).map(library_browser::source_short).unwrap_or("");
-    let key = track.as_ref().and_then(|t| t.key.clone());
-    let chip_y = bpm_r.max.y + 3.0;
-    let key_text = key.as_ref().map_or_else(|| "no key".to_string(), |k| if key_src.is_empty() { k.clone() } else { format!("{k} · {key_src}") });
-    let key_r = chip(ui, pos2(right, chip_y), &key_text, if key.is_some() { t.accent } else { t.text_dim }, key.is_some());
-    let pitch = format!("{:+.2} %  ±{:.0}", s.pitch * 100.0, s.range.max(PITCH_RANGES[0]) * 100.0);
-    let off = s.pitch.abs() > 1e-6;
-    chip(ui, pos2(key_r.min.x - 6.0, chip_y), &pitch, if off { t.text } else { t.text_dim }, false);
-    // Times: elapsed bright, remaining dim, both large.
-    let line = inner.min.y + 40.0;
-    if let Some(tr) = &track {
-        let total = tr.frames() as f64 / sr;
-        let now = position / sr;
-        let rate = if s.rate.is_finite() && s.rate > 0.05 { s.rate } else { 1.0 };
-        let elapsed = ui.painter().text(pos2(inner.min.x, line), Align2::LEFT_TOP, clock_tenths(now), mono(19.0), t.text);
-        let remain = format!("-{}", clock_tenths(((total - now) / rate).max(0.0)));
-        let mut rem = ui.painter().text(pos2(elapsed.max.x + 16.0, line), Align2::LEFT_TOP, remain, mono(19.0), t.text_dim);
-        // The bar counter: bar.beat, and four lights with the beat lit (the downbeat white).
-        if let Some((bar, beat)) = tr.grid.as_ref().and_then(|g| bar_beat(g.beat_at(position))) {
-            let p = ui.painter();
-            let txt = p.text(pos2(rem.max.x + 18.0, line), Align2::LEFT_TOP, format!("{bar}.{beat}"), mono(19.0), tint);
-            let x0 = txt.max.x + 8.0;
-            for k in 0..4u8 {
-                let cell = Rect::from_min_size(pos2(x0 + f32::from(k) * 13.0, txt.center().y - 5.0), vec2(10.0, 10.0));
-                let fill = match (k + 1 == beat, k) {
-                    (true, 0) => Color32::WHITE,
-                    (true, _) => tint,
-                    _ => t.window_bg,
-                };
-                p.rect_filled(cell, 2.0, fill);
-                p.rect_stroke(cell, 2.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-            }
-            rem = Rect::from_min_max(rem.min, pos2(x0 + 4.0 * 13.0, rem.max.y));
-        }
-        // The grid's source, in words; a missing grid in the warning colour (no sync or loops).
-        let (grid, colour) = tr.grid_from.map_or(("no beat grid: sync and loops off", t.rec), |g| (grid_source(g), t.text_dim));
-        ui.painter().text(pos2(rem.max.x + 16.0, rem.center().y), Align2::LEFT_CENTER, grid, regular(10.5), colour);
-    }
-    let note_x = inner.min.x + 360.0;
-    if app.engine.deck_loading_on(d) {
-        ui.painter().text(pos2(note_x, line + 5.0), Align2::LEFT_TOP, "Analysing…", bold(11.0), t.accent);
-    } else if let Some(e) = app.decks_view.load_error.get(i).cloned().flatten() {
-        elided_text(ui.painter(), pos2(note_x, line + 5.0), Align2::LEFT_TOP, &e, regular(11.0), t.rec, (inner.max.x - note_x).max(20.0));
-    }
-    // The overview: click or drag to seek.
-    let ov = Rect::from_min_size(pos2(inner.min.x, inner.min.y + 68.0), vec2(inner.width(), 40.0));
-    let phrase = Rect::from_min_size(pos2(ov.min.x, ov.max.y + 2.0), vec2(ov.width(), 5.0));
+    deck_header(app, ui, Rect::from_min_size(inner.min, vec2(inner.width(), HEAD_H)), d, &s, track.as_deref(), position);
+    // The overview (click or drag to seek) and the phrase chips under it (click: to that phrase).
+    let ov = Rect::from_min_size(pos2(inner.min.x, inner.min.y + HEAD_H + 6.0), vec2(inner.width(), OVERVIEW_H));
+    let chips = Rect::from_min_size(pos2(ov.min.x, ov.max.y + 3.0), vec2(ov.width(), CHIPS_H));
     let ov_resp = ui.interact(ov, Id::new(("decks_overview", d.id())), Sense::click_and_drag());
     let ov_label = format!("Deck {} Overview", name(d));
     ov_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, &ov_label));
@@ -967,7 +897,10 @@ fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64
         if let Some(cache) = app.decks_view.overviews.get_mut(i) {
             deck_wave::overview(ui.painter(), ov, cache, tr, &s, position, by_freq, tint);
         }
-        deck_wave::phrase_bar(ui, phrase, tr, position);
+        let bars = app.decks_view.phrase_bars(d);
+        if let Some(at) = deck_wave::phrase_chips(ui, chips, Id::new(("decks_chips", d.id())), tr, position, bars) {
+            run(app, "deck.seek", json!({"deck": d.id(), "at": at / sr}));
+        }
         if (ov_resp.clicked() || ov_resp.dragged())
             && let Some(p) = ov_resp.interact_pointer_pos()
         {
@@ -981,57 +914,238 @@ fn deck_panel(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, position: f64
             run(app, "deck.seek", json!({"deck": d.id(), "at": at / sr}));
         }
     } else {
-        ui.painter().rect_filled(ov, 2.0, t.window_bg);
+        ui.painter().rect_filled(ov, 3.0, t.window_bg);
     }
-    // Controls: pitch on the outer side, the jog on the inner.
-    let ctl = Rect::from_min_max(pos2(inner.min.x, phrase.max.y + 10.0), inner.max);
-    let pitch_w = 46.0;
-    let jog_w = ctl.height().clamp(90.0, 170.0);
-    let (pitch_r, main_r, jog_r) = if d == DeckId::A {
-        let p = Rect::from_min_size(ctl.min, vec2(pitch_w, ctl.height()));
-        let j = Rect::from_min_size(pos2(ctl.max.x - jog_w, ctl.min.y), vec2(jog_w, ctl.height()));
-        (p, Rect::from_min_max(pos2(p.max.x + 8.0, ctl.min.y), pos2(j.min.x - 8.0, ctl.max.y)), j)
+    // The keys along the foot, then the body between: the outer column, the pads, the platter.
+    let foot2 = Rect::from_min_max(pos2(inner.min.x, inner.max.y - FOOT2_ROW), inner.max);
+    let foot1 = Rect::from_min_size(pos2(inner.min.x, foot2.min.y - 8.0 - FOOT_ROW - CAPTION_H), vec2(inner.width(), FOOT_ROW + CAPTION_H));
+    let body = Rect::from_min_max(pos2(inner.min.x, chips.max.y + 10.0), pos2(inner.max.x, foot1.min.y - 8.0));
+    let jog_w = body.height().min(body.width() * 0.36).max(60.0);
+    let (outer_r, pads_r, jog_r) = if d == DeckId::A {
+        let o = Rect::from_min_size(body.min, vec2(OUTER_W, body.height()));
+        let j = Rect::from_min_size(pos2(body.max.x - jog_w, body.min.y), vec2(jog_w, body.height()));
+        (o, Rect::from_min_max(pos2(o.max.x + 10.0, body.min.y), pos2(j.min.x - 10.0, body.max.y)), j)
     } else {
-        let j = Rect::from_min_size(ctl.min, vec2(jog_w, ctl.height()));
-        let p = Rect::from_min_size(pos2(ctl.max.x - pitch_w, ctl.min.y), vec2(pitch_w, ctl.height()));
-        (p, Rect::from_min_max(pos2(j.max.x + 8.0, ctl.min.y), pos2(p.min.x - 8.0, ctl.max.y)), j)
+        let j = Rect::from_min_size(body.min, vec2(jog_w, body.height()));
+        let o = Rect::from_min_size(pos2(body.max.x - OUTER_W, body.min.y), vec2(OUTER_W, body.height()));
+        (o, Rect::from_min_max(pos2(j.max.x + 10.0, body.min.y), pos2(o.min.x - 10.0, body.max.y)), j)
     };
-    pitch_fader(app, ui, pitch_r, d, &s, track.as_deref());
+    outer_column(app, ui, outer_r, d, &s, track.as_deref());
+    pads_block(app, ui, pads_r, d, &s, track.as_deref());
     jog(app, ui, jog_r, d, &s, position, track.as_deref());
-    transport(app, ui, main_r, d, &s, track.as_deref());
+    foot_keys(app, ui, foot1, foot2, d, &s, track.as_deref());
     if let Some(p) = dropped(ui, r) {
         load(app, &p, Some(d), false);
     }
 }
 
-fn transport(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, track: Option<&DeckTrack>) {
+/// A Camelot key's colour, round the wheel by its number: minor (A) deeper, major (B) lighter.
+pub fn key_colour(key: &str) -> Option<Color32> {
+    let k = key.trim();
+    let split = k.len().checked_sub(1)?;
+    let (num, letter) = (k.get(..split)?, k.get(split..)?);
+    let n: u32 = num.parse().ok().filter(|n| (1..=12).contains(n))?;
+    let major = match letter {
+        "A" | "a" => false,
+        "B" | "b" => true,
+        _ => return None,
+    };
+    let h = ((n - 1) as f32 / 12.0 + 0.45).fract();
+    Some(egui::ecolor::Hsva::new(h, if major { 0.45 } else { 0.72 }, 1.0, 1.0).into())
+}
+
+/// A deck's header: its letter, the track's title and artist (with its tempo), the time left
+/// (large) with the time played and the bar counter under it, and the key, large in its colour.
+fn deck_header(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, track: Option<&DeckTrack>, position: f64) {
+    let t = Tokens::current();
+    let i = d.index();
+    let tint = tint(d);
+    let sr = app.engine.session().sample_rate.as_f64().max(1.0);
+    let p = ui.painter();
+    let badge = Rect::from_min_size(r.min + vec2(0.0, 2.0), vec2(46.0, 46.0));
+    p.rect_filled(badge, 6.0, tint);
+    p.text(badge.center(), Align2::CENTER_CENTER, name(d), bold(25.0), Color32::BLACK);
+    // The key, large in its colour, at the far right; its source under it.
+    let info = app.decks_view.info.get(i).cloned().flatten();
+    let key_src = info.as_ref().and_then(|v| v.get("key_source")).and_then(Value::as_str).map(library_browser::source_short).unwrap_or("");
+    let key = track.and_then(|t| t.key.clone());
+    let key_r = Rect::from_min_size(pos2(r.max.x - 64.0, r.min.y), vec2(64.0, r.height()));
+    let kc = key.as_deref().and_then(key_colour).unwrap_or(t.text_dim);
+    p.text(pos2(key_r.center().x, key_r.min.y + 1.0), Align2::CENTER_TOP, key.as_deref().unwrap_or("–"), bold(26.0), kc);
+    p.text(pos2(key_r.center().x, key_r.max.y - 2.0), Align2::CENTER_BOTTOM, if key.is_some() { key_src } else { "no key" }, bold(9.0), t.text_dim);
+    let key_label = key.as_ref().map_or_else(|| format!("Deck {} has no key", name(d)), |k| format!("Deck {} Key {k}", name(d)));
+    ui.interact(key_r, Id::new(("decks_key", d.id())), Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &key_label));
+    // The time left, large; under it the time played and the bar counter (bar.beat, four lights).
+    let mut left_edge = key_r.min.x - 16.0;
+    if let Some(tr) = track {
+        let total = tr.frames() as f64 / sr;
+        let now = position / sr;
+        let rate = if s.rate.is_finite() && s.rate > 0.05 { s.rate } else { 1.0 };
+        let p = ui.painter();
+        let remain = p.text(
+            pos2(left_edge, r.min.y - 2.0),
+            Align2::RIGHT_TOP,
+            format!("-{}", clock_tenths(((total - now) / rate).max(0.0))),
+            mono(26.0),
+            t.text,
+        );
+        let line = r.min.y + 34.0;
+        let mut x = remain.min.x;
+        let el = p.text(pos2(x, line), Align2::LEFT_TOP, clock_tenths(now), mono(14.0), t.text_dim);
+        x = el.max.x + 12.0;
+        if let Some((bar, beat)) = tr.grid.as_ref().and_then(|g| bar_beat(g.beat_at(position))) {
+            let txt = p.text(pos2(x, line), Align2::LEFT_TOP, format!("{bar}.{beat}"), mono(14.0), tint);
+            let x0 = txt.max.x + 6.0;
+            for k in 0..4u8 {
+                let cell = Rect::from_min_size(pos2(x0 + f32::from(k) * 11.0, txt.center().y - 4.0), vec2(8.0, 8.0));
+                let fill = match (k + 1 == beat, k) {
+                    (true, 0) => Color32::WHITE,
+                    (true, _) => tint,
+                    _ => t.window_bg,
+                };
+                p.rect_filled(cell, 2.0, fill);
+                p.rect_stroke(cell, 2.0, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            }
+        }
+        left_edge = remain.min.x.min(x - 4.0) - 18.0;
+    }
+    // Title, and under it the artist and the track's tempo, or what the deck is doing.
+    let tx = badge.max.x + 12.0;
+    let w = (left_edge - tx).max(40.0);
+    let (title, artist) = track.map_or(("No track".to_string(), String::new()), |t| (t.title.clone(), t.artist.clone()));
+    let p = ui.painter();
+    elided_text(p, pos2(tx, r.min.y), Align2::LEFT_TOP, &title, bold(20.0), if track.is_some() { t.text } else { t.text_dim }, w);
+    let (line2, colour) = if app.engine.deck_loading_on(d) {
+        ("Analysing…".to_string(), t.accent)
+    } else if let Some(e) = app.decks_view.load_error.get(i).cloned().flatten() {
+        (e, t.rec)
+    } else if let Some(tr) = track {
+        let bpm = tr.bpm.map(|b| format!("{}  BPM", trim_bpm(b)));
+        let grid = tr.grid_from.map_or_else(|| "no beat grid: sync and loops off".to_string(), |g| grid_source(g).to_string());
+        let parts: Vec<String> = [Some(tr.artist.clone()).filter(|a| !a.trim().is_empty()), bpm, Some(grid)].into_iter().flatten().collect();
+        (parts.join("   |   "), if tr.grid_from.is_some() { t.text_dim } else { t.rec })
+    } else {
+        (artist, t.text_dim)
+    };
+    elided_text(p, pos2(tx, r.min.y + 28.0), Align2::LEFT_TOP, &line2, regular(14.5), colour, w);
+}
+
+/// A tempo for reading: whole when it is, else to one place (two when it needs them).
+fn trim_bpm(b: f64) -> String {
+    if (b - b.round()).abs() < 0.005 {
+        format!("{:.0}", b.round())
+    } else if (b * 10.0 - (b * 10.0).round()).abs() < 0.05 {
+        format!("{b:.1}")
+    } else {
+        format!("{b:.2}")
+    }
+}
+
+/// The outer column: SYNC, the tempo now and the pitch, Master Tempo, and the pitch fader.
+fn outer_column(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, track: Option<&DeckTrack>) {
+    let t = Tokens::current();
+    let n = name(d);
+    let tint = tint(d);
+    let sync_r = Rect::from_min_size(r.min, vec2(r.width(), 38.0));
+    let sync = button(ui, sync_r, "SYNC", s.synced, tint, &format!("Deck {n} Sync"), 15.0);
+    learnable(app, ui, &sync, &[(deck_target(d, DeckControl::Sync), "")]);
+    if sync.on_hover_text("Beat sync to the other deck (tempo, then phase). Key: S on the focused deck").clicked() {
+        run(app, "deck.sync", json!({"deck": d.id(), "on": !s.synced}));
+    }
+    let bpm = if s.bpm > 0.0 { format!("{:.1}", s.bpm) } else { track.and_then(|t| t.bpm).map_or_else(|| "–".into(), |b| format!("{b:.1}")) };
+    let p = ui.painter();
+    let b = p.text(pos2(r.center().x, sync_r.max.y + 8.0), Align2::CENTER_TOP, bpm, mono(22.0), if s.synced { tint } else { t.text });
+    p.text(pos2(r.center().x, b.max.y + 1.0), Align2::CENTER_TOP, format!("{:+.1} %", s.pitch * 100.0), mono(12.0), t.text_dim);
+    let mt_r = Rect::from_min_size(pos2(r.min.x + 10.0, b.max.y + 20.0), vec2(r.width() - 20.0, 22.0));
+    let mt = button(ui, mt_r, "MT", s.key_lock, t.accent, &format!("Deck {n} Master Tempo"), 11.0);
+    learnable(app, ui, &mt, &[(deck_target(d, DeckControl::MasterTempo), "")]);
+    if mt.on_hover_text("Master Tempo (key lock)").clicked() {
+        run(app, "deck.master_tempo", json!({"deck": d.id(), "on": !s.key_lock}));
+    }
+    let fw = 50.0;
+    let fr = Rect::from_min_max(pos2(r.center().x - fw / 2.0, mt_r.max.y + 6.0), pos2(r.center().x + fw / 2.0, r.max.y));
+    pitch_fader(app, ui, fr, d, s, track);
+}
+
+/// The pads: their mode tabs over them, eight square pads in two rows of four, and the row
+/// under them (section cues and their bank, or the sampler's volume).
+fn pads_block(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, track: Option<&DeckTrack>) {
+    let view = pad_mode_row(app, ui, Rect::from_min_size(r.min, vec2(r.width(), PAD_TABS)), d);
+    let foot = Rect::from_min_max(pos2(r.min.x, r.max.y - PAD_TABS), r.max);
+    pad_footer(app, ui, foot, d, view);
+    let pads = Rect::from_min_max(pos2(r.min.x, r.min.y + PAD_TABS + 6.0), pos2(r.max.x, foot.min.y - 6.0));
+    let gap = 6.0;
+    let cols = HOT_CUES.div_ceil(2);
+    let (cw, rh) = ((pads.width() - gap * (cols as f32 - 1.0)) / cols as f32, (pads.height() - gap) / 2.0);
+    for k in 0..HOT_CUES {
+        let (col, row) = (k % cols, k / cols);
+        let pr = Rect::from_min_size(pos2(pads.min.x + col as f32 * (cw + gap), pads.min.y + row as f32 * (rh + gap)), vec2(cw, rh));
+        match view {
+            PadView::HotCue => pad(app, ui, pr, d, s, k, track),
+            PadView::Sampler => sampler_pad(app, ui, pr, d.index() * sampler::PADS + k),
+            PadView::Loop | PadView::Jump | PadView::Fx => perf_pad(app, ui, pr, d, s, k, view, track),
+        }
+    }
+}
+
+/// Places keys along a row from the deck's outer edge (Deck A's left, B's right) inwards.
+struct Along {
+    x: f32,
+    a: bool,
+    y: f32,
+    h: f32,
+}
+
+impl Along {
+    fn new(row: Rect, d: DeckId) -> Self {
+        let a = d == DeckId::A;
+        Along { x: if a { row.min.x } else { row.max.x }, a, y: row.min.y, h: row.height() }
+    }
+
+    fn next(&mut self, w: f32) -> Rect {
+        let r = if self.a {
+            Rect::from_min_size(pos2(self.x, self.y), vec2(w, self.h))
+        } else {
+            Rect::from_min_size(pos2(self.x - w, self.y), vec2(w, self.h))
+        };
+        self.gap(w);
+        r
+    }
+
+    fn gap(&mut self, w: f32) {
+        self.x += if self.a { w } else { -w };
+    }
+}
+
+/// A group's caption under it.
+fn caption(ui: &Ui, under: Rect, text: &str) {
+    let t = Tokens::current();
+    ui.painter().text(pos2(under.center().x, under.max.y + 2.0), Align2::CENTER_TOP, text, bold(9.0), t.text_dim);
+}
+
+/// The keys along a deck's foot. First row: Play, Cue, the loop (‹ size ›), the phrase jump
+/// (◀◀ ▶▶) and Load; second: loop in, out, exit (or reloop), and the beat jump (◀ size ▶).
+fn foot_keys(app: &mut SoundApp, ui: &mut Ui, row1: Rect, row2: Rect, d: DeckId, s: &DeckState, track: Option<&DeckTrack>) {
     let t = Tokens::current();
     let loaded = track.is_some();
     let i = d.index();
     let n = name(d);
-    let gap = 6.0;
-    // Row 1: Play, Cue | Sync, Master Tempo | Load.
-    let row = Rect::from_min_size(r.min, vec2(r.width(), 44.0));
-    let mut x = row.min.x;
-    let mut cell = |w: f32, h: f32| {
-        let c = Rect::from_min_size(pos2(x, row.min.y + (row.height() - h) / 2.0), vec2(w, h));
-        x += w + gap;
-        c
-    };
-    let play_r = cell(66.0, 44.0);
-    let cue_r = cell(66.0, 44.0);
-    let sync_r = cell(54.0, 30.0);
-    let mt_r = cell(42.0, 30.0);
+    let keys = Rect::from_min_size(row1.min, vec2(row1.width(), FOOT_ROW));
+    let mut at = Along::new(keys, d);
+    let play_r = at.next(86.0);
+    at.gap(6.0);
+    let cue_r = at.next(86.0);
     let play = button(ui, play_r, "", s.playing, t.transport_play, &format!("Deck {n} Play"), 16.0);
     // The icon, drawn: a triangle, or two bars while playing.
     let (c, ink) = (play_r.center(), if s.playing { t.text_dark } else { t.text });
     if s.playing {
-        for dx in [-5.0, 3.0] {
-            ui.painter().rect_filled(Rect::from_min_size(pos2(c.x + dx, c.y - 8.0), vec2(4.0, 16.0)), 1.0, ink);
+        for dx in [-7.0, 3.0] {
+            ui.painter().rect_filled(Rect::from_min_size(pos2(c.x + dx, c.y - 10.0), vec2(5.0, 20.0)), 1.0, ink);
         }
     } else {
         ui.painter().add(egui::Shape::convex_polygon(
-            vec![pos2(c.x - 6.0, c.y - 9.0), pos2(c.x + 9.0, c.y), pos2(c.x - 6.0, c.y + 9.0)],
+            vec![pos2(c.x - 8.0, c.y - 12.0), pos2(c.x + 12.0, c.y), pos2(c.x - 8.0, c.y + 12.0)],
             ink,
             Stroke::NONE,
         ));
@@ -1043,7 +1157,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState,
         app.decks_view.focus = i;
         run(app, if s.playing { "deck.pause" } else { "deck.play" }, json!({"deck": d.id()}));
     }
-    let cue = button(ui, cue_r, "CUE", s.previewing, t.accent, &format!("Deck {n} Cue"), 13.0).on_hover_text(format!(
+    let cue = button(ui, cue_r, "CUE", s.previewing, t.accent, &format!("Deck {n} Cue"), 16.0).on_hover_text(format!(
         "Stopped: sets the cue here and plays while held. Playing: back to the cue, paused. Key: {}",
         if d == DeckId::A { "Q" } else { "W" }
     ));
@@ -1051,27 +1165,96 @@ fn transport(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState,
     if loaded {
         pointer_hold(app, ui, &cue, d, Held::Cue, false);
     }
-    let sync = button(ui, sync_r, "SYNC", s.synced, tint(d), &format!("Deck {n} Sync"), 11.0);
-    learnable(app, ui, &sync, &[(deck_target(d, DeckControl::Sync), "")]);
-    if sync.on_hover_text("Beat sync to the other deck (tempo, then phase). Key: S on the focused deck").clicked() {
-        run(app, "deck.sync", json!({"deck": d.id(), "on": !s.synced}));
+    // The loop: ‹ halves (the loop playing, else the size), › doubles; the size starts or ends one.
+    at.gap(18.0);
+    let size_k = app.decks_view.loop_size.get(i).copied().flatten().unwrap_or(DEFAULT_LOOP_SIZE).min(LOOP_SIZES.len() - 1);
+    let size = LOOP_SIZES.get(size_k).copied().unwrap_or(4.0);
+    let loop_beats = loop_length(app, d, s);
+    let (l_r, c_r, r_r) = if d == DeckId::A {
+        let a = at.next(36.0);
+        let b = at.next(58.0);
+        (a, b, at.next(36.0))
+    } else {
+        let c = at.next(36.0);
+        let b = at.next(58.0);
+        (at.next(36.0), b, c)
+    };
+    caption(ui, Rect::from_min_max(l_r.min, r_r.max), "LOOP");
+    let step_size = |app: &mut SoundApp, by: i32| {
+        let k = (size_k as i32 + by).clamp(0, LOOP_SIZES.len() as i32 - 1) as usize;
+        if let Some(x) = app.decks_view.loop_size.get_mut(i) {
+            *x = Some(k);
+        }
+    };
+    let halve = button(ui, l_r, "‹", false, t.accent, &format!("Deck {n} Loop Halve"), 18.0);
+    learnable(app, ui, &halve, &[(deck_target(d, DeckControl::LoopHalve), "")]);
+    if halve.on_hover_text("Halve the loop (or the size of the next one)").clicked() {
+        step_size(app, -1);
+        if s.loop_on {
+            run(app, "deck.loop", json!({"deck": d.id(), "action": "halve"}));
+        }
     }
-    let mt = button(ui, mt_r, "MT", s.key_lock, t.accent, &format!("Deck {n} Master Tempo"), 11.0);
-    learnable(app, ui, &mt, &[(deck_target(d, DeckControl::MasterTempo), "")]);
-    if mt.on_hover_text("Master Tempo (key lock)").clicked() {
-        run(app, "deck.master_tempo", json!({"deck": d.id(), "on": !s.key_lock}));
+    let on = loop_beats.is_some_and(|b| (b - size).abs() < 0.01);
+    let lb =
+        button(ui, c_r, &fraction(size), on || s.loop_on, Color32::from_rgb(0x2e, 0xc4, 0x6a), &format!("Deck {n} Loop {}", beats_label(size)), 17.0);
+    learnable(app, ui, &lb, &[(deck_target(d, DeckControl::Loop4), "")]);
+    if lb.on_hover_text(format!("A {}-beat loop (again: exit)", beats_label(size))).clicked() {
+        if s.loop_on {
+            run(app, "deck.loop", json!({"deck": d.id(), "action": "exit"}));
+        } else {
+            run(app, "deck.loop", json!({"deck": d.id(), "beats": size}));
+        }
     }
-    let load_r = Rect::from_min_max(pos2((row.max.x - 70.0).max(x), row.min.y + 7.0), pos2(row.max.x, row.max.y - 7.0));
+    let double = button(ui, r_r, "›", false, t.accent, &format!("Deck {n} Loop Double"), 18.0);
+    learnable(app, ui, &double, &[(deck_target(d, DeckControl::LoopDouble), "")]);
+    if double.on_hover_text("Double the loop (or the size of the next one)").clicked() {
+        step_size(app, 1);
+        if s.loop_on {
+            run(app, "deck.loop", json!({"deck": d.id(), "action": "double"}));
+        }
+    }
+    // The phrase jump: a phrase (of the deck's phrase length) back or on.
+    at.gap(18.0);
+    let bars = app.decks_view.phrase_bars(d);
+    let (back_r, fwd_r) = if d == DeckId::A {
+        let a = at.next(52.0);
+        (a, at.next(52.0))
+    } else {
+        let b = at.next(52.0);
+        (at.next(52.0), b)
+    };
+    caption(ui, Rect::from_min_max(back_r.min, fwd_r.max), &format!("PHRASE {bars}"));
+    let beats = f64::from(bars) * 4.0;
+    if button(ui, back_r, "◀◀", false, t.accent, &format!("Deck {n} Phrase Jump Back"), 13.0)
+        .on_hover_text(format!("Back a phrase ({bars} bars)"))
+        .clicked()
+        && loaded
+    {
+        run(app, "deck.beatjump", json!({"deck": d.id(), "beats": -beats}));
+    }
+    if button(ui, fwd_r, "▶▶", false, t.accent, &format!("Deck {n} Phrase Jump Forward"), 13.0)
+        .on_hover_text(format!("On a phrase ({bars} bars)"))
+        .clicked()
+        && loaded
+    {
+        run(app, "deck.beatjump", json!({"deck": d.id(), "beats": beats}));
+    }
+    // Load, at the inner end.
+    let load_r = if d == DeckId::A {
+        Rect::from_min_max(pos2((keys.max.x - 84.0).max(at.x + 8.0), keys.min.y + 6.0), pos2(keys.max.x, keys.max.y - 6.0))
+    } else {
+        Rect::from_min_max(pos2(keys.min.x, keys.min.y + 6.0), pos2((keys.min.x + 84.0).min(at.x - 8.0), keys.max.y - 6.0))
+    };
     // Load Lock: the deck is heard (playing, or a cue preview).
     let locked = s.playing || s.previewing;
     let load_resp =
-        button(ui, load_r, if locked { "LOCKED" } else { "LOAD" }, false, t.accent, &format!("Deck {n} Load"), if locked { 9.5 } else { 11.0 });
+        button(ui, load_r, if locked { "LOCKED" } else { "LOAD" }, false, t.accent, &format!("Deck {n} Load"), if locked { 10.0 } else { 12.0 });
     learnable(app, ui, &load_resp, &[(deck_target(d, DeckControl::Load), "")]);
     if locked {
         ui.painter().rect_stroke(load_r, 3.0, Stroke::new(2.0, t.rec), egui::StrokeKind::Inside);
     }
     // The deck-has-track light.
-    ui.painter().circle_filled(pos2(load_r.min.x + 7.0, load_r.min.y + 7.0), 3.0, if loaded { t.meter_green } else { t.meter_bg });
+    ui.painter().circle_filled(pos2(load_r.min.x + 8.0, load_r.min.y + 8.0), 3.0, if loaded { t.meter_green } else { t.meter_bg });
     let tip = if locked {
         format!("Deck {n} is playing: Load Lock. Shift+click loads anyway (it fades out first)")
     } else {
@@ -1085,108 +1268,46 @@ fn transport(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState,
             app.ui.status = "Pick a track in the library first".into();
         }
     }
-    // Row 2: the pads (hot cues or the sampler), under their mode switch.
-    // The pads take the height the rows below leave, so the rows reach the panel's foot.
-    let row_h = KEY_ROW;
-    let pad_h = (r.height() - row.height() - 2.0 * row_h - 3.0 * 10.0 - PAD_TABS - 4.0).clamp(80.0, 148.0);
-    let area = Rect::from_min_size(pos2(r.min.x, row.max.y + 6.0), vec2(r.width(), pad_h + 4.0 + PAD_TABS + 4.0));
-    let view = pad_mode_row(app, ui, Rect::from_min_size(area.min, vec2(area.width(), PAD_TABS)), d);
-    let foot = Rect::from_min_max(pos2(area.min.x, area.max.y - PAD_TABS), area.max);
-    pad_footer(app, ui, foot, d, view);
-    let pads = Rect::from_min_max(pos2(area.min.x, area.min.y + PAD_TABS + 4.0), pos2(area.max.x, foot.min.y - 4.0));
-    // A named list: A–D (1–4) down the left, E–H (5–8) down the right.
-    let rows = HOT_CUES.div_ceil(2);
-    let (cw, rh) = ((pads.width() - gap) / 2.0, ((pads.height() - 4.0 * (rows as f32 - 1.0)) / rows as f32).min(34.0));
-    for k in 0..HOT_CUES {
-        let (col, row) = (k / rows, k % rows);
-        let pr = Rect::from_min_size(pos2(pads.min.x + col as f32 * (cw + gap), pads.min.y + row as f32 * (rh + 4.0)), vec2(cw, rh));
-        match view {
-            PadView::HotCue => pad(app, ui, pr, d, s, k, track),
-            PadView::Sampler => sampler_pad(app, ui, pr, d.index() * sampler::PADS + k),
-            PadView::Loop | PadView::Jump | PadView::Fx => perf_pad(app, ui, pr, d, s, k, view, track),
-        }
-    }
-    // Row 3: beat loops.
-    let lr = Rect::from_min_size(pos2(r.min.x, area.max.y + 8.0), vec2(r.width(), row_h));
-    let loop_beats = loop_length(app, d, s);
-    let small = 8;
-    let lw = (lr.width() - gap * (small as f32 - 1.0)) / small as f32;
-    let cell_at = |k: usize, row: Rect| Rect::from_min_size(pos2(row.min.x + k as f32 * (lw + gap), row.min.y), vec2(lw, row.height()));
-    let frac = cell_at(0, lr);
-    let frac_on = loop_beats.is_some_and(|b| b < 0.99);
-    let frac_text = match loop_beats {
-        Some(b) if b < 0.3 => "¼ beat",
-        Some(b) if b < 0.99 => "½ beat",
-        _ => "¼ ½",
-    };
-    let fresp = button(ui, frac, frac_text, frac_on, t.accent, &format!("Deck {n} Short Loops"), 10.5).on_hover_text("A loop of ¼ or ½ beat");
-    egui::Popup::menu(&fresp).show(|ui| {
-        for (label, beats) in [("1/4 beat", "1/4"), ("1/2 beat", "1/2")] {
-            if ui.button(label).clicked() {
-                run(app, "deck.loop", json!({"deck": d.id(), "beats": beats}));
-                ui.close();
-            }
-        }
-    });
-    for (k, beats) in LOOPS.iter().enumerate() {
-        let on = loop_beats.is_some_and(|b| (b - beats).abs() < 0.01);
-        let label = format!("{beats:.0}");
-        let lb = button(ui, cell_at(k + 1, lr), &label, on, t.accent, &format!("Deck {n} Loop {beats:.0}"), 11.0);
-        if (beats - 4.0).abs() < 1e-9 {
-            // 4 BEAT / EXIT, as on a controller.
-            learnable(app, ui, &lb, &[(deck_target(d, DeckControl::Loop4), "")]);
-        }
-        if lb.on_hover_text(format!("A {beats:.0}-beat loop")).clicked() {
-            if on {
-                run(app, "deck.loop", json!({"deck": d.id(), "action": "exit"}));
-            } else {
-                run(app, "deck.loop", json!({"deck": d.id(), "beats": beats}));
-            }
-        }
-    }
-    let hd = cell_at(7, lr);
-    let (h1, h2) = (Rect::from_min_max(hd.min, pos2(hd.center().x - 1.0, hd.max.y)), Rect::from_min_max(pos2(hd.center().x + 1.0, hd.min.y), hd.max));
-    let halve = button(ui, h1, "½", false, t.accent, &format!("Deck {n} Loop Halve"), 11.0);
-    learnable(app, ui, &halve, &[(deck_target(d, DeckControl::LoopHalve), "")]);
-    if halve.on_hover_text("Halve the loop").clicked() {
-        run(app, "deck.loop", json!({"deck": d.id(), "action": "halve"}));
-    }
-    let double = button(ui, h2, "×2", false, t.accent, &format!("Deck {n} Loop Double"), 10.0);
-    learnable(app, ui, &double, &[(deck_target(d, DeckControl::LoopDouble), "")]);
-    if double.on_hover_text("Double the loop").clicked() {
-        run(app, "deck.loop", json!({"deck": d.id(), "action": "double"}));
-    }
-    // Row 4: loop in/out, exit or reloop, beat jump.
-    let r4 = Rect::from_min_size(pos2(r.min.x, lr.max.y + 10.0), vec2(r.width(), row_h));
-    for (k, (text, action, tip, control)) in
+    // Row 2: loop in, out, exit or reloop; the beat jump at the inner end.
+    let mut at = Along::new(row2, d);
+    for (text, action, tip, control) in
         [("IN", "in", "Loop in here", DeckControl::LoopIn), ("OUT", "out", "Loop out here: the loop starts", DeckControl::LoopOut)]
-            .into_iter()
-            .enumerate()
     {
-        let lb = button(ui, cell_at(k, r4), text, false, t.accent, &format!("Deck {n} Loop {text}"), 10.5);
+        let r = at.next(86.0);
+        at.gap(6.0);
+        let lb = button(ui, r, text, false, t.accent, &format!("Deck {n} Loop {text}"), 13.0);
         learnable(app, ui, &lb, &[(deck_target(d, control), "")]);
         if lb.on_hover_text(tip).clicked() {
             run(app, "deck.loop", json!({"deck": d.id(), "action": action}));
         }
     }
-    let ex = Rect::from_min_max(cell_at(2, r4).min, cell_at(3, r4).max);
+    let ex = at.next(120.0);
     let (text, action) = if s.loop_on { ("EXIT", "exit") } else { ("RELOOP", "reloop") };
-    let exit = button(ui, ex, text, s.loop_on, Color32::from_rgb(255, 170, 40), &format!("Deck {n} Loop Exit"), 10.5);
+    let exit = button(ui, ex, text, s.loop_on, Color32::from_rgb(255, 170, 40), &format!("Deck {n} Loop Exit"), 12.0);
     learnable(app, ui, &exit, &[(deck_target(d, DeckControl::Reloop), "")]);
     if exit.on_hover_text("Leave the loop, or go back into the last one").clicked() {
         run(app, "deck.loop", json!({"deck": d.id(), "action": action}));
     }
     let jump = jump_beats(app, d);
-    let back = cell_at(5, r4);
-    let size = cell_at(6, r4);
-    let fwd = cell_at(7, r4);
-    ui.painter().text(pos2(cell_at(4, r4).max.x, r4.center().y), Align2::RIGHT_CENTER, "JUMP", bold(9.5), t.text_dim);
-    let jb = button(ui, back, "◀", false, t.accent, &format!("Deck {n} Beat Jump Back"), 11.0);
+    let inner_end = if d == DeckId::A { row2.max.x } else { row2.min.x };
+    let mut jr = Along { x: inner_end, a: d != DeckId::A, y: row2.min.y, h: row2.height() };
+    let (fwd, size_r, back) = (jr.next(44.0), jr.next(50.0), jr.next(44.0));
+    // Deck A's run from the right, B's from the left: ◀ is on the left on both.
+    let (back, fwd) = if d == DeckId::A { (back, fwd) } else { (fwd, back) };
+    let label_x = if d == DeckId::A { back.min.x - 8.0 } else { fwd.max.x + 8.0 };
+    ui.painter().text(
+        pos2(label_x, row2.center().y),
+        if d == DeckId::A { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER },
+        "JUMP",
+        bold(10.0),
+        t.text_dim,
+    );
+    let jb = button(ui, back, "◀", false, t.accent, &format!("Deck {n} Beat Jump Back"), 12.0);
     learnable(app, ui, &jb, &[(deck_target(d, DeckControl::JumpBack), "")]);
     if jb.on_hover_text(format!("Jump {jump:.0} beats back (key: comma)")).clicked() {
         run(app, "deck.beatjump", json!({"deck": d.id(), "beats": -jump}));
     }
-    if button(ui, size, &format!("{jump:.0}"), false, t.accent, &format!("Deck {n} Beat Jump Size"), 11.0)
+    if button(ui, size_r, &format!("{jump:.0}"), false, t.accent, &format!("Deck {n} Beat Jump Size"), 13.0)
         .on_hover_text("Beats a jump moves (click for the next size)")
         .clicked()
     {
@@ -1195,11 +1316,69 @@ fn transport(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState,
             *j = Some((k + 1) % JUMPS.len());
         }
     }
-    let jf = button(ui, fwd, "▶", false, t.accent, &format!("Deck {n} Beat Jump Forward"), 11.0);
+    let jf = button(ui, fwd, "▶", false, t.accent, &format!("Deck {n} Beat Jump Forward"), 12.0);
     learnable(app, ui, &jf, &[(deck_target(d, DeckControl::JumpForward), "")]);
     if jf.on_hover_text(format!("Jump {jump:.0} beats on (key: full stop)")).clicked() {
         run(app, "deck.beatjump", json!({"deck": d.id(), "beats": jump}));
     }
+}
+
+/// A pad: its background (in `colour` while `lit`, faintly while `set`), a stripe of `colour`
+/// along its top when set, `tag` in a chip at its top left, `sub` at its top right and `title`
+/// along its foot. Dim while not `enabled`.
+#[allow(clippy::too_many_arguments)]
+fn pad_tile(ui: &Ui, r: Rect, resp: &Response, colour: Color32, set: bool, lit: bool, tag: &str, sub: &str, title: &str, enabled: bool) {
+    let t = Tokens::current();
+    let p = ui.painter();
+    let bg = if lit {
+        colour.gamma_multiply(0.5)
+    } else if resp.hovered() && enabled {
+        shade(t.button_hi, 0.05)
+    } else if set {
+        colour.gamma_multiply(0.14)
+    } else {
+        t.window_bg
+    };
+    p.rect_filled(r, 5.0, bg);
+    p.rect_stroke(r, 5.0, Stroke::new(1.0, if set { colour.gamma_multiply(0.55) } else { t.border }), egui::StrokeKind::Inside);
+    if set {
+        p.rect_filled(Rect::from_min_size(r.min + vec2(1.0, 1.0), vec2(r.width() - 2.0, 4.0)), 2.0, colour);
+    }
+    let small = r.height() < 56.0;
+    let chip_s = if small { (r.height() - 12.0).clamp(14.0, 22.0) } else { 24.0 };
+    let mut title_x = r.min.x + 10.0;
+    if !tag.is_empty() {
+        let chip = Rect::from_min_size(r.min + vec2(8.0, if small { (r.height() - chip_s) / 2.0 } else { 12.0 }), vec2(chip_s, chip_s));
+        if set {
+            p.rect_filled(chip, 4.0, colour);
+        } else {
+            p.rect_stroke(chip, 4.0, Stroke::new(1.0, colour.gamma_multiply(if enabled { 0.7 } else { 0.3 })), egui::StrokeKind::Inside);
+        }
+        p.text(
+            chip.center(),
+            Align2::CENTER_CENTER,
+            tag,
+            bold(13.0),
+            if set { Color32::BLACK } else { colour.gamma_multiply(if enabled { 1.0 } else { 0.4 }) },
+        );
+        if small {
+            title_x = chip.max.x + 8.0;
+        }
+    }
+    if !sub.is_empty() && !small && r.width() >= 104.0 {
+        p.text(pos2(r.max.x - 8.0, r.min.y + 13.0), Align2::RIGHT_TOP, sub, mono(10.0), t.text_dim);
+    }
+    let ink = if !enabled {
+        t.text_dim.gamma_multiply(0.5)
+    } else if lit {
+        Color32::WHITE
+    } else if set {
+        t.text
+    } else {
+        t.text_dim.gamma_multiply(0.7)
+    };
+    let (pos, align) = if small { (pos2(title_x, r.center().y), Align2::LEFT_CENTER) } else { (pos2(title_x, r.max.y - 10.0), Align2::LEFT_BOTTOM) };
+    elided_text(p, pos, align, title, if set || lit { bold(14.0) } else { regular(13.0) }, ink, (r.max.x - title_x - 8.0).max(8.0));
 }
 
 /// The loop's length in beats, while one is set.
@@ -1245,34 +1424,10 @@ fn pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, slot:
     let label = format!("Deck {} Hot Cue {letter}", name(d));
     let resp = ui.interact(r, Id::new(("decks_pad", d.id(), slot)), Sense::click());
     let down = resp.is_pointer_button_down_on();
-    let p = ui.painter();
-    let bg = if down && set {
-        colour.gamma_multiply(0.45)
-    } else if resp.hovered() {
-        t.button_hi
-    } else {
-        t.window_bg
-    };
-    p.rect_filled(r, 3.0, bg);
-    let sq = Rect::from_min_size(r.min, vec2(r.height(), r.height()));
-    if set {
-        p.rect_filled(sq, 3.0, colour);
-    } else {
-        p.rect_stroke(sq.shrink(1.0), 3.0, Stroke::new(1.0, colour.gamma_multiply(0.6)), egui::StrokeKind::Inside);
-    }
-    p.text(sq.center(), Align2::CENTER_CENTER, letter, bold(13.0), if set { Color32::BLACK } else { colour });
     let sr = app.engine.session().sample_rate.as_f64().max(1.0);
     let cue = cue_name(slot, s, track, sr);
-    let text_r = r.max.x - sq.max.x - 12.0;
-    elided_text(
-        p,
-        pos2(sq.max.x + 8.0, r.center().y),
-        Align2::LEFT_CENTER,
-        cue.as_deref().unwrap_or("—"),
-        if set { bold(12.5) } else { regular(12.0) },
-        if set { t.text } else { t.text_dim.gamma_multiply(0.6) },
-        text_r.max(10.0),
-    );
+    let time = at.map(|a| library_browser::clock(a / sr)).unwrap_or_default();
+    pad_tile(ui, r, &resp, colour, set, down && set, &letter.to_string(), &time, cue.as_deref().unwrap_or("—"), true);
     let on = set;
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, &label));
     let tip = match cue {
@@ -1388,21 +1543,8 @@ pub struct FxHold {
 /// A performance pad (loop, jump or FX): its name, lit or not. Returns whether it was pressed
 /// this frame (pads play on the press).
 fn perf_cell(ui: &mut Ui, r: Rect, id: Id, name: &str, colour: Color32, lit: bool, enabled: bool, label: &str) -> bool {
-    let t = Tokens::current();
     let resp = ui.interact(r, id, Sense::click());
-    let p = ui.painter();
-    let bg = if lit {
-        colour.gamma_multiply(0.35)
-    } else if resp.hovered() && enabled {
-        t.button_hi
-    } else {
-        t.window_bg
-    };
-    p.rect_filled(r, 3.0, bg);
-    let bar = Rect::from_min_size(r.min, vec2(4.0, r.height()));
-    p.rect_filled(bar, 2.0, if enabled { colour } else { colour.gamma_multiply(0.3) });
-    let text = if enabled { if lit { Color32::WHITE } else { t.text } } else { t.text_dim.gamma_multiply(0.6) };
-    p.text(pos2(r.min.x + 12.0, r.center().y), Align2::LEFT_CENTER, name, bold(12.5), text);
+    pad_tile(ui, r, &resp, colour, true, lit, "", "", name, enabled);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, lit, label));
     enabled && resp.hovered() && ui.input(|i| i.pointer.primary_pressed())
 }
@@ -1435,10 +1577,10 @@ fn perf_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, 
             }
         }
         PadView::Jump => {
-            let rows = HOT_CUES.div_ceil(2);
-            let (col, row) = (k / rows, k % rows);
-            let Some(&b) = JUMP_PADS.get(row) else { return };
-            let beats = if col == 0 { -b } else { b };
+            let cols = HOT_CUES.div_ceil(2);
+            let (col, row) = (k % cols, k / cols);
+            let Some(&b) = JUMP_PADS.get(col) else { return };
+            let beats = if row == 0 { -b } else { b };
             let name_ = if beats < 0.0 { format!("◀ {}", beats_label(b)) } else { format!("{} ▶", beats_label(b)) };
             let label = format!("Deck {deck} Jump Pad {}", beats_label(beats));
             if perf_cell(ui, r, id, &name_, Color32::from_rgb(0x3d, 0x7e, 0xf6), false, track.is_some(), &label) {
@@ -1498,7 +1640,7 @@ fn section_buttons(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId) {
         apply(app, bank, false);
     }
     let resp = resp.on_hover_text(if n == 0 {
-        "The track's sections onto the pads (this track has none: mixforge's analysis gives them)".to_string()
+        "The track's sections onto the pads (this track has none: they need its beat grid analysed)".to_string()
     } else {
         format!("Put the track's sections onto the pads ({n} sections; pads with your own cues are kept: right-click to replace them too)")
     });
@@ -1533,7 +1675,6 @@ pub fn sample_mode_label(v: &Value) -> String {
 /// Shift+click stops it; a library track dropped on it loads it; right-click: load the library's
 /// selected track, one-shot or loop, the loop's length, stop, clear.
 fn sampler_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, slot: usize) {
-    let t = Tokens::current();
     let info = app.engine.sampler.slots.get(slot).cloned().flatten();
     let st = app.engine.deck_status.sampler.slots.get(slot).copied().unwrap_or_default();
     let loading = app.engine.sampler.loading(slot);
@@ -1541,50 +1682,22 @@ fn sampler_pad(app: &mut SoundApp, ui: &mut Ui, r: Rect, slot: usize) {
     let colour = if looped { Color32::from_rgb(70, 200, 190) } else { Color32::from_rgb(240, 150, 60) };
     let label = format!("Sampler Pad {}", slot + 1);
     let resp = ui.interact(r, Id::new(("sampler_pad", slot)), Sense::click());
-    let p = ui.painter();
     let live = st.playing || st.armed;
-    p.rect_filled(
-        r,
-        3.0,
-        if live {
-            colour.gamma_multiply(0.3)
-        } else if resp.hovered() {
-            t.button_hi
-        } else {
-            t.window_bg
-        },
-    );
-    let sq = Rect::from_min_size(r.min, vec2(r.height(), r.height()));
-    if info.is_some() {
-        p.rect_filled(sq, 3.0, colour);
-    } else {
-        p.rect_stroke(sq.shrink(1.0), 3.0, Stroke::new(1.0, t.text_dim.gamma_multiply(0.5)), egui::StrokeKind::Inside);
-    }
-    p.text(sq.center(), Align2::CENTER_CENTER, (slot + 1).to_string(), bold(12.0), if info.is_some() { Color32::BLACK } else { t.text_dim });
     let badge = match &info {
         Some(x) if x.mode == SampleMode::Loop => format!("LOOP {}", beats_label(x.beats)),
         Some(_) => "1-SHOT".to_string(),
         None => String::new(),
     };
-    let badge_r = p.text(pos2(r.max.x - 6.0, r.center().y), Align2::RIGHT_CENTER, &badge, mono(9.5), t.text_dim);
-    let name_w = (badge_r.min.x - sq.max.x - 14.0).max(10.0);
     let title = match (&info, loading) {
         (_, true) => "Loading…".to_string(),
         (Some(x), _) => x.sample.title.clone(),
         (None, _) => "— drop a sample —".to_string(),
     };
-    elided_text(
-        p,
-        pos2(sq.max.x + 8.0, r.center().y),
-        Align2::LEFT_CENTER,
-        &title,
-        if info.is_some() { bold(12.0) } else { regular(11.0) },
-        if info.is_some() { t.text } else { t.text_dim.gamma_multiply(0.6) },
-        name_w,
-    );
+    pad_tile(ui, r, &resp, colour, info.is_some(), live, &(slot + 1).to_string(), &badge, &title, true);
+    let p = ui.painter();
     if st.playing {
-        let bar = Rect::from_min_size(pos2(sq.max.x + 2.0, r.max.y - 3.0), vec2((r.max.x - sq.max.x - 4.0) * st.progress.clamp(0.0, 1.0), 2.0));
-        p.rect_filled(bar, 0.0, colour);
+        let bar = Rect::from_min_size(pos2(r.min.x + 6.0, r.max.y - 5.0), vec2((r.width() - 12.0) * st.progress.clamp(0.0, 1.0), 3.0));
+        p.rect_filled(bar, 1.0, colour);
     }
     if st.armed {
         // Waiting for the deck's next beat.
@@ -1795,8 +1908,8 @@ fn pitch_fader(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckStat
 
 fn jog(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, position: f64, track: Option<&DeckTrack>) {
     let t = Tokens::current();
-    let size = r.width().min(r.height() - 10.0);
-    let c = pos2(r.center().x, r.min.y + size / 2.0);
+    let size = r.width().min(r.height());
+    let c = r.center();
     let jr = Rect::from_center_size(c, vec2(size, size));
     // Clicks too: its right-click menu learns MIDI.
     let resp = ui.interact(jr, Id::new(("decks_jog", d.id())), Sense::click_and_drag());
@@ -1805,53 +1918,72 @@ fn jog(app: &mut SoundApp, ui: &mut Ui, r: Rect, d: DeckId, s: &DeckState, posit
     let p = ui.painter();
     let rad = size / 2.0 - 2.0;
     let tint = tint(d);
-    // The platter: a rim of ticks, the track's progress round it in the deck's colour, a disc.
-    p.circle_filled(c, rad, t.window_bg);
-    for k in 0..48 {
-        let a = k as f32 / 48.0 * std::f32::consts::TAU;
-        let dir = vec2(a.sin(), -a.cos());
-        let long = k % 4 == 0;
-        p.line_segment(
-            [c + dir * (rad - if long { 7.0 } else { 4.0 }), c + dir * (rad - 1.0)],
-            Stroke::new(1.0, t.text_dim.gamma_multiply(if long { 0.7 } else { 0.35 })),
-        );
-    }
-    if let Some(tr) = track {
-        let frac = (position / tr.frames().max(1) as f64).clamp(0.0, 1.0) as f32;
-        let n = (frac * 96.0).ceil() as usize;
-        let ring = rad - 11.0;
+    let ring = rad - 6.0;
+    // The platter: the track round its rim, each section in its colour (the part played bright),
+    // or the deck's colour without sections.
+    p.circle_filled(c, rad, shade(t.window_bg, -0.02));
+    p.circle_stroke(c, rad, Stroke::new(1.0, t.border));
+    let arc = |from: f32, to: f32, stroke: Stroke| {
+        let n = ((to - from) * 160.0).ceil().max(1.0) as usize;
         let pts: Vec<egui::Pos2> = (0..=n)
             .map(|k| {
-                let a = k as f32 / 96.0 * std::f32::consts::TAU;
+                let a = (from + (to - from) * k as f32 / n as f32) * std::f32::consts::TAU;
                 c + vec2(a.sin(), -a.cos()) * ring
             })
             .collect();
         if pts.len() > 1 {
-            p.add(egui::Shape::line(pts, Stroke::new(3.0, tint.gamma_multiply(0.85))));
+            p.add(egui::Shape::line(pts, stroke));
         }
+    };
+    let mut here = None;
+    if let Some(tr) = track {
+        let frames = tr.frames().max(1) as f64;
+        let frac = (position / frames).clamp(0.0, 1.0) as f32;
+        let spans: Vec<(f32, f32, Color32)> = if tr.sections.is_empty() {
+            vec![(0.0, 1.0, tint)]
+        } else {
+            tr.sections.iter().map(|x| ((x.start / frames) as f32, (x.end / frames) as f32, deck_wave::section_colour(&x.label))).collect()
+        };
+        for (a, b, col) in spans {
+            let gap = 0.003;
+            let (a, b) = (a + gap, (b - gap).max(a + gap));
+            arc(a, b, Stroke::new(5.0, col.gamma_multiply(0.28)));
+            if frac > a {
+                arc(a, b.min(frac), Stroke::new(5.0, col));
+            }
+        }
+        here = deck_wave::phrase(tr, position, app.decks_view.phrase_bars(d));
     }
-    // Inside the ring: a dark disc with the tempo, the pitch and its range; a dot runs round its
-    // edge once a bar (once every two seconds without a grid).
-    let disc = rad - 16.0;
-    p.circle_filled(c, disc, shade(t.window_bg, if resp.dragged() { 0.1 } else { 0.0 }));
-    p.circle_stroke(c, disc, Stroke::new(1.5, t.border));
+    // Inside: a dark disc; a dot runs round its edge once a bar (every two seconds without a
+    // grid).
+    let disc = ring - 9.0;
+    p.circle_filled(c, disc, shade(t.window_bg, if resp.dragged() { 0.08 } else { -0.04 }));
     let turn = match track.and_then(|tr| tr.grid.as_ref()) {
         Some(g) => g.beat_at(position) / 4.0,
         None => position / app.engine.session().sample_rate.as_f64().max(1.0) / 2.0,
     };
     let a = (turn.fract() * std::f64::consts::TAU) as f32;
     let live = s.playing || s.previewing;
-    p.circle_filled(c + vec2(a.sin(), -a.cos()) * (disc - 6.0), 4.0, if live { Color32::WHITE } else { t.text_dim });
+    p.circle_filled(c + vec2(a.sin(), -a.cos()) * (disc - 7.0), 4.5, if live { Color32::WHITE } else { t.text_dim });
     if track.is_some() {
-        let bpm = if s.bpm > 0.0 { format!("{:.2}", s.bpm) } else { track.and_then(|tr| tr.bpm).map_or_else(|| "–".into(), |b| format!("{b:.2}")) };
-        let size = (disc * 0.36).clamp(14.0, 26.0);
-        p.text(c - vec2(0.0, size * 0.15), Align2::CENTER_CENTER, bpm, mono(size), if s.synced { tint } else { t.text });
-        let pitch = format!("{:+.1} %  ±{:.0}", s.pitch * 100.0, s.range.max(PITCH_RANGES[0]) * 100.0);
-        p.text(c + vec2(0.0, size * 0.75), Align2::CENTER_CENTER, pitch, mono((size * 0.45).max(9.0)), t.text_dim);
+        // The pitch, the tempo large, a rule, and the section with the bars to the next.
+        let big = (disc * 0.34).clamp(14.0, 34.0);
+        let bpm = if s.bpm > 0.0 { format!("{:.1}", s.bpm) } else { track.and_then(|tr| tr.bpm).map_or_else(|| "–".into(), |b| format!("{b:.1}")) };
+        p.text(c - vec2(0.0, big * 1.05), Align2::CENTER_CENTER, format!("{:+.1} %", s.pitch * 100.0), mono((big * 0.4).max(9.0)), t.text_dim);
+        p.text(c - vec2(0.0, big * 0.32), Align2::CENTER_CENTER, bpm, mono(big), if s.synced { tint } else { t.text });
+        let rule = disc * 0.55;
+        p.hline(c.x - rule..=c.x + rule, c.y + big * 0.28, Stroke::new(1.0, t.border));
+        if let Some(ph) = &here {
+            let (section, colour) = ph.section.clone().unwrap_or_else(|| (format!("Bar {}/{}", ph.bar, ph.bars), t.text_dim));
+            p.text(c + vec2(0.0, big * 0.72), Align2::CENTER_CENTER, section, regular((big * 0.6).max(10.0)), colour);
+            let count = ph.to_next.map_or_else(|| format!("-{}", ph.bars + 1 - ph.bar), |n| format!("-{n}"));
+            p.text(c + vec2(0.0, big * 1.32), Align2::CENTER_CENTER, count, mono((big * 0.55).max(10.0)), colour);
+        }
+    } else {
+        p.text(c, Align2::CENTER_CENTER, if live { "NUDGE" } else { "SEARCH" }, bold(9.0), t.text_dim.gamma_multiply(0.7));
     }
-    p.text(c + vec2(0.0, disc * 0.62), Align2::CENTER_CENTER, if live { "NUDGE" } else { "SEARCH" }, bold(8.0), t.text_dim.gamma_multiply(0.7));
     learnable(app, ui, &resp, &[(deck_target(d, DeckControl::Jog), "")]);
-    let resp = resp.on_hover_text("Drag sideways: nudge while playing, search while stopped");
+    let resp = resp.on_hover_text("Drag sideways: nudge while playing, search while stopped. Round the rim: the track's sections");
     if track.is_some() {
         jog_drag(app, ui, &resp, d, s);
     }
