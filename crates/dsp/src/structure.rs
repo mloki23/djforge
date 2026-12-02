@@ -2,9 +2,14 @@
 //! drop and outro, from its audio and its beat grid. Quick (one pass of two filters over the
 //! audio), so a deck can show it the moment a track loads.
 //!
-//! Each bar's bass (below ~150 Hz), whole and treble energy are measured, the bars grouped into
-//! phrases of [`PHRASE_BARS`] on the grid (starting on its first downbeat, or four bars on when
-//! the music changes there), and each phrase compared with the track's loud parts:
+//! Each bar on the grid is measured (its bass below ~150 Hz, mid, treble and whole energy, its
+//! stereo width, the treble's rises and its harmony) and compared with every other, each with the
+//! next few bars (so a chord progression compares as one): where the music before a bar line is
+//! like itself, the music after like itself, and the two unlike, a section boundary is likely
+//! (a Gaussian checkerboard along the similarity's diagonal, at 4, 8 and 16 bars). The sections
+//! are the boundaries that fit best at musical lengths (8, 16 and 32 bars most likely; a 1–2 bar
+//! fill, such as a pre-drop silence, allowed and joined to the section before, so it doesn't
+//! knock the phrases after it off). Each section is compared with the track's loud parts:
 //! - full (its bass and level near the loudest): a groove, or a drop when it follows a
 //!   breakdown or buildup;
 //! - before the first full phrase with its treble in (hats and leads): the intro; after the
@@ -52,6 +57,13 @@ const MIN_BARS: i64 = 16;
 /// One bar's mean energies.
 #[derive(Debug, Clone, Copy, Default)]
 struct Bar {
+    /// 150 Hz – 2 kHz.
+    mid: f64,
+    /// Side over mid energy (0 mono).
+    width: f64,
+    /// The treble's rises from one sixteenth of the bar to the next (snare rolls, risers).
+    flux: f64,
+    chroma: [f64; 12],
     bass: f64,
     level: f64,
     treble: f64,
@@ -75,34 +87,51 @@ pub fn sections(channels: &[&[f32]], rate: f64, first: f64, bar: f64) -> Vec<Sec
     }
     let bars = measure(channels, n, rate, first, bar, k0, k1);
     let at = |k: i64| (first + k as f64 * bar).clamp(0.0, total);
-    // Phrases from the first downbeat, else four bars on when the music changes more there.
-    let offset = if boundary_change(&bars, k0, 4) > 1.3 * boundary_change(&bars, k0, 0) { 4 } else { 0 };
-    let mut phrases: Vec<(i64, i64)> = Vec::new();
-    let mut k = k0;
-    while k < k1 {
-        let next = (k - offset).div_euclid(PHRASE_BARS) * PHRASE_BARS + offset + PHRASE_BARS;
-        let next = if next - k < 1 { k + 1 } else { next };
-        phrases.push((k, next.min(k1)));
-        k = next.min(k1);
-    }
-    // A stub (under half a phrase) at either end joins its neighbour.
-    if phrases.len() > 1
-        && let (Some(&(a, b)), Some(&(_, d))) = (phrases.first(), phrases.get(1))
-        && b - a < PHRASE_BARS / 2
-    {
-        phrases.drain(..2);
-        phrases.insert(0, (a, d));
-    }
-    if phrases.len() > 1
-        && let Some(&(c, d)) = phrases.last()
-        && d - c < PHRASE_BARS / 2
-    {
-        phrases.pop();
-        if let Some(l) = phrases.last_mut() {
-            l.1 = d;
+    // Where the music changes: bars compared with each other (each with the next few), the
+    // sections chosen to fit those changes at musical lengths.
+    let nov = novelty(&similarity(&describe(&bars)), &bars);
+
+    let segments = segment(&nov, &bars);
+    let phrases: Vec<(i64, i64)> = segs_abs(&segments, k0);
+    // Labelled 8 bars at a time from each section's start (as the DJ counts phrases), fills
+    // left out: the labels follow the track's own loud parts bar for bar.
+    let is_fill = |&(a, b): &(i64, i64)| b - a <= FILL_BARS;
+    let mut units: Vec<(i64, i64)> = Vec::new();
+    for seg in phrases.iter().filter(|x| !is_fill(x)) {
+        let (a, b) = *seg;
+        let mut k = a;
+        while k < b {
+            let e = (k + PHRASE_BARS).min(b);
+            match units.last_mut() {
+                // A stub under half a phrase joins the one before it in its section.
+                Some(last) if e - k < PHRASE_BARS / 2 && last.1 == k && k > a => last.1 = e,
+                _ => units.push((k, e)),
+            }
+            k = e;
         }
     }
-    let labels = label(&phrases.iter().map(|&(a, b)| features(&bars, k0, a, b)).collect::<Vec<_>>());
+    let unit_labels = label(&units.iter().map(|&(a, b)| features(&bars, k0, a, b)).collect::<Vec<_>>());
+
+    // Each unit is a phrase; a fill takes the label of what comes before it.
+    let mut phrases: Vec<(i64, i64)> = Vec::new();
+    let mut labels: Vec<&'static str> = Vec::new();
+    let mut u = units.iter().zip(unit_labels).peekable();
+    for seg in &segs_abs(&segments, k0) {
+        if is_fill(seg) {
+            let l = labels.last().copied().unwrap_or("intro");
+            phrases.push(*seg);
+            labels.push(l);
+            continue;
+        }
+        while let Some((&(a, b), l)) = u.peek().copied() {
+            if a >= seg.1 {
+                break;
+            }
+            phrases.push((a, b));
+            labels.push(l);
+            u.next();
+        }
+    }
     let mut out: Vec<Section> = Vec::new();
     for (&(a, b), l) in phrases.iter().zip(labels) {
         match out.last_mut() {
@@ -126,28 +155,70 @@ fn measure(channels: &[&[f32]], n: usize, rate: f64, first: f64, bar: f64, k0: i
     let (a_bass, a_treble) = (pole(BASS_HZ), pole(TREBLE_HZ));
     let (mut b1, mut b2, mut t1) = (0.0f64, 0.0f64, 0.0f64);
     let count = usize::try_from(k1 - k0).unwrap_or(0);
-    let mut sums = vec![(Bar::default(), 0usize); count];
+    let mut sums = vec![(Bar::default(), 0usize, 0.0f64); count];
+    // Treble per sixteenth of a bar (for its flux).
+    let sixteenth = (bar / 16.0).max(1.0);
+    let (mut six_k, mut six_e, mut last_six) = (i64::MIN, 0.0f64, None::<f64>);
     let ch = channels.len().max(1) as f64;
+    let (l, r) = (channels.first().copied().unwrap_or(&[]), channels.get(1).copied());
+    let mut mono = Vec::with_capacity(n);
     for i in 0..n {
         let x = channels.iter().map(|c| c.get(i).copied().unwrap_or(0.0)).map(f64::from).sum::<f64>() / ch;
         let x = if x.is_finite() { x } else { 0.0 };
+        mono.push(x as f32);
         // Two one-pole low-passes for the bass; the treble is what a third leaves above it.
         b1 = x + a_bass * (b1 - x);
         b2 = b1 + a_bass * (b2 - b1);
         t1 = x + a_treble * (t1 - x);
         let hi = x - t1;
+        let mid = t1 - b2;
+        let side = match r {
+            Some(r) => (f64::from(l.get(i).copied().unwrap_or(0.0)) - f64::from(r.get(i).copied().unwrap_or(0.0))) / 2.0,
+            None => 0.0,
+        };
+        let side = if side.is_finite() { side } else { 0.0 };
         let k = ((i as f64 - first) / bar).floor() as i64 - k0;
-        if let Some((s, c)) = usize::try_from(k).ok().and_then(|k| sums.get_mut(k)) {
+        // The treble's sixteenths: a new one, its rise over the last added to its bar.
+        let sk = ((i as f64 - first) / sixteenth).floor() as i64;
+        if sk != six_k {
+            if let Some(prev) = last_six.filter(|_| six_k != i64::MIN) {
+                let rise = (six_e - prev).max(0.0);
+                let bk = ((six_k as f64 * sixteenth) / bar).floor() as i64 - k0;
+                if let Some((s, _, _)) = usize::try_from(bk).ok().and_then(|k| sums.get_mut(k)) {
+                    s.flux += rise;
+                }
+            }
+            if six_k != i64::MIN {
+                last_six = Some(six_e);
+            }
+            six_k = sk;
+            six_e = 0.0;
+        }
+        six_e += hi * hi;
+        if let Some((s, c, side_e)) = usize::try_from(k).ok().and_then(|k| sums.get_mut(k)) {
             s.bass += b2 * b2;
+            s.mid += mid * mid;
             s.level += x * x;
             s.treble += hi * hi;
+            *side_e += side * side;
             *c += 1;
         }
     }
     sums.into_iter()
-        .map(|(s, c)| {
+        .enumerate()
+        .map(|(k, (s, c, side_e))| {
             let c = c.max(1) as f64;
-            Bar { bass: s.bass / c, level: s.level / c, treble: s.treble / c }
+            let level = s.level / c;
+            let start = first + (k0 + k as i64) as f64 * bar;
+            Bar {
+                bass: s.bass / c,
+                mid: s.mid / c,
+                level,
+                treble: s.treble / c,
+                width: (side_e / c / level.max(1e-12)).min(4.0),
+                flux: s.flux / c * sixteenth,
+                chroma: chroma(&mono, rate, start, bar),
+            }
         })
         .collect()
 }
@@ -156,27 +227,244 @@ fn db(x: f64) -> f64 {
     10.0 * x.max(1e-12).log10()
 }
 
-/// How much the music changes across the phrase starts (phrases from bar `offset`): the bass
-/// and level of the two bars either side, in dB.
-fn boundary_change(bars: &[Bar], k0: i64, offset: i64) -> f64 {
-    let get = |k: i64| usize::try_from(k - k0).ok().and_then(|i| bars.get(i));
-    let mean = |a: i64, b: i64| {
-        let v: Vec<&Bar> = (a..b).filter_map(get).collect();
-        let n = v.len().max(1) as f64;
-        (db(v.iter().map(|x| x.bass).sum::<f64>() / n), db(v.iter().map(|x| x.level).sum::<f64>() / n))
-    };
-    let last = k0 + bars.len() as i64;
-    let mut k = offset + PHRASE_BARS;
-    let mut sum = 0.0;
-    while k + 2 <= last {
-        if k - 2 >= k0 {
-            let (b0, l0) = mean(k - 2, k);
-            let (b1, l1) = mean(k, k + 2);
-            sum += (b1 - b0).abs() + (l1 - l0).abs();
+/// Bars each shingle stacks (a 4-bar progression compares as one).
+const SHINGLE: usize = 4;
+/// The novelty kernels' half-widths (bars).
+const KERNELS: [usize; 3] = [4, 8, 16];
+/// Section lengths (bars) and how likely each is (log-prior): 8, 16, 32 the most; 1–2 bar fills
+/// (a pre-drop silence, a snare fill) rare but allowed.
+const LENGTHS: [(usize, f64); 18] = [
+    (1, -2.5),
+    (2, -2.0),
+    (4, -1.2),
+    (6, -1.8),
+    (8, 0.0),
+    (10, -1.8),
+    (12, -1.4),
+    (14, -1.6),
+    (16, 0.0),
+    (18, -1.6),
+    (20, -1.4),
+    (24, -0.9),
+    (28, -1.4),
+    (32, 0.0),
+    (40, -1.2),
+    (48, -0.7),
+    (56, -1.0),
+    (64, -0.4),
+];
+/// The least the novelty's spread (median to 90th percentile) is taken as, in its raw units.
+const NOVELTY_SPAN: f64 = 0.25;
+/// What a boundary costs: one is kept where the music changes more than this (in the novelty's
+/// own scale: 0 its median, 1 its 90th percentile).
+const BOUNDARY_COST: f64 = 0.8;
+/// A first or last section of any length up to this (an intro's pickup, an ending) costs this.
+const LOOSE_END_BARS: usize = 64;
+const LOOSE_END_PRIOR: f64 = -0.6;
+/// Sections this short or shorter are fills: they join the section before.
+const FILL_BARS: i64 = 2;
+/// How much quieter (dB) than its neighbours a fill is.
+const FILL_DB: f64 = 3.0;
+/// The harmony (chroma) beside the energies when bars are compared.
+const CHROMA_WEIGHT: f64 = 0.7;
+
+/// Each bar's description for comparing: its energies (dB, z-scored over the track), its
+/// stereo width and treble flux, and its harmony (unit chroma).
+fn describe(bars: &[Bar]) -> Vec<Vec<f64>> {
+    let cols: [fn(&Bar) -> f64; 6] = [|b| db(b.bass), |b| db(b.mid), |b| db(b.treble), |b| db(b.level), |b| b.width, |b| db(b.flux)];
+    let n = bars.len().max(1) as f64;
+    let stats: Vec<(f64, f64)> = cols
+        .iter()
+        .map(|f| {
+            let m = bars.iter().map(f).sum::<f64>() / n;
+            let sd = (bars.iter().map(|b| (f(b) - m).powi(2)).sum::<f64>() / n).sqrt().max(1.0);
+            (m, sd)
+        })
+        .collect();
+    bars.iter()
+        .map(|b| {
+            let mut v: Vec<f64> = cols.iter().zip(&stats).map(|(f, (m, sd))| (f(b) - m) / sd).collect();
+            v.extend(b.chroma.iter().map(|c| c * CHROMA_WEIGHT));
+            v
+        })
+        .collect()
+}
+
+/// The cosine similarity of every pair of bars' shingles (each bar with the next few).
+fn similarity(desc: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = desc.len();
+    let shingle =
+        |i: usize| -> Vec<f64> { (0..SHINGLE).flat_map(|k| desc.get((i + k).min(n.saturating_sub(1))).cloned().unwrap_or_default()).collect() };
+    let sh: Vec<Vec<f64>> = (0..n).map(shingle).collect();
+    let norms: Vec<f64> = sh.iter().map(|v| v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-9)).collect();
+    let mut s = vec![vec![0.0; n]; n];
+    for i in 0..n {
+        for j in i..n {
+            let (a, b) = (sh.get(i), sh.get(j));
+            let dot = a.zip(b).map_or(0.0, |(a, b)| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>());
+            let v = dot / (norms.get(i).copied().unwrap_or(1.0) * norms.get(j).copied().unwrap_or(1.0));
+            if let Some(r) = s.get_mut(i).and_then(|r| r.get_mut(j)) {
+                *r = v;
+            }
+            if let Some(r) = s.get_mut(j).and_then(|r| r.get_mut(i)) {
+                *r = v;
+            }
         }
-        k += PHRASE_BARS;
     }
-    sum
+    s
+}
+
+/// How much the music changes at each bar line (index b: between bars b−1 and b): a Gaussian
+/// checkerboard along the similarity's diagonal at several scales, with the bass's and level's
+/// jumps, scaled so its median is 0 and its 90th percentile 1.
+fn novelty(s: &[Vec<f64>], bars: &[Bar]) -> Vec<f64> {
+    let n = s.len();
+    let at = |i: isize, j: isize| -> Option<f64> {
+        let (i, j) = (usize::try_from(i).ok()?, usize::try_from(j).ok()?);
+        s.get(i)?.get(j).copied()
+    };
+    let mut nov = vec![0.0; n + 1];
+    for (b, out) in nov.iter_mut().enumerate().take(n).skip(1) {
+        let mut sum = 0.0;
+        for &l in &KERNELS {
+            let sigma = l as f64 / 2.0;
+            let (mut acc, mut weight) = (0.0, 0.0);
+            let l = l as isize;
+            for u in -l..l {
+                for v in -l..l {
+                    let (uu, vv) = (u as f64 + 0.5, v as f64 + 0.5);
+                    let g = (-(uu * uu + vv * vv) / (2.0 * sigma * sigma)).exp();
+                    let sign = if (u < 0) == (v < 0) { 1.0 } else { -1.0 };
+                    if let Some(x) = at(b as isize + u, b as isize + v) {
+                        acc += sign * g * x;
+                        weight += g;
+                    }
+                }
+            }
+            if weight > 0.0 {
+                sum += acc / weight;
+            }
+        }
+        // The bass and level against the bar before: a drop's arrival is the loudest change, and
+        // it is at its own bar line.
+        let jump = |f: fn(&Bar) -> f64| match (bars.get(b), bars.get(b.wrapping_sub(1))) {
+            (Some(x), Some(y)) => ((db(f(x)) - db(f(y))).abs() / 6.0).min(1.5),
+            _ => 0.0,
+        };
+        *out = sum / KERNELS.len() as f64 + 0.8 * jump(|x| x.bass) + 0.3 * jump(|x| x.level);
+    }
+    let mut sorted: Vec<f64> = nov.iter().copied().skip(1).take(n.saturating_sub(1)).collect();
+    sorted.sort_by(f64::total_cmp);
+    let q = |f: f64| sorted.get(((sorted.len().saturating_sub(1)) as f64 * f).round() as usize).copied().unwrap_or(0.0);
+    let (med, p90) = (q(0.5), q(0.9));
+    // At least NOVELTY_SPAN: a track that barely changes has no strong boundaries.
+    let span = (p90 - med).max(NOVELTY_SPAN);
+    nov.iter().map(|x| (x - med) / span).collect()
+}
+
+/// The sections (bar index ranges, 0-based) best fitting the novelty: dynamic programming over
+/// the bar lines, each section's length scored by [`LENGTHS`] and each boundary by its novelty
+/// less [`BOUNDARY_COST`]; the first and the last section may be any length.
+fn segment(nov: &[f64], bars: &[Bar]) -> Vec<(usize, usize)> {
+    let n = bars.len();
+    // A fill (a bar or two) is a pre-drop silence or a break in the beat: quieter than the bars
+    // either side of it. Anything else that short is unlikely.
+    let level = |r: std::ops::Range<usize>| {
+        let v: Vec<f64> = r.filter_map(|k| bars.get(k)).map(|b| b.level).collect();
+        db(v.iter().sum::<f64>() / v.len().max(1) as f64)
+    };
+    let fill_prior = |i: usize, j: usize, prior: f64| {
+        let quiet = level(i..j);
+        let quieter = (i == 0 || quiet < level(i.saturating_sub(1)..i) - FILL_DB) && (j >= n || quiet < level(j..j + 1) - FILL_DB);
+        if quieter { prior } else { prior - 2.0 }
+    };
+    let mut best = vec![f64::NEG_INFINITY; n + 1];
+    let mut from = vec![0usize; n + 1];
+    if let Some(b) = best.get_mut(0) {
+        *b = 0.0;
+    }
+    for j in 1..=n {
+        let gain = if j == n { 0.0 } else { nov.get(j).copied().unwrap_or(0.0) - BOUNDARY_COST };
+        let mut consider = |i: usize, prior: f64| {
+            let base = best.get(i).copied().unwrap_or(f64::NEG_INFINITY);
+            if base.is_finite() {
+                let v = base + gain + prior;
+                if best.get(j).is_some_and(|b| v > *b) {
+                    if let Some(b) = best.get_mut(j) {
+                        *b = v;
+                    }
+                    if let Some(f) = from.get_mut(j) {
+                        *f = i;
+                    }
+                }
+            }
+        };
+        for &(d, prior) in &LENGTHS {
+            if d <= j {
+                let prior = if d as i64 <= FILL_BARS { fill_prior(j - d, j, prior) } else { prior };
+                consider(j - d, prior);
+            }
+        }
+        // A loose first or last section.
+        if j <= LOOSE_END_BARS {
+            consider(0, LOOSE_END_PRIOR);
+        }
+        if j == n {
+            for i in n.saturating_sub(LOOSE_END_BARS)..n {
+                consider(i, LOOSE_END_PRIOR);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut j = n;
+    let mut guard = 0;
+    while j > 0 && guard <= n {
+        let i = from.get(j).copied().unwrap_or(0);
+        out.push((i, j));
+        j = i;
+        guard += 1;
+    }
+    out.reverse();
+    out
+}
+
+/// Each bar's harmony: the energy of the notes (C to B, octaves folded) heard over its beats,
+/// 80 Hz to 2 kHz, as a unit vector (zero for silence).
+fn chroma(mono: &[f32], rate: f64, start: f64, bar: f64) -> [f64; 12] {
+    const N: usize = 4096;
+    let mut planner = rustfft::FftPlanner::<f64>::new();
+    let fft = planner.plan_fft_forward(N);
+    let mut out = [0.0f64; 12];
+    let mut buf = vec![rustfft::num_complex::Complex::new(0.0, 0.0); N];
+    for beat in 0..4 {
+        let c = start + bar * (beat as f64 + 0.5) / 4.0;
+        let s0 = (c - N as f64 / 2.0).max(0.0) as usize;
+        for (k, z) in buf.iter_mut().enumerate() {
+            let w = 0.5 - 0.5 * (std::f64::consts::TAU * k as f64 / N as f64).cos();
+            *z = rustfft::num_complex::Complex::new(f64::from(mono.get(s0 + k).copied().unwrap_or(0.0)) * w, 0.0);
+        }
+        fft.process(&mut buf);
+        for (k, z) in buf.iter().enumerate().take(N / 2).skip(1) {
+            let f = k as f64 * rate / N as f64;
+            if !(80.0..=2000.0).contains(&f) {
+                continue;
+            }
+            let pc = ((12.0 * (f / 440.0).log2()).round() as i64 + 9).rem_euclid(12) as usize;
+            if let Some(o) = out.get_mut(pc) {
+                *o += z.norm_sqr();
+            }
+        }
+    }
+    let norm = out.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if norm > 1e-12 {
+        out.iter_mut().for_each(|x| *x /= norm);
+    }
+    out
+}
+
+/// The sections as absolute bar indices.
+fn segs_abs(segments: &[(usize, usize)], k0: i64) -> Vec<(i64, i64)> {
+    segments.iter().map(|&(a, b)| (k0 + a as i64, k0 + b as i64)).collect()
 }
 
 /// A phrase's energies (bars `a..b`) and whether it climbs.
@@ -319,7 +607,8 @@ mod tests {
                 x += hats * noise() * (-((in_beat + 0.25) % 0.5) / 0.03).exp();
                 x += pad * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
                 if riser {
-                    x += 0.6 * (i as f32 / n as f32).powi(2) * noise();
+                    // A riser: from a hiss to loud (as a real build starts with something).
+                    x += (0.1 + 0.5 * (i as f32 / n as f32).powi(2)) * noise();
                 }
                 out.push(x);
             }
@@ -362,6 +651,22 @@ mod tests {
         );
         let s = sections(&[&audio], RATE, 0.0, BAR);
         assert_eq!(labels(&s), vec![("intro", 0), ("buildup", 16), ("drop", 24), ("outro", 40)]);
+    }
+
+    #[test]
+    fn a_one_bar_silence_before_the_drop_joins_the_buildup_and_the_drop_starts_after_it() {
+        let audio = track(
+            &[
+                (16, 0.8, 0.0, 0.2, 0.0, false),   // intro
+                (8, 0.0, 0.0, 0.0, 0.05, true),    // buildup: a riser
+                (1, 0.0, 0.0, 0.0, 0.0, false),    // the pre-drop silence
+                (16, 0.8, 0.45, 0.35, 0.1, false), // drop, on bar 25
+                (16, 0.8, 0.0, 0.2, 0.0, false),   // outro
+            ],
+            0,
+        );
+        let s = sections(&[&audio], RATE, 0.0, BAR);
+        assert_eq!(labels(&s), vec![("intro", 0), ("buildup", 16), ("drop", 25), ("outro", 41)]);
     }
 
     #[test]
