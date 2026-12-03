@@ -110,7 +110,7 @@ fn the_dialog_starts_a_prep_and_stepping_the_app_completes_it() {
     let mut want: Vec<String> = FIXTURES.iter().map(|f| f.to_string()).chain(["prep-report.txt".into()]).collect();
     want.sort();
     assert_eq!(names_in(&out), want);
-    // Every track was analysed by the app's analysis, not mixforge's sidecar.
+    // Every track was analysed by the app's analysis (the fake here).
     assert_eq!(analysed.lock().unwrap().len(), 3);
     // Like a bounce, a prep started from its dialog doesn't go through the command journal.
     assert_eq!(h.state().engine.journal.len(), journaled);

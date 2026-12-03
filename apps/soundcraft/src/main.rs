@@ -213,7 +213,7 @@ fn prefs_enabled() -> bool {
     std::env::var_os("SOUNDCRAFT_NO_PREFS").is_none()
 }
 
-/// The decks' library and mixforge for agents ([`soundcraft_engine::settings::set_up_library`]).
+/// The decks' library and djforge's analysis ([`soundcraft_engine::settings::set_up_library`]).
 fn set_up_library(engine: &mut Engine) {
     soundcraft_engine::settings::set_up_library(engine);
 }
@@ -342,10 +342,6 @@ fn main() -> eframe::Result {
         Ok(cache) => engine.set_stems(cache, soundcraft_engine::cmd::stems::demucs_runner()),
         Err(e) => log::warn!("no stem cache: {e}"),
     }
-    // Set exports write into Mixxx's library through mixforge; only the app's entry points set it.
-    engine.set_mixxx_runner(soundcraft_engine::cmd::mixforge_mixxx_runner());
-    // Files loaded into Session view slots are gridded by mixforge's analysis.
-    engine.set_analyse(soundcraft_engine::cmd::prep_mixforge_analysis());
     set_up_library(&mut engine);
     let prefs = load_prefs().unwrap_or_default();
     let mut options = eframe::NativeOptions {

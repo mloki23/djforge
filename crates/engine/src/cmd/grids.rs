@@ -1,5 +1,4 @@
-//! djforge's own analysis of a track, for files mixforge hasn't analysed or can't (it isn't set
-//! up): its beat grid ([`soundcraft_beats`]: the signal's analysis, guided by the beat_this beat
+//! djforge's analysis of a track: its beat grid ([`soundcraft_beats`]: the signal's analysis, guided by the beat_this beat
 //! tracker when its model is found), key ([`soundcraft_dsp::tonal`]), loudness and energy level
 //! ([`soundcraft_dsp::energy`]). It is kept in the grid cache (`%LOCALAPPDATA%\djforge\grids` in
 //! the app) under the file's size and time, so each file is analysed once. Music files are only
@@ -29,9 +28,10 @@ pub(crate) struct GridPlan {
 }
 
 impl crate::Engine {
-    /// Where djforge's own grids are kept: decks then analyse a file mixforge has no grid of,
-    /// the beat tracker guiding the analysis when `beat_tracker` and its model is found.
+    /// Where djforge's grids are kept: decks then analyse a file with no grid kept, the beat
+    /// tracker guiding the analysis when `beat_tracker` and its model is found.
     pub fn set_grid_cache(&mut self, dir: PathBuf, beat_tracker: bool) {
+        self.library.set_own(dir.clone());
         self.grid_cache = Some((dir, beat_tracker));
     }
 }
@@ -151,6 +151,45 @@ fn keep(cache: &Path, path: &str, stamp: (u64, i64), a: &Analysis, guided: bool)
     }
 }
 
+/// Keeps a made-up analysis of the file at `path` in the grid cache `cache`, as if djforge had
+/// made it: a steady grid of `bpm` from `first_downbeat` over `duration` seconds, Camelot `key`,
+/// energy `level` and `sections` (first bar from the first downbeat, label). For tests that need
+/// an analysed library without analysing; only the cache is written. False when the file isn't
+/// there.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn keep_made_up(
+    cache: &Path,
+    path: &str,
+    bpm: f64,
+    first_downbeat: f64,
+    duration: f64,
+    key: Option<&str>,
+    level: Option<u8>,
+    sections: &[(i64, &str)],
+) -> bool {
+    let Some(stamp) = crate::io::size_and_mtime(path) else { return false };
+    let grid = Grid {
+        bpm,
+        first_downbeat,
+        drift_ms: Some(0.0),
+        steady: true,
+        downbeat_confidence: 1.0,
+        audio_start: first_downbeat,
+        audio_end: duration,
+        duration,
+    };
+    let energy = level.map(|level| Energy { level, lufs: -9.0, loud_lufs: -7.0, brightness: 0.2 });
+    let a = Analysis {
+        grid: Some(grid),
+        key: key.map(|k| (k.to_string(), 0.9)),
+        energy,
+        sections: Some(sections.iter().map(|(b, l)| (*b, (*l).to_string())).collect()),
+    };
+    keep(cache, path, stamp, &a, false);
+    true
+}
+
 /// djforge's analysis of the file at `path` (its audio `channels` at `rate`, on the gapless
 /// timeline): the kept one, else (when the plan allows) made and kept. `None`: none kept and
 /// none to be made, or nothing found (too little audio), or cancelled.
@@ -257,6 +296,52 @@ pub(crate) fn analysis_of_file(plan: &GridPlan, path: &str, cancel: &AtomicBool)
         return Ok(Some(a));
     }
     analysis_for(plan, path, Some(stamp), &buf.channels, f64::from(RATE), cancel).map(Some).ok_or_else(|| "nothing to analyse in it".to_string())
+}
+
+/// djforge's analysis as prep, the decks, Session view slots and `dj.analyze` take it, kept in
+/// the grid cache at `cache`: `{path, bpm, first_downbeat, steady, camelot, key, key_confidence,
+/// energy, lufs, duration}`. Its times count an MP3's priming (the encoder's delay a gapless
+/// decoder drops), as Rekordbox and the session's warp maps read the file; the decks take it off
+/// again. Only the app's entry points make one (tests give a fake), so no test writes the app's
+/// cache.
+pub fn own_analysis(cache: PathBuf, beat_tracker: bool) -> super::prep::Analyse {
+    std::sync::Arc::new(move |path: &str, stop: &dyn Fn() -> bool| {
+        if stop() {
+            return Err(super::dj::STOPPED.to_string());
+        }
+        let plan = GridPlan { cache: cache.clone(), analyse: true, beat_tracker, again: false };
+        let a = analysis_of_file(&plan, path, &AtomicBool::new(false))?.ok_or("over 15 minutes long (a DJ mix): left out of the analysis")?;
+        if stop() {
+            return Err(super::dj::STOPPED.to_string());
+        }
+        let is_mp3 = Path::new(path).extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("mp3"));
+        let priming = if is_mp3 {
+            crate::io::read_head(Path::new(path), 1 << 20)
+                .ok()
+                .and_then(|h| soundcraft_audio_io::mp3gain::gapless_priming(&h))
+                .filter(|(_, r)| *r > 0)
+                .map_or(0.0, |(n, r)| f64::from(n) / f64::from(r))
+        } else {
+            0.0
+        };
+        let mut v = analysis_value(&a, priming).ok_or("no beat grid found")?;
+        if let Some(o) = v.as_object_mut() {
+            o.insert("path".into(), json!(path));
+        }
+        Ok(v)
+    })
+}
+
+/// Analysis `a` as JSON, its times `shift` seconds later: `{bpm, first_downbeat, audio_end,
+/// steady, camelot, key, key_confidence, energy, lufs, duration, sections: [{bar, label}]}`;
+/// `None` without a grid.
+pub(crate) fn analysis_value(a: &Analysis, shift: f64) -> Option<Value> {
+    let g = a.grid.as_ref()?;
+    let key = a.key.as_ref().map(|k| &k.0);
+    let sections: Vec<Value> = a.sections.iter().flatten().map(|(bar, label)| json!({"bar": bar, "label": label})).collect();
+    Some(json!({"bpm": g.bpm, "first_downbeat": g.first_downbeat + shift, "audio_end": g.audio_end + shift, "steady": g.steady,
+        "camelot": key, "key": key, "key_confidence": a.key.as_ref().map(|k| k.1), "energy": a.energy.map(|e| e.level),
+        "lufs": a.energy.map(|e| e.lufs), "duration": g.duration, "sections": sections}))
 }
 
 /// One file's analysis for the job: `Ok(Some(row))` analysed (or kept already), `Ok(None)` left

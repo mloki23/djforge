@@ -1,23 +1,20 @@
-//! The library the decks load from (`library.*`): mixforge's library, read only, and folders of
-//! audio files.
+//! The library the decks load from (`library.*`): the audio files in the browser's folders (the
+//! user's Music folder and the folders they add, kept in the app's preferences), each with
+//! djforge's analysis (its grid cache, [`super::grids`]) and Mixed In Key's key and energy
+//! (`MIKStore.db`, only ever read: see `soundcraft_library`; MIK's win).
 //!
-//! mixforge's `library.db` holds each analysed file's grid, key and length (see
-//! `soundcraft_library`), and Mixed In Key's `MIKStore.db` its key and energy (MIK's win, as
-//! mixforge has it). The app names them ([`Engine::set_library`], [`Engine::set_mik_library`]);
-//! nothing else does, so no test reaches the real ones. They are read off the UI thread
-//! ([`Engine::poll_library`]) and kept until their files change and then stand still for a
-//! moment (mixforge may be writing); listings meanwhile give the last read's rows.
+//! The app names the folders and MIK's database ([`Engine::set_library_folders`],
+//! [`Engine::set_mik_library`]); nothing else does, so no test reaches the real ones. The folders
+//! are looked through, and the library put together, off the UI thread
+//! ([`Engine::poll_library`]): again when the folders' files, djforge's analyses or MIK's
+//! database change (and then stand still a moment); listings meanwhile give the last read's rows.
 //!
-//! A folder lists its audio files without decoding them: mixforge's analysis joins them by path,
-//! and the tags of the files a page returns fill in what it lacks. The folders offered as roots
-//! are the user's Music folder and the folders they add (kept in the app's preferences).
+//! A folder lists its audio files without decoding them: the analysis joins them by path, and
+//! the tags of the files a page returns fill in what it lacks.
 //!
-//! `deck.load` asks [`analysis_for`] first: a fresh row gives the grid, key and mix points with
-//! no sidecar run.
-//!
-//! A listing looks at the files it returns (are they there, changed, their tags) and a folder's
-//! is read from disk: on a network drive or a sleeping disk that takes a while, so the app runs
-//! them off the UI thread ([`Engine::start_library_query`]); the commands run them in place.
+//! A listing looks at the files it returns (are they there, their tags) and a folder's is read
+//! from disk: on a network drive or a sleeping disk that takes a while, so the app runs them off
+//! the UI thread ([`Engine::start_library_query`]); the commands run them in place.
 
 use super::*;
 use crate::cmd;
@@ -45,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library List",
             [],
             None,
-            "{source?, folder?, crate?, query?, bpm_min?, bpm_max?, keys?, energy_min?, energy_max?, status?, sort?, desc?, offset?, limit?} — tracks to load on the decks: mixforge's library (read only; what it analysed) or the audio files (mp3, wav, flac, aiff, m4a, ogg) directly in a folder, joined to mixforge's analysis by path. source?: mixforge|folder|crate (default mixforge), folder? (for source folder), crate? (for source crate: its name; its tracks in the crate's order unless sorted, each with `why` it is there when given; see crate.*), query? (words that must all be in the title, artist or file name, any case), bpm_min?/bpm_max? (the track's own tempo), keys? (Camelot keys, any of them: \"8A\" or [\"8A\", \"9A\"]), energy_min?/energy_max? (1–10), status?: any|analysed|unanalysed (a folder's files mixforge hasn't analysed; tracks lacking a value a filter asks about are left out), long?: bool (default false: DJ mixes over 15 minutes are left out, and counted in `long_hidden`; a crate lists all it holds), removed?: hide|show|only (default hide: tracks taken out of djforge's library with library.remove_tracks are left out, and counted in `removed_hidden`; show lists them too, only lists just them; each row says `removed`; a crate lists all it holds), sort?: title|artist|bpm|key|energy|length|name (default title; key in Camelot order; unknowns last), desc?: bool, offset? (default 0), limit? (default 200, at most 1000). Returns {source, total, offset, rows: [{path, name, title, artist, bpm, key (Camelot), key_source: mik|mixforge|tag|null, energy (1–10), energy_source: mik|mixforge|tag|null, length_s, analysed, stale (the file changed since mixforge analysed it), outdated (analysed by another mixforge version: it analyses the file again), missing (no file there)}], from_copy (the library was busy: a copy was read), loading (the libraries are being read again off the UI thread: these rows are the last read's; ask again), library_error, mik_error}, and for a folder {folder, folders: [{path, name}] (its subfolders), truncated}. Key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). A folder's files aren't decoded: sort, search and the rest use the analysis and the file names, and the tags of the rows returned fill in their title, artist, bpm, key and energy. A file reached by another path than mixforge analysed it under (a mapped drive and its network path) is listed as not analysed",
+            "{source?, folder?, crate?, query?, bpm_min?, bpm_max?, keys?, energy_min?, energy_max?, status?, sort?, desc?, offset?, limit?} — tracks to load on the decks: the library (every audio file — mp3, wav, flac, aiff, m4a, ogg — in the Music folder and the folders added, and below), the audio files directly in one folder, or a crate's tracks. source?: library|folder|crate (default library), folder? (for source folder), crate? (for source crate: its name; its tracks in the crate's order unless sorted, each with `why` it is there when given; see crate.*), query? (words that must all be in the title, artist or file name, any case), bpm_min?/bpm_max? (the track's own tempo), keys? (Camelot keys, any of them: \"8A\" or [\"8A\", \"9A\"]), energy_min?/energy_max? (1–10), status?: any|analysed|unanalysed (whether djforge has analysed it; tracks lacking a value a filter asks about are left out), long?: bool (default false: DJ mixes over 15 minutes are left out, and counted in `long_hidden`; a crate lists all it holds), removed?: hide|show|only (default hide: tracks taken out of djforge's library with library.remove_tracks are left out, and counted in `removed_hidden`; show lists them too, only lists just them; each row says `removed`; a crate lists all it holds), sort?: title|artist|bpm|key|energy|length|name (default title; key in Camelot order; unknowns last), desc?: bool, offset? (default 0), limit? (default 200, at most 1000). Returns {source, total, offset, rows: [{path, name, title, artist, bpm, key (Camelot), key_source: mik|djforge|tag|null, energy (1–10), energy_source: mik|djforge|tag|null, length_s, analysed (by djforge), missing (no file there), removed}], unanalysed, long_hidden, removed_hidden, loading (the library is being read again off the UI thread: these rows are the last read's; ask again), mik_error}, and for a folder {folder, folders: [{path, name}] (its subfolders), truncated}. Key and energy: Mixed In Key's (when the app set it up), else djforge's analysis, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). Files aren't decoded: sort, search and the rest use the analysis and the file names, and the tags of the rows returned fill in their title, artist, bpm, key and energy",
             always,
             list
         ),
@@ -72,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library Folders",
             [],
             None,
-            "{} — the folders the library browser starts from: the Music folder and the ones added (library.add_folder), each {path, name, kind: music|added, found}, and mixforge's library {path, found} (null when the app hasn't set it up)",
+            "{} — the folders the library browser starts from: the Music folder and the ones added (library.add_folder), each {path, name, kind: music|added, found}",
             always,
             folders
         ),
@@ -81,7 +78,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library Health",
             [],
             None,
-            "{folders?: bool (default true: also look through the browser's folders), limit?: 1..=10000 (default 100: entries listed per kind; the counts are complete)} — a background job (returns {job}; see job.status): what in the library needs looking after. Read only: it never changes a file or tag. Result {counts: {tracks, missing, stale, outdated, unanalysed, duplicates, key_disagreements, lacking}, missing (mixforge has a track whose file is gone), stale (the file changed since mixforge analysed it; a tag edit such as Mixed In Key's counts, and re-analysing settles it), outdated (analysed by another mixforge version), unanalysed (audio files in the folders neither mixforge nor djforge has analysed), duplicates ([{artist, title, paths}]: the same artist and title more than once), key_disagreements ([{path, title, mik, mixforge}]), lacking ([{path, title, lacks: [bpm|key|energy]}]), to_analyze (the stale, outdated and unanalysed files: give them to library.analyze), truncated (kinds with more than `limit`)}. Progress {stage, done, total}",
+            "{limit?: 1..=10000 (default 100: entries listed per kind; the counts are complete)} — a background job (returns {job}; see job.status): what in the library needs looking after. Read only: it never changes a file or tag. Result {counts: {tracks, removed, unanalysed, duplicates, key_disagreements, lacking}, unanalysed (audio files in the folders djforge hasn't analysed), duplicates ([{artist, title, paths}]: the same artist and title more than once), key_disagreements ([{path, title, mik, djforge}]: Mixed In Key's key and djforge's differ), lacking ([{path, title, lacks: [bpm|key|energy]}]), to_analyze (the unanalysed files: give them to library.analyze), truncated (kinds with more than `limit`), mik_error}. Progress {stage, done, total}",
             always,
             health
         ),
@@ -99,7 +96,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Tracks from djforge",
             [],
             None,
-            "{paths: [path] | path} — takes tracks out of djforge's library: the library, its folders, searches, crate building and suggestions leave them out (a crate the DJ put one in still lists it). The files, their tags and mixforge's library are left alone; library.restore_tracks puts them back. Kept in the app's preferences, on this computer. Returns {removed (newly), total (removed in all)}",
+            "{paths: [path] | path} — takes tracks out of djforge's library: the library, its folders, searches, crate building and suggestions leave them out (a crate the DJ put one in still lists it). The files and their tags are left alone; library.restore_tracks puts them back. Kept in the app's preferences, on this computer. Returns {removed (newly), total (removed in all)}",
             always,
             remove_tracks
         ),
@@ -124,23 +121,15 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-// ---- the database --------------------------------------------------------------------------
+// ---- Mixed In Key's database ---------------------------------------------------------------
 
 #[cfg(not(target_arch = "wasm32"))]
 mod db {
-    pub use soundcraft_library::{ANALYSIS_VERSION, MikSong, Stamp, StructureRow, TrackRow, TrackSummary, path_key};
+    pub use soundcraft_library::{MikSong, Stamp, path_key};
     use std::path::Path;
 
     pub fn stamp(db: &Path) -> Option<Stamp> {
         soundcraft_library::stamp_of(db)
-    }
-
-    pub fn summaries(db: &Path) -> Result<(Vec<TrackSummary>, bool), String> {
-        soundcraft_library::Library::new(db).summaries().map(|r| (r.value, r.from_copy)).map_err(|e| e.to_string())
-    }
-
-    pub fn track(db: &Path, path: &str) -> Result<Option<(TrackRow, Option<StructureRow>)>, String> {
-        soundcraft_library::Library::new(db).track(path).map(|r| r.value).map_err(|e| e.to_string())
     }
 
     pub fn mik(db: &Path) -> Result<Vec<MikSong>, String> {
@@ -148,42 +137,12 @@ mod db {
     }
 }
 
-/// The web has no files: no library.
+/// The web has no files: no Mixed In Key.
 #[cfg(target_arch = "wasm32")]
 mod db {
     use std::path::Path;
 
-    pub const ANALYSIS_VERSION: i64 = 9;
     pub type Stamp = ();
-
-    #[derive(Default)]
-    pub struct TrackSummary {
-        pub path: String,
-        pub size: Option<i64>,
-        pub mtime: Option<i64>,
-        pub version: Option<i64>,
-        pub title: Option<String>,
-        pub artist: Option<String>,
-        pub bpm: Option<f64>,
-        pub camelot: Option<String>,
-        pub key: Option<String>,
-        pub energy: Option<f64>,
-        pub duration: Option<f64>,
-    }
-
-    pub struct TrackRow {
-        pub path: String,
-        pub size: Option<i64>,
-        pub mtime: Option<i64>,
-        pub version: Option<i64>,
-        pub data: String,
-    }
-
-    pub struct StructureRow {
-        pub size: Option<i64>,
-        pub mtime: Option<i64>,
-        pub data: String,
-    }
 
     pub struct MikSong {
         pub file: String,
@@ -199,25 +158,15 @@ mod db {
         None
     }
 
-    const NONE: &str = "libraries can't be read on the web";
-
-    pub fn summaries(_: &Path) -> Result<(Vec<TrackSummary>, bool), String> {
-        Err(NONE.into())
-    }
-
-    pub fn track(_: &Path, _: &str) -> Result<Option<(TrackRow, Option<StructureRow>)>, String> {
-        Err(NONE.into())
-    }
-
     pub fn mik(_: &Path) -> Result<Vec<MikSong>, String> {
-        Err(NONE.into())
+        Err("Mixed In Key's library can't be read on the web".into())
     }
 }
 
 pub(crate) use db::path_key;
 
-/// How long the library's files must stand still (mixforge busy writing) before they are read
-/// again.
+/// How long what the library is made of must stand still (an analysis or MIK busy writing)
+/// before it is put together again.
 const SETTLE: std::time::Duration = std::time::Duration::from_millis(1000);
 /// How often [`Engine::poll_library`] looks at the files.
 const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
@@ -233,18 +182,13 @@ pub struct LibraryTrack {
     pub key: Option<String>,
     pub energy: Option<f64>,
     pub length_s: Option<f64>,
-    /// mixforge analysed it.
+    /// djforge analysed it (the file as it is now).
     pub analysed: bool,
-    /// Where the key and energy came from: `mik` (Mixed In Key), `mixforge`, `tag`.
+    /// Where the key and energy came from: `mik` (Mixed In Key), `djforge`, `tag`.
     pub key_source: Option<&'static str>,
     pub energy_source: Option<&'static str>,
-    /// mixforge's own key (Camelot), whatever Mixed In Key says.
-    mixforge_key: Option<String>,
-    /// mixforge's analysis version.
-    version: Option<i64>,
-    /// The file's size and time when it was analysed.
-    size: Option<i64>,
-    mtime: Option<i64>,
+    /// djforge's own key (Camelot), whatever Mixed In Key says.
+    own_key: Option<String>,
     /// Taken out of djforge's library (library.remove_tracks).
     pub removed: bool,
 }
@@ -263,22 +207,17 @@ impl LibraryTrack {
             analysed: false,
             key_source: None,
             energy_source: None,
-            mixforge_key: None,
-            version: None,
-            size: None,
-            mtime: None,
+            own_key: None,
             removed: false,
         }
     }
 
-    /// djforge's own analysis of a file mixforge hasn't analysed (kept in its grid cache): its
-    /// tempo, and its key and energy where Mixed In Key has none.
+    /// djforge's analysis of the file (kept in its grid cache): its tempo and length, and its
+    /// key and energy where Mixed In Key has none.
     fn with_own(mut self, a: Option<super::grids::Analysis>) -> Self {
         let Some(a) = a else { return self };
-        if self.analysed {
-            return self;
-        }
         self.bpm = a.grid.as_ref().map(|g| g.bpm).filter(|b| (20.0..=400.0).contains(b)).or(self.bpm);
+        self.own_key = a.key.as_ref().map(|k| k.0.clone());
         if self.key.is_none()
             && let Some((k, _)) = a.key
         {
@@ -292,17 +231,11 @@ impl LibraryTrack {
         if self.length_s.is_none() {
             self.length_s = a.grid.as_ref().map(|g| g.duration).filter(|d| *d > 0.0);
         }
-        // Analysed (by djforge), of the file as it is now.
         self.analysed = true;
-        self.version = Some(db::ANALYSIS_VERSION);
-        if let Some((size, mtime)) = crate::io::size_and_mtime(&self.path) {
-            (self.size, self.mtime) = (i64::try_from(size).ok(), Some(mtime));
-        }
         self
     }
 
-    /// Mixed In Key's key and energy, where it has them: MIK is the reference (mixforge prefers
-    /// its key too).
+    /// Mixed In Key's key and energy, where it has them: MIK is the reference.
     fn with_mik(mut self, m: Option<&Mik>) -> Self {
         if let Some(m) = m {
             if let Some(k) = m.camelot.as_deref().and_then(soundcraft_model::camelot_of) {
@@ -314,6 +247,12 @@ impl LibraryTrack {
         }
         self
     }
+
+    /// The file at `path` as the library knows it: Mixed In Key's (from `mik`) and djforge's
+    /// analysis (in the grid cache `own`).
+    fn joined(path: &str, mik: Option<&Mik>, own: Option<&Path>) -> Self {
+        LibraryTrack::plain(path.to_string()).with_mik(mik).with_own(own.and_then(|c| super::grids::kept_for(c, path)))
+    }
 }
 
 /// What Mixed In Key has for a file.
@@ -323,28 +262,41 @@ pub(crate) struct Mik {
     pub camelot: Option<String>,
 }
 
-/// What the libraries held when last read.
+/// What the library held when last put together.
 pub(crate) struct Snapshot {
     tracks: Arc<Vec<LibraryTrack>>,
     /// Index into `tracks` by [`path_key`].
     by_key: Arc<HashMap<String, usize>>,
     /// Mixed In Key's songs by [`path_key`].
     mik: Arc<HashMap<String, Mik>>,
-    from_copy: bool,
-    /// Why mixforge's library, or MIK's, couldn't be read.
-    error: Option<String>,
+    /// Why MIK's library couldn't be read.
     mik_error: Option<String>,
+    /// djforge's grid cache, for files outside the folders.
+    own: Option<PathBuf>,
 }
 
 impl Snapshot {
+    fn empty() -> Snapshot {
+        Snapshot { tracks: Arc::default(), by_key: Arc::default(), mik: Arc::default(), mik_error: None, own: None }
+    }
+
     /// Every track, as read.
     pub(crate) fn tracks(&self) -> &[LibraryTrack] {
         &self.tracks
     }
 
-    /// The track at `path` (any spelling of it).
+    /// The track at `path` (any spelling of it), when it is in the library's folders.
     pub(crate) fn find(&self, path: &str) -> Option<&LibraryTrack> {
         self.by_key.get(&path_key(path)).and_then(|i| self.tracks.get(*i))
+    }
+
+    /// The track at `path` as the library knows it, in its folders or not (then read now:
+    /// djforge's analysis and Mixed In Key's).
+    pub(crate) fn track(&self, path: &str) -> LibraryTrack {
+        match self.find(path) {
+            Some(t) => LibraryTrack { path: path.to_string(), ..t.clone() },
+            None => LibraryTrack::joined(path, self.mik.get(&path_key(path)), self.own.as_deref()),
+        }
     }
 }
 
@@ -363,10 +315,11 @@ pub(crate) fn test_track(path: &str, title: &str, artist: &str, bpm: f64, key: &
     }
 }
 
-/// The stamps of mixforge's library and MIK's.
-type Stamps = (Option<db::Stamp>, Option<db::Stamp>);
+/// What the library is put together from, as last seen: the look through the folders (a count of
+/// looks), the grid cache's folder time, MIK's database.
+type Stamps = (u64, Option<i64>, Option<db::Stamp>);
 
-/// A read of the libraries running on a thread of its own.
+/// The library being put together on a thread of its own.
 struct LibraryJob {
     stamps: Stamps,
     handle: std::thread::JoinHandle<Snapshot>,
@@ -375,10 +328,11 @@ struct LibraryJob {
 /// The library's setup and what it last read.
 #[derive(Default)]
 pub struct LibraryState {
-    db: Option<PathBuf>,
     mik_db: Option<PathBuf>,
+    /// djforge's grid cache.
+    own: Option<PathBuf>,
     snapshot: Option<Arc<Snapshot>>,
-    /// The stamps the snapshot was read at.
+    /// The stamps the snapshot was made at.
     read_at: Option<Stamps>,
     /// The stamps last seen and since when.
     seen: Option<(Stamps, std::time::Instant)>,
@@ -390,9 +344,10 @@ pub struct LibraryState {
     prefs: Option<PathBuf>,
     /// The tracks taken out of djforge's library (kept beside the folders).
     removed: Removed,
-    /// The audio files in the folders (and below), as last looked through; the look under way;
-    /// when it started.
+    /// The audio files in the folders (and below), as last looked through, and how many looks
+    /// ended; the look under way; when it started.
     files: Option<Arc<Vec<String>>>,
+    looks: u64,
     scan: Option<std::thread::JoinHandle<Vec<String>>>,
     scanned: Option<std::time::Instant>,
     /// The crates ([`super::dj_crates`]).
@@ -400,18 +355,14 @@ pub struct LibraryState {
 }
 
 impl LibraryState {
-    /// mixforge's library database, when the app set it up.
-    pub fn db(&self) -> Option<&Path> {
-        self.db.as_deref()
-    }
-
-    pub(crate) fn set_db(&mut self, db: PathBuf) {
-        self.db = Some(db);
+    pub(crate) fn set_mik(&mut self, db: PathBuf) {
+        self.mik_db = Some(db);
         self.forget();
     }
 
-    pub(crate) fn set_mik(&mut self, db: PathBuf) {
-        self.mik_db = Some(db);
+    /// djforge's grid cache, whose analyses the library joins to its files.
+    pub(crate) fn set_own(&mut self, cache: PathBuf) {
+        self.own = Some(cache);
         self.forget();
     }
 
@@ -425,6 +376,7 @@ impl LibraryState {
         self.added = prefs.as_deref().map(read_folders).unwrap_or_default();
         self.removed = Removed::of(prefs.as_deref().map(removed_file).as_deref().map(read_removed).unwrap_or_default());
         self.prefs = prefs;
+        self.folders_changed();
     }
 
     /// The tracks taken out of djforge's library, by [`path_key`].
@@ -432,29 +384,22 @@ impl LibraryState {
         Arc::clone(&self.removed.keys)
     }
 
-    /// The tracks taken out of djforge's library, as given.
-    pub(crate) fn removed_paths(&self) -> &[String] {
-        &self.removed.paths
-    }
-
-    /// The libraries as last read (a new read started when they changed), if any.
+    /// The library as last put together (a new one started when it changed), if any.
     pub(crate) fn snapshot_now(&mut self) -> Option<Arc<Snapshot>> {
         self.refresh(false);
         self.snapshot.clone()
     }
 
-    /// The libraries as last read for `cmd`: refused when mixforge's isn't set up.
+    /// The library as last put together for `cmd`: refused when it has no folders.
     pub(crate) fn snapshot_for(&mut self, cmd: &str) -> Result<Arc<Snapshot>> {
-        if self.db.is_none() {
-            return Err(bad(cmd, "mixforge's library isn't set up: djforge reads it when it runs as the app"));
+        if self.roots().is_empty() {
+            return Err(bad(cmd, NOT_SET_UP));
         }
         self.refresh(true);
-        Ok(self.snapshot.clone().unwrap_or_else(|| {
-            Arc::new(Snapshot { tracks: Arc::default(), by_key: Arc::default(), mik: Arc::default(), from_copy: false, error: None, mik_error: None })
-        }))
+        Ok(self.snapshot.clone().unwrap_or_else(|| Arc::new(Snapshot { own: self.own.clone(), ..Snapshot::empty() })))
     }
 
-    /// A read under way (of mixforge's or MIK's library, or the first look through the folders).
+    /// The library being put together, or the first look through the folders, under way.
     pub(crate) fn loading(&self) -> bool {
         self.job.is_some() || (self.files.is_none() && self.scan.is_some())
     }
@@ -464,11 +409,6 @@ impl LibraryState {
         self.music.iter().chain(self.added.iter()).cloned().collect()
     }
 
-    /// The audio files in the folders, as last looked through (`None` before the first look ends).
-    pub(crate) fn files(&self) -> Option<Arc<Vec<String>>> {
-        self.files.clone()
-    }
-
     /// Takes a finished look through the folders, and starts another every [`RESCAN`] (at once
     /// when the folders changed).
     fn refresh_files(&mut self) {
@@ -476,13 +416,21 @@ impl LibraryState {
             && let Some(h) = self.scan.take()
         {
             match h.join() {
-                Ok(f) => self.files = Some(Arc::new(f)),
+                Ok(f) => {
+                    if self.files.as_deref() != Some(&f) {
+                        self.files = Some(Arc::new(f));
+                        self.looks += 1;
+                    }
+                }
                 Err(_) => log::warn!("looking through the library's folders failed"),
             }
         }
         let roots = self.roots();
         if roots.is_empty() {
-            self.files = None;
+            if self.files.is_some() {
+                self.files = None;
+                self.looks += 1;
+            }
             return;
         }
         if self.scan.is_some() || self.scanned.is_some_and(|t| t.elapsed() < RESCAN) {
@@ -501,9 +449,9 @@ impl LibraryState {
         self.scanned = None;
     }
 
-    /// Takes a finished read, and starts another when the files changed and then stood still
-    /// for [`SETTLE`] (at once when nothing was read yet). `look` checks the files now rather
-    /// than at most every [`LOOK_EVERY`].
+    /// Takes a finished put-together, and starts another when what it is made of changed and
+    /// then stood still for [`SETTLE`] (at once when nothing was made yet). `look` checks now
+    /// rather than at most every [`LOOK_EVERY`].
     pub(crate) fn refresh(&mut self, look: bool) {
         self.refresh_files();
         if self.job.as_ref().is_some_and(|j| j.handle.is_finished())
@@ -517,7 +465,9 @@ impl LibraryState {
                 Err(_) => log::warn!("reading the library failed"),
             }
         }
-        if self.db.is_none() && self.mik_db.is_none() {
+        // Nothing to put together yet: the folders' first look isn't done (or there is nothing).
+        let has_roots = !self.roots().is_empty();
+        if (has_roots && self.files.is_none()) || (!has_roots && self.mik_db.is_none()) {
             return;
         }
         let now = std::time::Instant::now();
@@ -525,7 +475,8 @@ impl LibraryState {
             return;
         }
         self.looked = Some(now);
-        let stamps: Stamps = (self.db.as_deref().and_then(db::stamp), self.mik_db.as_deref().and_then(db::stamp));
+        let own = self.own.as_deref().and_then(|d| crate::file_access::unconfined(|| crate::io::dir_mtime(d)));
+        let stamps: Stamps = (self.looks, own, self.mik_db.as_deref().and_then(db::stamp));
         let since = match self.seen {
             Some((s, at)) if s == stamps => at,
             _ => {
@@ -534,21 +485,28 @@ impl LibraryState {
             }
         };
         let changed = self.read_at != Some(stamps);
-        let settled = self.snapshot.is_none() || now.duration_since(since) >= SETTLE;
+        // A finished look through the folders is final; an analysis or MIK may still be writing.
+        let looked_again = self.read_at.is_some_and(|r| r.0 != stamps.0);
+        // Only the analyses changed, and the cache has stood still a while already.
+        let cache_quiet = self.read_at.is_some_and(|r| r.2 == stamps.2)
+            && own.is_some_and(|ms| {
+                let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+                i64::try_from(now_ms).unwrap_or(i64::MAX).saturating_sub(ms) >= i64::try_from(SETTLE.as_millis()).unwrap_or(i64::MAX)
+            });
+        let settled = self.snapshot.is_none() || looked_again || cache_quiet || now.duration_since(since) >= SETTLE;
         if changed && settled && self.job.is_none() {
             self.start(stamps);
         }
     }
 
     fn start(&mut self, stamps: Stamps) {
-        let (db, mik_db) = (self.db.clone(), self.mik_db.clone());
+        let (files, own, mik_db) = (self.files.clone(), self.own.clone(), self.mik_db.clone());
         let old = self.snapshot.clone();
-        // Each library is read again only when its own files changed.
-        let (db_changed, mik_changed) = match self.read_at {
-            Some((d, m)) => (d != stamps.0, m != stamps.1),
-            None => (true, true),
+        // MIK's library is read again only when its own files changed.
+        let mik_changed = self.read_at.is_none_or(|r| r.2 != stamps.2);
+        let work = move || {
+            crate::file_access::unconfined(|| read_snapshot(files.as_deref().map(Vec::as_slice), own, mik_db.as_deref(), old.as_deref(), mik_changed))
         };
-        let work = move || read_snapshot(db.as_deref(), mik_db.as_deref(), old.as_deref(), db_changed, mik_changed);
         match std::thread::Builder::new().name("library-read".into()).spawn(work) {
             Ok(handle) => self.job = Some(LibraryJob { stamps, handle }),
             Err(e) => log::warn!("could not start reading the library: {e}"),
@@ -556,9 +514,13 @@ impl LibraryState {
     }
 }
 
-/// Reads the libraries (off the UI thread): mixforge's when `db_changed`, MIK's when
-/// `mik_changed`, keeping the rest of `old`.
-fn read_snapshot(db: Option<&Path>, mik_db: Option<&Path>, old: Option<&Snapshot>, db_changed: bool, mik_changed: bool) -> Snapshot {
+/// Why a library command is refused when the app set up no folders.
+const NOT_SET_UP: &str = "the library isn't set up: djforge reads it (the Music folder and the folders added) when it runs as the app";
+
+/// Puts the library together (off the UI thread): the folders' `files`, each with MIK's key and
+/// energy (its library read again when `mik_changed`, else kept from `old`) and djforge's
+/// analysis from the grid cache `own`.
+fn read_snapshot(files: Option<&[String]>, own: Option<PathBuf>, mik_db: Option<&Path>, old: Option<&Snapshot>, mik_changed: bool) -> Snapshot {
     let (mik, mik_error) = match (mik_db, old) {
         (None, _) => (Arc::new(HashMap::new()), None),
         (Some(_), Some(o)) if !mik_changed => (Arc::clone(&o.mik), o.mik_error.clone()),
@@ -567,49 +529,18 @@ fn read_snapshot(db: Option<&Path>, mik_db: Option<&Path>, old: Option<&Snapshot
             Err(e) => (Arc::new(HashMap::new()), Some(e)),
         },
     };
-    let (rows, from_copy, error) = match (db, old) {
-        (None, _) => (None, false, None),
-        (Some(_), Some(o)) if !db_changed => (None, o.from_copy, o.error.clone()),
-        (Some(p), _) => match db::summaries(p) {
-            Ok((rows, copy)) => (Some(rows), copy, None),
-            Err(e) => (Some(Vec::new()), false, Some(e)),
-        },
-    };
-    let tracks: Vec<LibraryTrack> = match (rows, old) {
-        (Some(rows), _) => rows
-            .iter()
-            .map(track_of)
-            .map(|t| {
-                let m = mik.get(&path_key(&t.path));
-                t.with_mik(m)
-            })
-            .collect(),
-        // MIK changed alone: its key and energy go onto the tracks read before.
-        (None, Some(o)) if mik_changed => o.tracks.iter().map(|t| t.clone().with_mik(mik.get(&path_key(&t.path)))).collect(),
-        (None, Some(o)) => return Snapshot { mik, mik_error, from_copy, error, tracks: Arc::clone(&o.tracks), by_key: Arc::clone(&o.by_key) },
-        (None, None) => Vec::new(),
-    };
-    // One row per file: two spellings of one path (case, separators) keep the current analysis.
+    // One row per file: two spellings of one path (case, separators) are one track.
     let mut by_key: HashMap<String, usize> = HashMap::new();
-    let mut kept: Vec<LibraryTrack> = Vec::with_capacity(tracks.len());
-    for t in tracks {
-        match by_key.get(&path_key(&t.path)).copied() {
-            Some(i) => {
-                if let Some(old) = kept.get_mut(i)
-                    && old.version != Some(db::ANALYSIS_VERSION)
-                    && t.version == Some(db::ANALYSIS_VERSION)
-                {
-                    *old = t;
-                }
-            }
-            None => {
-                by_key.insert(path_key(&t.path), kept.len());
-                kept.push(t);
-            }
+    let mut tracks: Vec<LibraryTrack> = Vec::with_capacity(files.map_or(0, <[String]>::len));
+    for f in files.unwrap_or_default() {
+        let key = path_key(f);
+        if by_key.contains_key(&key) {
+            continue;
         }
+        by_key.insert(key.clone(), tracks.len());
+        tracks.push(LibraryTrack::joined(f, mik.get(&key), own.as_deref()));
     }
-    let tracks = kept;
-    Snapshot { tracks: Arc::new(tracks), by_key: Arc::new(by_key), mik, from_copy, error, mik_error }
+    Snapshot { tracks: Arc::new(tracks), by_key: Arc::new(by_key), mik, mik_error, own }
 }
 
 /// The tracks taken out of djforge's library: as given, and by [`path_key`].
@@ -656,39 +587,16 @@ fn file_stem(path: &str) -> String {
     Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or(path).to_string()
 }
 
-fn track_of(row: &db::TrackSummary) -> LibraryTrack {
-    let key = [&row.camelot, &row.key].into_iter().flatten().find_map(|k| soundcraft_model::camelot_of(k));
-    let energy = row.energy.filter(|e| e.is_finite());
-    LibraryTrack {
-        path: row.path.clone(),
-        title: row.title.clone().unwrap_or_else(|| file_stem(&row.path)),
-        artist: row.artist.clone().unwrap_or_default(),
-        bpm: row.bpm.filter(|b| (20.0..=400.0).contains(b)),
-        key_source: key.as_ref().map(|_| "mixforge"),
-        key: key.clone(),
-        energy_source: energy.map(|_| "mixforge"),
-        energy,
-        length_s: row.duration.filter(|d| *d >= 0.0),
-        analysed: true,
-        mixforge_key: key.clone(),
-        version: row.version,
-        size: row.size,
-        mtime: row.mtime,
-        removed: false,
-    }
-}
-
-/// What the libraries hold now (the last read while a new one runs), and whether a read is
-/// under way. Refused when the app set up neither mixforge's library nor any folders.
+/// What the library holds now (the last put-together while a new one runs), and whether one is
+/// under way. Refused when the app set up no folders.
 fn library(e: &mut Engine, cmd: &str) -> Result<(Arc<Snapshot>, bool)> {
     let lib = &mut e.library;
-    if lib.db.is_none() && lib.roots().is_empty() {
-        return Err(bad(cmd, "the library isn't set up: djforge reads it (mixforge's and the Music folder) when it runs as the app"));
+    if lib.roots().is_empty() {
+        return Err(bad(cmd, NOT_SET_UP));
     }
     lib.refresh(true);
-    let empty =
-        || Arc::new(Snapshot { tracks: Arc::default(), by_key: Arc::default(), mik: Arc::default(), from_copy: false, error: None, mik_error: None });
-    Ok((lib.snapshot.clone().unwrap_or_else(empty), lib.loading()))
+    let own = lib.own.clone();
+    Ok((lib.snapshot.clone().unwrap_or_else(|| Arc::new(Snapshot { own, ..Snapshot::empty() })), lib.loading()))
 }
 
 /// What Mixed In Key has for the file at `path`, as last read.
@@ -708,89 +616,6 @@ pub(crate) fn mik_comment(comment: &str) -> (Option<String>, Option<f64>) {
         }
     }
     (key, energy)
-}
-
-// ---- deck.load -----------------------------------------------------------------------------
-
-/// What mixforge's library says about a file `deck.load` loads.
-#[derive(Debug)]
-pub(crate) enum FromLibrary {
-    /// Its analysis (with `sections` from its structure row when that is fresh too).
-    Fresh(Value),
-    /// A row for an older state of the file.
-    Stale,
-    /// A row of another mixforge analysis version: mixforge analyses the file again.
-    Outdated,
-    Absent,
-    Unreadable(String),
-}
-
-impl FromLibrary {
-    pub(crate) fn id(&self) -> &'static str {
-        match self {
-            FromLibrary::Fresh(_) => "fresh",
-            FromLibrary::Stale => "stale",
-            FromLibrary::Outdated => "outdated",
-            FromLibrary::Absent => "absent",
-            FromLibrary::Unreadable(_) => "unreadable",
-        }
-    }
-}
-
-/// The analysis of the file at `path` in the library `db`, if mixforge made it of the file as it
-/// is now (`stamp`: its size and time).
-pub(crate) fn analysis_for(db: &Path, path: &str, stamp: Option<(u64, i64)>) -> FromLibrary {
-    let (row, structure) = match db::track(db, path) {
-        Ok(Some(r)) => r,
-        Ok(None) => return FromLibrary::Absent,
-        Err(why) => return FromLibrary::Unreadable(why),
-    };
-    let fresh =
-        |size: Option<i64>, mtime: Option<i64>| stamp.is_some_and(|(s, m)| size.and_then(|x| u64::try_from(x).ok()) == Some(s) && mtime == Some(m));
-    if !fresh(row.size, row.mtime) {
-        return FromLibrary::Stale;
-    }
-    if row.version != Some(db::ANALYSIS_VERSION) {
-        return FromLibrary::Outdated;
-    }
-    let Ok(mut a) = serde_json::from_str::<Value>(&row.data) else {
-        return FromLibrary::Unreadable(format!("{path}: its analysis in mixforge's library isn't JSON"));
-    };
-    if a.get("sections").is_none_or(Value::is_null)
-        && let Some(s) = structure.filter(|s| fresh(s.size, s.mtime))
-        && let Ok(st) = serde_json::from_str::<Value>(&s.data)
-        && let Some(sections) = sections_on_grid(&a, &st)
-        && let Some(obj) = a.as_object_mut()
-    {
-        obj.insert("sections".into(), sections);
-    }
-    FromLibrary::Fresh(a)
-}
-
-/// all-in-one's section boundaries snapped to the nearest bar of mixforge's grid
-/// (`structure.py`'s `sections_on_grid`, Marty's own code): `[{bar, label, bars}]`, leaving out
-/// the start and end markers and any boundary not after the one before.
-fn sections_on_grid(a: &Value, structure: &Value) -> Option<Value> {
-    let (bpm, first) = super::dj::grid_of(a)?;
-    let bar = 4.0 * 60.0 / bpm;
-    let n_bars = a.get("bars").and_then(Value::as_f64).filter(|b| b.is_finite() && *b >= 0.0)?;
-    let mut out: Vec<Value> = Vec::new();
-    let mut last: Option<f64> = None;
-    for seg in structure.get("segments").and_then(Value::as_array).into_iter().flatten() {
-        let label = seg.get("label").and_then(Value::as_str).unwrap_or("");
-        if matches!(label, "start" | "end") {
-            continue;
-        }
-        let (Some(start), Some(end)) = (seg.get("start").and_then(Value::as_f64), seg.get("end").and_then(Value::as_f64)) else { continue };
-        // Python's round: halves to even.
-        let b = ((start - first) / bar).round_ties_even();
-        if b.is_finite() && (0.0..=n_bars).contains(&b) && last.is_none_or(|l| b > l) {
-            let bars = ((end - start) / bar).round_ties_even();
-            out.push(json!({"bar": b as i64, "label": label, "bars": if bars.is_finite() { bars as i64 } else { 0 }}));
-            last = Some(b);
-        }
-    }
-    Some(Value::Array(out))
 }
 
 // ---- listing -------------------------------------------------------------------------------
@@ -829,7 +654,7 @@ struct Query {
 
 fn query_of(cmd: &str, p: &Value) -> Result<Query> {
     let (folder, crate_name) = match str_param(p, "source") {
-        None | Some("mixforge") => (None, None),
+        None | Some("library") => (None, None),
         Some("folder") => {
             let f = str_param(p, "folder").filter(|f| !f.is_empty()).ok_or_else(|| bad(cmd, "`folder` required for source folder"))?;
             (Some(f.to_string()), None)
@@ -838,7 +663,7 @@ fn query_of(cmd: &str, p: &Value) -> Result<Query> {
             let c = str_param(p, "crate").filter(|f| !f.trim().is_empty()).ok_or_else(|| bad(cmd, "`crate` required for source crate: its name"))?;
             (None, Some(c.to_string()))
         }
-        Some(_) => return Err(bad(cmd, "`source` must be mixforge, folder or crate")),
+        Some(_) => return Err(bad(cmd, "`source` must be library, folder or crate")),
     };
     let words = str_param(p, "query").unwrap_or("").split_whitespace().map(str::to_lowercase).collect();
     let sort = match str_param(p, "sort") {
@@ -1031,13 +856,11 @@ fn is_audio(p: &Path) -> bool {
 /// What a listing covers.
 struct Listing {
     tracks: Vec<LibraryTrack>,
-    from_copy: bool,
     /// For a folder: it, its subfolders and whether entries were left out.
     folder: Option<(String, Vec<PathBuf>, bool)>,
-    /// Why mixforge's library, or Mixed In Key's, couldn't be read.
-    library_error: Option<String>,
+    /// Why Mixed In Key's library couldn't be read.
     mik_error: Option<String>,
-    /// A read of the libraries is under way: what was read before is listed.
+    /// The library is being put together: what was put together before is listed.
     loading: bool,
     /// Long mixes the listing hides (it would list them with `long`).
     long_hidden: usize,
@@ -1051,8 +874,8 @@ struct Listing {
 /// file reads, on any thread.
 struct Prepared {
     q: Query,
-    /// The libraries as last read (none: mixforge's isn't set up and a folder is listed), and
-    /// whether a read is under way.
+    /// The library as last put together (none: no folders are set up and a folder or crate is
+    /// listed), and whether one is under way.
     snap: Option<Arc<Snapshot>>,
     loading: bool,
     /// `library.compatible`: the deck, its tempo and key.
@@ -1061,10 +884,8 @@ struct Prepared {
     crate_list: Option<(String, Vec<super::dj_crates::Entry>)>,
     /// The tracks taken out of djforge's library, by [`path_key`].
     removed: Arc<std::collections::HashSet<String>>,
-    /// djforge's own analyses (its grid cache), for files mixforge hasn't analysed.
+    /// djforge's analyses (its grid cache), for files outside the library's folders.
     own: Option<PathBuf>,
-    /// The audio files in the library's folders (the library lists them beside mixforge's).
-    files: Option<Arc<Vec<String>>>,
 }
 
 const SEARCH: &str = "library.search";
@@ -1098,14 +919,13 @@ fn prepare(e: &mut Engine, cmd: &str, p: &Value) -> Result<Prepared> {
         let (snap, loading) = library(e, cmd)?;
         (Some(snap), loading)
     } else {
-        // Without mixforge's library a folder or a crate still lists (with MIK's key and energy when set up).
+        // Without folders set up a folder or a crate still lists (with MIK's key and energy when set up).
         e.library.refresh(true);
         (e.library.snapshot.clone(), e.library.loading())
     };
     let removed = e.library.removed_keys();
     let own = e.grid_cache.as_ref().map(|g| g.0.clone());
-    let files = e.library.files();
-    Ok(Prepared { q, snap, loading, compatible, crate_list, removed, own, files })
+    Ok(Prepared { q, snap, loading, compatible, crate_list, removed, own })
 }
 
 impl Prepared {
@@ -1150,14 +970,11 @@ impl Prepared {
         let snap = self.snap.as_ref();
         let removed = &self.removed;
         let join = |path: &str| {
-            let key = path_key(path);
-            let mut t = match snap.and_then(|s| s.by_key.get(&key).and_then(|i| s.tracks.get(*i))) {
-                Some(r) => LibraryTrack { path: path.to_string(), ..r.clone() },
-                None => LibraryTrack::plain(path.to_string())
-                    .with_mik(snap.and_then(|s| s.mik.get(&key)))
-                    .with_own(self.own.as_deref().and_then(|c| super::grids::kept_for(c, path))),
+            let mut t = match snap {
+                Some(s) => s.track(path),
+                None => LibraryTrack::joined(path, None, self.own.as_deref()),
             };
-            t.removed = removed.contains(&key);
+            t.removed = removed.contains(&path_key(path));
             t
         };
         let keeps = |t: &LibraryTrack| matches(t, &q.words) && q.filter.keeps(t) && q.filter.keeps_removed(t);
@@ -1168,19 +985,16 @@ impl Prepared {
                 long_hidden: 0,
                 removed_hidden: 0,
                 tracks,
-                from_copy: snap.is_some_and(|s| s.from_copy),
                 folder: None,
-                library_error: snap.and_then(|s| s.error.clone()),
                 mik_error: snap.and_then(|s| s.mik_error.clone()),
                 loading: self.loading,
             });
         }
         let Some(folder) = &q.folder else {
-            // mixforge's tracks, and the folders' files it hasn't analysed.
-            let mut all: Vec<LibraryTrack> = snap.map(|s| s.tracks.iter().map(|t| join(&t.path)).collect()).unwrap_or_default();
-            if let Some(files) = &self.files {
-                all.extend(files.iter().filter(|f| snap.is_none_or(|s| !s.by_key.contains_key(&path_key(f)))).map(|f| join(f)));
-            }
+            // The audio files in the library's folders.
+            let all: Vec<LibraryTrack> = snap
+                .map(|s| s.tracks.iter().map(|t| LibraryTrack { removed: removed.contains(&path_key(&t.path)), ..t.clone() }).collect())
+                .unwrap_or_default();
             let (long_hidden, removed_hidden) = (hidden(all.iter(), q), removed_hidden(all.iter(), q));
             let unanalysed = all.iter().filter(|t| !t.analysed && !t.removed).count();
             let tracks = all.into_iter().filter(|t| keeps(t)).collect();
@@ -1189,9 +1003,7 @@ impl Prepared {
                 long_hidden,
                 removed_hidden,
                 tracks,
-                from_copy: snap.is_some_and(|s| s.from_copy),
                 folder: None,
-                library_error: snap.and_then(|s| s.error.clone()),
                 mik_error: snap.and_then(|s| s.mik_error.clone()),
                 loading: self.loading,
             });
@@ -1206,9 +1018,7 @@ impl Prepared {
             long_hidden,
             removed_hidden,
             tracks,
-            from_copy: snap.is_some_and(|s| s.from_copy),
             folder: Some((folder.clone(), dirs, truncated)),
-            library_error: snap.and_then(|s| s.error.clone()),
             mik_error: snap.and_then(|s| s.mik_error.clone()),
             loading: self.loading,
         })
@@ -1283,13 +1093,10 @@ impl Engine {
     }
 }
 
-/// A listing's row, its file looked at now: missing, changed since analysed, of an outdated
-/// analysis, and the tags of an MP3 filling what the analysis and Mixed In Key lack (MIK's
-/// comment `8A - Energy 6`, its `EnergyLevel`, then `TKEY`).
+/// A listing's row, its file looked at now: missing, and the tags of an MP3 filling what the
+/// analysis and Mixed In Key lack (MIK's comment `8A - Energy 6`, its `EnergyLevel`, then `TKEY`).
 fn row(t: &LibraryTrack) -> Value {
     let stamp = crate::io::size_and_mtime(&t.path);
-    let stale = t.analysed && stamp.is_some_and(|(s, m)| t.size.and_then(|x| u64::try_from(x).ok()) != Some(s) || t.mtime != Some(m));
-    let outdated = t.analysed && t.version != Some(db::ANALYSIS_VERSION);
     let mut t = t.clone();
     let is_mp3 = Path::new(&t.path).extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("mp3"));
     let lacks = !t.analysed || t.artist.is_empty() || t.key.is_none() || t.energy.is_none();
@@ -1318,7 +1125,7 @@ fn row(t: &LibraryTrack) -> Value {
     }
     json!({"path": t.path, "name": file_name(&t.path), "title": t.title, "artist": t.artist, "bpm": t.bpm, "key": t.key,
         "key_source": t.key_source, "energy": t.energy, "energy_source": t.energy_source, "length_s": t.length_s,
-        "analysed": t.analysed, "stale": stale, "outdated": outdated, "missing": stamp.is_none(), "removed": t.removed})
+        "analysed": t.analysed, "missing": stamp.is_none(), "removed": t.removed})
 }
 
 fn page(rows: &[LibraryTrack], q: &Query) -> Vec<Value> {
@@ -1326,8 +1133,8 @@ fn page(rows: &[LibraryTrack], q: &Query) -> Vec<Value> {
 }
 
 fn listed(l: &Listing, q: &Query, rows: Vec<Value>) -> Value {
-    let mut out = json!({"source": if l.folder.is_some() { "folder" } else { "mixforge" }, "total": l.tracks.len(), "offset": q.offset,
-        "rows": rows, "from_copy": l.from_copy, "loading": l.loading, "library_error": l.library_error, "mik_error": l.mik_error,
+    let mut out = json!({"source": if l.folder.is_some() { "folder" } else { "library" }, "total": l.tracks.len(), "offset": q.offset,
+        "rows": rows, "loading": l.loading, "mik_error": l.mik_error,
         "long_hidden": l.long_hidden, "removed_hidden": l.removed_hidden, "unanalysed": l.unanalysed});
     if let (Some((folder, dirs, truncated)), Some(o)) = (&l.folder, out.as_object_mut()) {
         let mut subs: Vec<(String, String)> = dirs
@@ -1428,12 +1235,8 @@ fn compatible_rows(mut l: Listing, q: &Query, deck: soundcraft_mix::DeckId, bpm:
 
 // ---- health --------------------------------------------------------------------------------
 
-/// Most audio files the health scan looks through in the folders.
-const HEALTH_MAX_FILES: usize = 200_000;
-
 fn health(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "library.health";
-    let folders = super::decks::bool_param(CMD, p, "folders", Some(true))?;
     let limit = match p.get("limit") {
         None | Some(Value::Null) => 100,
         Some(v) => v
@@ -1444,12 +1247,10 @@ fn health(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let (snap, loading) = library(e, CMD)?;
     if loading && e.library.read_at.is_none() {
-        return Err(bad(CMD, "the libraries are being read for the first time: ask again in a moment"));
+        return Err(bad(CMD, "the library is being read for the first time: ask again in a moment"));
     }
-    let roots: Vec<PathBuf> = if folders { e.library.music.iter().chain(e.library.added.iter()).cloned().collect() } else { Vec::new() };
     let removed = e.library.removed_keys();
-    let own = e.grid_cache.as_ref().map(|g| g.0.clone());
-    super::jobs::start(e, CMD, "health", move |ctx| health_scan(&snap, &removed, own.as_deref(), &roots, limit, ctx))
+    super::jobs::start(e, CMD, "health", move |ctx| health_scan(&snap, &removed, limit, ctx))
 }
 
 /// An artist or title for comparing: lower case, letters and digits, single spaces.
@@ -1457,33 +1258,35 @@ fn plain_words(s: &str) -> String {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
-/// Every track in the library (mixforge's and the folders' files) that neither mixforge nor
-/// djforge has analysed, those taken out of it left out: what `library.analyze {unanalysed}` does.
+/// Every track in the library djforge hasn't analysed, those taken out of it left out: what
+/// `library.analyze {unanalysed}` does.
 pub(crate) fn unanalysed(e: &mut Engine, cmd: &str) -> Result<Vec<String>> {
-    let (snap, _) = library(e, cmd)?;
+    // Looked at now (the cache, not the last put-together, which may be a moment behind).
+    library(e, cmd)?;
+    let Some(files) = e.library.files.clone() else {
+        return Err(bad(cmd, "the library's folders are being looked through for the first time: ask again in a moment"));
+    };
     let removed = e.library.removed_keys();
     let own = e.grid_cache.as_ref().map(|g| g.0.clone());
-    let files = e.library.files().unwrap_or_default();
     Ok(files
         .iter()
-        .filter(|f| {
-            let k = path_key(f);
-            !snap.by_key.contains_key(&k) && !removed.contains(&k) && own.as_deref().is_none_or(|c| super::grids::kept_for(c, f).is_none())
-        })
+        .filter(|f| !removed.contains(&path_key(f)) && own.as_deref().is_none_or(|c| super::grids::kept_for(c, f).is_none()))
         .cloned()
         .collect())
 }
 
 /// How often the library's folders are looked through again.
 const RESCAN: std::time::Duration = std::time::Duration::from_secs(30);
+/// Most audio files the library holds.
+const MAX_FILES: usize = 200_000;
 
-/// The audio files in `roots` and below (at most [`HEALTH_MAX_FILES`]).
+/// The audio files in `roots` and below (at most [`MAX_FILES`]).
 fn audio_in(roots: &[PathBuf]) -> Vec<String> {
     let mut out = Vec::new();
     let mut todo: Vec<PathBuf> = roots.to_vec();
     let mut seen = std::collections::HashSet::new();
     while let Some(dir) = todo.pop() {
-        if out.len() >= HEALTH_MAX_FILES {
+        if out.len() >= MAX_FILES {
             break;
         }
         if !seen.insert(path_key(&dir.to_string_lossy())) {
@@ -1493,65 +1296,31 @@ fn audio_in(roots: &[PathBuf]) -> Vec<String> {
         out.extend(files.into_iter().filter(|f| is_audio(f)).map(|f| f.to_string_lossy().into_owned()));
         todo.extend(dirs);
     }
+    out.sort();
     out
 }
 
-/// The audio files in `roots` and below (at most [`HEALTH_MAX_FILES`]), and whether that cut it short.
-fn audio_below(roots: &[PathBuf], ctx: &super::jobs::JobCtx) -> (Vec<PathBuf>, bool) {
-    let mut out = Vec::new();
-    let mut todo: Vec<PathBuf> = roots.to_vec();
-    let mut seen = std::collections::HashSet::new();
-    while let Some(dir) = todo.pop() {
-        if ctx.cancelled() || out.len() >= HEALTH_MAX_FILES {
-            return (out, true);
-        }
-        if !seen.insert(path_key(&dir.to_string_lossy())) {
-            continue;
-        }
-        let Ok((dirs, files, _)) = crate::io::list_folder(&dir, MAX_FOLDER_ENTRIES) else { continue };
-        out.extend(files.into_iter().filter(|f| is_audio(f)));
-        todo.extend(dirs);
-        ctx.progress(json!({"stage": "looking through the folders", "files": out.len()}));
-    }
-    (out, false)
-}
-
-fn health_scan(
-    snap: &Snapshot,
-    removed: &std::collections::HashSet<String>,
-    own: Option<&Path>,
-    roots: &[PathBuf],
-    limit: usize,
-    ctx: &super::jobs::JobCtx,
-) -> Result<Value> {
+fn health_scan(snap: &Snapshot, removed: &std::collections::HashSet<String>, limit: usize, ctx: &super::jobs::JobCtx) -> Result<Value> {
     const CMD: &str = "library.health";
     let stopped = || bad(CMD, "cancelled");
     // Tracks taken out of djforge's library need no looking after.
     let tracks: Vec<&LibraryTrack> = snap.tracks.iter().filter(|t| !removed.contains(&path_key(&t.path))).collect();
-    let (mut missing, mut stale, mut outdated, mut key_off, mut lacking) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut unanalysed, mut key_off, mut lacking) = (Vec::new(), Vec::new(), Vec::new());
     let mut by_name: HashMap<String, Vec<&LibraryTrack>> = HashMap::new();
     for (i, t) in tracks.iter().enumerate() {
         if i % 200 == 0 {
             if ctx.cancelled() {
                 return Err(stopped());
             }
-            ctx.progress(json!({"stage": "checking mixforge's tracks", "done": i, "total": tracks.len()}));
+            ctx.progress(json!({"stage": "checking the library", "done": i, "total": tracks.len()}));
         }
-        match crate::io::size_and_mtime(&t.path) {
-            None => missing.push(json!(t.path)),
-            Some((size, mtime)) => {
-                if t.size.and_then(|x| u64::try_from(x).ok()) != Some(size) || t.mtime != Some(mtime) {
-                    stale.push(json!(t.path));
-                }
-            }
+        if !t.analysed {
+            unanalysed.push(json!(t.path));
         }
-        if t.version != Some(db::ANALYSIS_VERSION) {
-            outdated.push(json!(t.path));
-        }
-        if let (Some("mik"), Some(mine), Some(theirs)) = (t.key_source, &t.mixforge_key, &t.key)
+        if let (Some("mik"), Some(mine), Some(theirs)) = (t.key_source, &t.own_key, &t.key)
             && mine != theirs
         {
-            key_off.push(json!({"path": t.path, "title": t.title, "mik": theirs, "mixforge": mine}));
+            key_off.push(json!({"path": t.path, "title": t.title, "mik": theirs, "djforge": mine}));
         }
         let lacks: Vec<&str> = [("bpm", t.bpm.is_none()), ("key", t.key.is_none()), ("energy", t.energy.is_none())]
             .into_iter()
@@ -1561,7 +1330,7 @@ fn health_scan(
             lacking.push(json!({"path": t.path, "title": t.title, "lacks": lacks}));
         }
         let title = plain_words(&t.title);
-        if !title.is_empty() {
+        if t.analysed && !title.is_empty() {
             by_name.entry(format!("{}|{title}", plain_words(&t.artist))).or_default().push(t);
         }
     }
@@ -1571,23 +1340,9 @@ fn health_scan(
         .map(|g| json!({"artist": g.first().map(|t| t.artist.clone()), "title": g.first().map(|t| t.title.clone()), "paths": g.iter().map(|t| t.path.clone()).collect::<Vec<_>>()}))
         .collect();
     duplicates.sort_by_key(|d| d["title"].as_str().unwrap_or("").to_lowercase());
-    let (files, cut_short) = audio_below(roots, ctx);
-    if ctx.cancelled() {
-        return Err(stopped());
-    }
-    let mut unanalysed: Vec<Value> = Vec::new();
-    let mut listed = std::collections::HashSet::new();
-    for f in files {
-        let path = f.to_string_lossy().into_owned();
-        let key = path_key(&path);
-        let djforge_has = own.is_some_and(|c| super::grids::kept_for(c, &path).is_some());
-        if !snap.by_key.contains_key(&key) && !removed.contains(&key) && !djforge_has && listed.insert(key) {
-            unanalysed.push(json!(path));
-        }
-    }
-    let counts = json!({"removed": removed.len(), "tracks": tracks.len(), "missing": missing.len(), "stale": stale.len(), "outdated": outdated.len(),
-        "unanalysed": unanalysed.len(), "duplicates": duplicates.len(), "key_disagreements": key_off.len(), "lacking": lacking.len()});
-    let to_analyze: Vec<Value> = stale.iter().chain(outdated.iter()).chain(unanalysed.iter()).take(limit).cloned().collect();
+    let counts = json!({"removed": removed.len(), "tracks": tracks.len(), "unanalysed": unanalysed.len(), "duplicates": duplicates.len(),
+        "key_disagreements": key_off.len(), "lacking": lacking.len()});
+    let to_analyze: Vec<Value> = unanalysed.iter().take(limit).cloned().collect();
     let mut truncated: Vec<&str> = Vec::new();
     let mut cap = |name: &'static str, mut v: Vec<Value>| {
         if v.len() > limit {
@@ -1596,21 +1351,15 @@ fn health_scan(
         }
         v
     };
-    let out = json!({
+    let mut out = json!({
         "counts": counts,
-        "missing": cap("missing", missing),
-        "stale": cap("stale", stale),
-        "outdated": cap("outdated", outdated),
         "unanalysed": cap("unanalysed", unanalysed),
         "duplicates": cap("duplicates", duplicates),
         "key_disagreements": cap("key_disagreements", key_off),
         "lacking": cap("lacking", lacking),
         "to_analyze": to_analyze,
-        "folders_cut_short": cut_short,
-        "library_error": snap.error,
         "mik_error": snap.mik_error,
     });
-    let mut out = out;
     if let Some(o) = out.as_object_mut() {
         o.insert("truncated".into(), json!(truncated));
     }
@@ -1626,8 +1375,7 @@ fn folders(e: &mut Engine, _: &Value) -> Result<Value> {
         json!({"path": p.display().to_string(), "name": name, "kind": kind, "found": crate::io::dir_found(p)})
     };
     let roots: Vec<Value> = lib.music.iter().map(|m| root(m, "music")).chain(lib.added.iter().map(|a| root(a, "added"))).collect();
-    let mixforge = lib.db.as_ref().map(|d| json!({"path": d.display().to_string(), "found": crate::io::size_and_mtime(d).is_some()}));
-    Ok(json!({"roots": roots, "mixforge": mixforge, "kept": lib.prefs.is_some()}))
+    Ok(json!({"roots": roots, "kept": lib.prefs.is_some()}))
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -1748,10 +1496,11 @@ fn restore_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
 
-    /// No test anywhere in the workspace reads Marty's real mixforge library: tests build theirs
-    /// in a temporary folder. Only the apps' entry points ask where mixforge keeps it.
+    /// No test anywhere in the workspace reads the user's real Mixed In Key library, hot cues
+    /// or Music folder: tests build theirs in a temporary folder. Only the apps' entry points ask
+    /// where those are.
     #[test]
-    fn no_test_reaches_the_real_mixforge_library() {
+    fn no_test_reaches_the_real_libraries() {
         fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap().flatten() {
                 let path = entry.path();
@@ -1770,23 +1519,8 @@ mod tests {
         }
         assert!(files.len() > 50, "{}", files.len());
         // Put together here, so this test's own source holds none of them.
-        let forbidden: Vec<String> = [
-            ["mixforge_library", "_db"],
-            ["default", "_db("],
-            ["Roaming\\\\", "mixforge"],
-            ["Roaming/", "mixforge"],
-            ["join(\"", "mixforge\")"],
-            ["DJFORGE_", "MIXFORGE_HOME"],
-            ["var(\"MIXFORGE", "_HOME\""],
-            ["var_os(\"MIXFORGE", "_HOME\""],
-            ["default_mik", "_db("],
-            ["mik_library", "_db"],
-            ["MIK", "Store"],
-            ["hotcues", ".json"],
-        ]
-        .iter()
-        .map(|w| w.concat())
-        .collect();
+        let forbidden: Vec<String> =
+            [["default_mik", "_db("], ["mik_library", "_db"], ["MIK", "Store"], ["hotcues", ".json"]].iter().map(|w| w.concat()).collect();
         let mut offenders = Vec::new();
         for f in files {
             let text = std::fs::read_to_string(&f).unwrap();
@@ -1798,13 +1532,8 @@ mod tests {
                     offenders.push(format!("{}: {word}", f.display()));
                 }
             }
-            // %APPDATA% and mixforge together: the real library's folder.
-            let app_data = ["APP", "DATA"].concat();
-            if code().any(|l| l.contains(app_data.as_str()) && l.to_lowercase().contains("mixforge")) {
-                offenders.push(format!("{}: {app_data} with mixforge", f.display()));
-            }
         }
-        assert!(offenders.is_empty(), "tests must use a library.db built in a temporary folder: {offenders:#?}");
+        assert!(offenders.is_empty(), "tests must use libraries built in a temporary folder: {offenders:#?}");
     }
 
     #[test]
@@ -1860,21 +1589,5 @@ mod tests {
         assert!(bpm_match(140.0, 70.0).is_some_and(|(r, _)| r == 2.0), "a half-time track");
         assert!(bpm_match(70.0, 138.0).is_some_and(|(r, _)| r == 0.5), "a double-time one");
         assert_eq!(bpm_match(140.0, 100.0), None);
-    }
-
-    #[test]
-    fn sections_snap_to_the_grids_bars_as_mixforge_does() {
-        let a = json!({"bpm": 120.0, "first_downbeat": 1.0, "bars": 20});
-        // A bar is 2 s.
-        let st = json!({"segments": [
-            {"start": 0.0, "end": 1.0, "label": "start"},
-            {"start": 1.1, "end": 17.0, "label": "intro"},
-            {"start": 17.0, "end": 33.0, "label": "drop"},
-            {"start": 17.5, "end": 20.0, "label": "dup"},
-            {"start": 80.0, "end": 90.0, "label": "past the end"},
-            {"start": 33.0, "end": 41.0, "label": "end"}
-        ]});
-        assert_eq!(sections_on_grid(&a, &st).unwrap(), json!([{"bar": 0, "label": "intro", "bars": 8}, {"bar": 8, "label": "drop", "bars": 8}]));
-        assert_eq!(sections_on_grid(&json!({"bpm": 120.0}), &st), None);
     }
 }

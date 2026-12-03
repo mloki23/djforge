@@ -41,7 +41,7 @@ follows changes behaviour you may rely on.
 
 ## djforge Dark, and SoundCraft Classic
 
-- **Theme mode `dark` now means djforge Dark**, the new default, built from mixforge's studio
+- **Theme mode `dark` now means djforge Dark**, the new default, built from a studio
   palette: near-black blue-greys (`#111317`, `#191c22`, `#20242c`), `#e6e8ec` text, and yellow
   (`#f8d200`) for the selection, playhead, counters, active buttons and focus outlines. Recording
   and record arm are red (`#e0342c`), playing and input green (`#32be44`); meters stay green,

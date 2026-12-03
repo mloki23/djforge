@@ -1,4 +1,4 @@
-//! mixforge's set plan (`plan.json`): the tracks of a set in play order, with their beat grids,
+//! A set plan (`plan.json`, as `dj.plan_set` writes it): the tracks of a set in play order, with their beat grids,
 //! cue points and the transition into the next one. [`parse_plan`] reads and validates it.
 
 use serde_json::{Map, Value};
@@ -7,7 +7,7 @@ use soundcraft_model::{MAX_TRANSITION_BARS, MIN_TRANSITION_BARS, TransitionStyle
 /// Most tracks a plan may hold.
 pub(crate) const MAX_PLAN_TRACKS: usize = 500;
 /// The plan format family this reader understands.
-const FORMAT_PREFIX: &str = "mixforge-plan/";
+const FORMAT_PREFIX: &str = "djforge-plan/";
 /// Tempo range (bpm) a track or the master tempo may have.
 const BPM_RANGE: std::ops::RangeInclusive<f64> = 20.0..=400.0;
 
@@ -16,10 +16,10 @@ const BPM_RANGE: std::ops::RangeInclusive<f64> = 20.0..=400.0;
 pub(crate) struct Plan {
     pub format: String,
     pub master_bpm: f64,
-    /// How the session tempo moves between tracks (`ramp`, ...), as mixforge wrote it.
+    /// How the session tempo moves between tracks (`ramp`, ...), as the planner wrote it.
     pub tempo_mode: String,
     pub target_lufs: Option<f64>,
-    /// mixforge's warnings, then the reader's own.
+    /// The planner's warnings, then the reader's own.
     pub warnings: Vec<String>,
     pub tracks: Vec<PlanTrack>,
 }
@@ -48,7 +48,7 @@ pub(crate) struct PlanTrack {
     pub key: String,
     /// The transition into the next track.
     pub transition: Option<PlanTransition>,
-    /// Effects mixforge planned on the track (not imported).
+    /// Effects planned on the track (not imported).
     pub fx_count: usize,
 }
 
@@ -224,7 +224,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const SMALL: &str = include_str!("../../tests/fixtures/mixforge-plan-small.json");
+    const SMALL: &str = include_str!("../../tests/fixtures/plan-small.json");
 
     /// The small plan with `edit` applied to its JSON.
     fn edited(edit: impl FnOnce(&mut Value)) -> String {
@@ -241,7 +241,7 @@ mod tests {
     #[test]
     fn the_small_plan_parses() {
         let p = parse_plan(SMALL).unwrap();
-        assert_eq!((p.format.as_str(), p.master_bpm, p.tempo_mode.as_str(), p.target_lufs), ("mixforge-plan/2", 140.0, "ramp", Some(-10.0)));
+        assert_eq!((p.format.as_str(), p.master_bpm, p.tempo_mode.as_str(), p.target_lufs), ("djforge-plan/2", 140.0, "ramp", Some(-10.0)));
         assert_eq!(p.tracks.len(), 3);
         assert!(p.warnings.first().unwrap().starts_with("Key clash: Northern Lights (Club Mix)"));
         let t = &p.tracks[0];
@@ -275,7 +275,7 @@ mod tests {
 
     #[test]
     fn hostile_plans_are_refused_with_the_track_and_field() {
-        refused(&edited(|v| v["format"] = json!("rekordbox/1")), "`format` must be mixforge-plan/");
+        refused(&edited(|v| v["format"] = json!("rekordbox/1")), "`format` must be djforge-plan/");
         refused(&edited(|v| v["tracks"][2]["bpm"] = json!("NaN")), "track 3: `bpm` must be a finite number");
         refused(&edited(|v| v["tracks"][2]["bpm"] = json!(500.0)), "track 3: `bpm` must be 20..=400");
         refused(&edited(|v| v["tracks"][1]["play_bpm"] = json!(10)), "track 2: `play_bpm` must be 20..=400");

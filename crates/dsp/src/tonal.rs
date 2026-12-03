@@ -203,7 +203,7 @@ fn correlation(a: &[f64; 12], b: &[f64; 12]) -> f64 {
 
 /// How much minor keys are favoured: dance music is mostly minor, and leaves out the third that
 /// tells minor from major. Mixed In Key put 162 of a DJ's 164 electronic tracks in minor keys; with
-/// this, djforge's key matched its on 68 % (83 % a key that mixes with it), mixforge's on 52 %.
+/// this, djforge's key matched its on 68 % (83 % a key that mixes with it).
 pub const MINOR_BIAS: f64 = 0.15;
 
 /// The key of `mono` at `rate` Hz: Krumhansl's profiles, minor keys favoured by [`MINOR_BIAS`].

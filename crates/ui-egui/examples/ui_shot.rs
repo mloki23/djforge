@@ -47,9 +47,14 @@ fn main() {
         .and_then(|(a, b)| Some((a.parse::<f32>().ok()?, b.parse::<f32>().ok()?)))
         .unwrap_or((1600.0, 1000.0));
     let mut engine = if blank { soundcraft_engine::Engine::default() } else { soundcraft_engine::demo::demo_engine() };
-    // `--library DB`: a mixforge library for the decks to read (a fixture; never the real one).
-    if let Some(db) = args.iter().position(|a| a == "--library").and_then(|i| args.get(i + 1)) {
-        engine.set_library(std::path::PathBuf::from(db));
+    // `--library DIR`: a folder of audio files for the decks' library (a fixture; never the real
+    // Music folder).
+    if let Some(dir) = args.iter().position(|a| a == "--library").and_then(|i| args.get(i + 1)) {
+        engine.set_library_folders(Some(std::path::PathBuf::from(dir)), None);
+    }
+    // `--grids DIR`: where the decks keep their analyses (a scratch folder; never the app's).
+    if let Some(dir) = args.iter().position(|a| a == "--grids").and_then(|i| args.get(i + 1)) {
+        engine.set_grid_cache(std::path::PathBuf::from(dir), false);
     }
     let (tx, rx) = mpsc::channel::<ControlRequest>();
     let player = args.iter().any(|a| a == "--decks").then(|| soundcraft_playback::Player::silent(engine.session_arc()));

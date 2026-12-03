@@ -1,17 +1,17 @@
-//! DJ > Export Set... asks which targets to write (Rekordbox, Mixxx, and stem files when a track
-//! of the set is split), then runs the export on its own thread behind a progress window with
-//! Cancel, so the app keeps drawing. Every export here goes into a scratch folder, with a fake
-//! analysis and a fake Mixxx runner: nothing runs mixforge, touches Mixxx, Rekordbox, Marty's
-//! folders or the real stem cache, and no stem file is written (no ffmpeg needed).
+//! DJ > Export Set... asks what to write (Rekordbox, and stem files when a track of the set is
+//! split), then runs the export on its own thread behind a progress window with Cancel, so the
+//! app keeps drawing. Every export here goes into a scratch folder, with a fake analysis: nothing
+//! touches Rekordbox, the user's folders or the real stem cache, and no stem file is written (no
+//! ffmpeg needed).
 
 use egui::vec2;
 use egui_kittest::{
     Harness,
     kittest::{NodeT, Queryable},
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_engine::cmd::{ExportJob, MixxxRunner, PrepAnalyse};
+use soundcraft_engine::cmd::{ExportJob, PrepAnalyse};
 use soundcraft_engine::model::{ClipId, StemSet};
 use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
@@ -66,15 +66,6 @@ fn set(dir: &Path) -> (Engine, [ClipId; 2]) {
     (e, [clips[0], clips[1]])
 }
 
-/// A Mixxx runner that records the set names it is given and says it wrote the playlist.
-fn fake_mixxx(calls: &Arc<Mutex<Vec<String>>>) -> MixxxRunner {
-    let calls = Arc::clone(calls);
-    Arc::new(move |plan: &Value, set: &str| {
-        calls.lock().unwrap().push(set.to_string());
-        Ok(json!({"playlist": format!("mixforge · {set}"), "tracks": plan["tracks"]}))
-    })
-}
-
 fn analysis() -> PrepAnalyse {
     Arc::new(|_: &str, _: &dyn Fn() -> bool| Ok(json!({"camelot": "8A", "bpm": 120.0})))
 }
@@ -92,10 +83,8 @@ fn gated() -> (PrepAnalyse, mpsc::Receiver<()>, mpsc::Sender<()>) {
     (analyse, reached, go)
 }
 
-/// The app on set `e`, exporting into `dir/prepped` with `analyse` and a fake Mixxx runner whose
-/// calls go into `calls`.
-fn harness(mut e: Engine, dir: &Path, analyse: PrepAnalyse, calls: &Arc<Mutex<Vec<String>>>) -> Harness<'static, SoundApp> {
-    e.set_mixxx_runner(fake_mixxx(calls));
+/// The app on set `e`, exporting into `dir/prepped` with `analyse`.
+fn harness(e: Engine, dir: &Path, analyse: PrepAnalyse) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(e, None, Services::default());
     app.prep_root = Some(dir.join("prepped"));
     app.prep_analyse = analyse;
@@ -133,18 +122,16 @@ fn disabled(h: &Harness<'_, SoundApp>, label: &str) -> bool {
 const STEMS_LABEL: &str = "Include stem files (.stem.mp4)";
 
 #[test]
-fn the_menu_opens_the_dialog_and_export_writes_rekordbox_and_mixxx() {
+fn the_menu_opens_the_dialog_and_export_writes_rekordbox() {
     assert!(menus::ui_aliases().iter().any(|(path, id)| *path == "DJ > Export Set..." && *id == "dj.export_set"));
     let dir = scratch("dialog");
     let (e, _) = set(&dir);
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut h = harness(e, &dir, analysis(), &calls);
+    let mut h = harness(e, &dir, analysis());
     open_dialog(&mut h);
     match &h.state().dialogs.open {
-        Some(Dialog::ExportSet { rekordbox: true, mixxx: true, stems: false, split: false, refused: None }) => {}
-        other => panic!("expected the export dialog with both targets ticked, got {other:?}"),
+        Some(Dialog::ExportSet { rekordbox: true, stems: false, split: false, refused: None }) => {}
+        other => panic!("expected the export dialog with Rekordbox ticked, got {other:?}"),
     }
-    assert!(h.query_by_label_contains("Mixxx must be closed").is_some());
     // No track of the set is split: no stem files to ask for.
     assert!(disabled(&h, STEMS_LABEL));
     h.get_by_label("Export").click();
@@ -156,13 +143,11 @@ fn the_menu_opens_the_dialog_and_export_writes_rekordbox_and_mixxx() {
     let out = dir.join("prepped").join("test set");
     let status = h.state().ui.status.clone();
     assert!(status.contains("Rekordbox XML written"), "{status}");
-    assert!(status.contains("Mixxx: 2 track(s) in playlist \"mixforge · test set\""), "{status}");
     assert!(status.contains(&out.display().to_string()), "{status}");
     assert!(!status.contains("stem"), "stems weren't asked for: {status}");
     let xml = std::fs::read_to_string(out.join("test set.rekordbox.xml")).unwrap();
     assert!(xml.contains("<PRODUCT Name=\"djforge\""), "{xml}");
     assert!(out.join("a.mp3").is_file() && out.join("b.mp3").is_file() && out.join("test set.export.txt").is_file());
-    assert_eq!(*calls.lock().unwrap(), ["test set"]);
     assert!(status.contains("see test set.export.txt"), "{status}");
 
     // A window says what happened to each track, with the folder and a way to open it.
@@ -177,21 +162,19 @@ fn the_menu_opens_the_dialog_and_export_writes_rekordbox_and_mixxx() {
 }
 
 #[test]
-fn export_needs_a_target_and_mixxx_can_be_left_out() {
+fn export_needs_rekordbox_ticked() {
     let dir = scratch("targets");
     let (e, _) = set(&dir);
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut h = harness(e, &dir, analysis(), &calls);
+    let mut h = harness(e, &dir, analysis());
     open_dialog(&mut h);
     h.get_by_label("Rekordbox").click();
-    h.get_by_label("Mixxx").click();
     h.run_steps(2);
     assert!(disabled(&h, "Export"));
     h.get_by_label("Export").click();
     h.key_press(egui::Key::Enter);
     h.run_steps(2);
     assert!(h.state().export.is_none());
-    assert!(matches!(h.state().dialogs.open, Some(Dialog::ExportSet { rekordbox: false, mixxx: false, .. })));
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::ExportSet { rekordbox: false, .. })));
 
     h.get_by_label("Rekordbox").click();
     h.run_steps(2);
@@ -200,8 +183,7 @@ fn export_needs_a_target_and_mixxx_can_be_left_out() {
     h.run_steps(1);
     step_until_exported(&mut h);
     let status = h.state().ui.status.clone();
-    assert!(status.contains("Rekordbox XML written") && !status.contains("Mixxx"), "{status}");
-    assert!(calls.lock().unwrap().is_empty(), "Mixxx was not asked for");
+    assert!(status.contains("Rekordbox XML written"), "{status}");
     assert!(dir.join("prepped").join("test set").join("test set.rekordbox.xml").is_file());
 }
 
@@ -212,8 +194,7 @@ fn the_stems_checkbox_is_enabled_once_a_track_of_the_set_is_split() {
     let s = e.session_mut();
     let src = s.find_clip(clips[1]).unwrap().1.source().unwrap();
     s.find_clip_mut(clips[1]).unwrap().stems = Some(StemSet { key: "fake".into(), sources: [src; 4], scale_log2: 0 });
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut h = harness(e, &dir, analysis(), &calls);
+    let mut h = harness(e, &dir, analysis());
     open_dialog(&mut h);
     assert!(matches!(h.state().dialogs.open, Some(Dialog::ExportSet { split: true, stems: false, .. })));
     assert!(!disabled(&h, STEMS_LABEL));
@@ -233,8 +214,7 @@ fn stem_files_without_ffmpeg_are_skipped_and_the_status_line_says_why() {
     let src = s.find_clip(clips[1]).unwrap().1.source().unwrap();
     s.find_clip_mut(clips[1]).unwrap().stems = Some(StemSet { key: "fake".into(), sources: [src; 4], scale_log2: 0 });
     e.set_ffmpeg(dir.join("missing").join("ffmpeg.exe"));
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut h = harness(e, &dir, analysis(), &calls);
+    let mut h = harness(e, &dir, analysis());
     open_dialog(&mut h);
     h.get_by_label(STEMS_LABEL).click();
     h.run_steps(2);
@@ -248,8 +228,7 @@ fn stem_files_without_ffmpeg_are_skipped_and_the_status_line_says_why() {
 #[test]
 fn a_session_that_can_t_be_exported_says_why_in_the_dialog() {
     let dir = scratch("refused");
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut h = harness(Engine::default(), &dir, analysis(), &calls);
+    let mut h = harness(Engine::default(), &dir, analysis());
     open_dialog(&mut h);
     assert!(h.query_by_label_contains("the session has no DJ transitions").is_some());
     assert!(disabled(&h, "Export"));
@@ -259,69 +238,29 @@ fn a_session_that_can_t_be_exported_says_why_in_the_dialog() {
 }
 
 #[test]
-fn the_status_line_names_missing_files_and_tracks_left_out_of_mixxx() {
+fn the_status_line_names_missing_files() {
     let dir = scratch("missing");
     let (e, _) = set(&dir);
     std::fs::remove_file(dir.join("lib").join("b.mp3")).unwrap();
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let mut h = harness(e, &dir, analysis(), &calls);
+    let mut h = harness(e, &dir, analysis());
     h.state_mut().run("dj.export_set", json!({})).unwrap();
     step_until_exported(&mut h);
     let status = h.state().ui.status.clone();
     assert!(status.contains("1 not found (b.mp3)"), "{status}");
-    assert!(status.contains("1 left out of Mixxx (b.mp3)"), "{status}");
-    assert!(status.contains("Mixxx: 1 track(s)"), "{status}");
     // The window lists the track's doubts.
     h.run_steps(6);
     assert!(h.query_by_label_contains("its file was not found").is_some());
-}
-
-/// Once mixforge is writing Mixxx's library the export can't stop: the window says so, Cancel
-/// and Esc are off, and a quit waits for it to finish; what came after (the report) still says
-/// the export was cancelled.
-#[test]
-fn the_mixxx_write_can_t_be_stopped_and_a_quit_waits_for_it() {
-    let dir = scratch("in-mixxx");
-    let (e, _) = set(&dir);
-    let (reached_tx, reached) = mpsc::channel();
-    let (go, go_rx) = mpsc::channel::<()>();
-    let (reached_tx, go_rx) = (Mutex::new(reached_tx), Mutex::new(go_rx));
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let inner = fake_mixxx(&calls);
-    let runner: MixxxRunner = Arc::new(move |plan: &Value, set: &str| {
-        let _ = reached_tx.lock().unwrap().send(());
-        let _ = go_rx.lock().unwrap().recv_timeout(Duration::from_secs(60));
-        inner(plan, set)
-    });
-    let mut h = harness(e, &dir, analysis(), &Arc::new(Mutex::new(Vec::new())));
-    h.state_mut().engine.set_mixxx_runner(runner);
-    h.state_mut().run("dj.export_set", json!({})).unwrap();
-    reached.recv_timeout(Duration::from_secs(60)).unwrap();
-    h.run_steps(2);
-    assert!(h.query_by_label_contains("Writing the set into Mixxx — can't stop now").is_some());
-    assert!(disabled(&h, "Cancel"));
-    h.key_press(egui::Key::Escape);
-    h.run_steps(2);
-    assert!(!h.state().export.as_ref().is_some_and(ExportJob::cancelling), "Esc can't stop the Mixxx write");
-    assert!(soundcraft_ui_egui::prep::holds_quit(h.state_mut()));
-    go.send(()).unwrap();
-    step_until_exported(&mut h);
-    let status = h.state().ui.status.clone();
-    assert!(status.contains("Export cancelled") && status.contains("Mixxx: 2 track(s)"), "{status}");
-    assert_eq!(*calls.lock().unwrap(), ["test set"]);
-    assert!(!h.state().prep_quit);
 }
 
 #[test]
 fn an_agent_s_export_runs_in_the_background_and_jobs_wait_for_each_other() {
     let dir = scratch("agent");
     let (e, _) = set(&dir);
-    let calls = Arc::new(Mutex::new(Vec::new()));
     let (analyse, reached, go) = gated();
-    let mut h = harness(e, &dir, analyse, &calls);
+    let mut h = harness(e, &dir, analyse);
     let tracks = h.state().engine.session().tracks.len();
     let journaled = h.state().engine.journal.len();
-    let started = h.state_mut().run("dj.export_set", json!({"targets": ["rekordbox", "mixxx"]})).unwrap();
+    let started = h.state_mut().run("dj.export_set", json!({"targets": ["rekordbox"]})).unwrap();
     let out = dir.join("prepped").join("test set");
     assert_eq!(started["started"], true, "{started}");
     assert_eq!(PathBuf::from(started["root"].as_str().unwrap()), out);
@@ -363,7 +302,6 @@ fn an_agent_s_export_runs_in_the_background_and_jobs_wait_for_each_other() {
     let status = h.state().ui.status.clone();
     assert!(status.contains("Export cancelled after 1 of 2"), "{status}");
     assert!(!out.join("test set.rekordbox.xml").exists());
-    assert!(calls.lock().unwrap().is_empty());
     assert!(reached.try_recv().is_err(), "a second track was started");
     // Like a prep, a background export doesn't go through the command journal.
     assert!(h.state().engine.journal[journaled..].iter().all(|(id, _)| id != "dj.export_set"));
@@ -374,9 +312,8 @@ fn an_agent_s_export_runs_in_the_background_and_jobs_wait_for_each_other() {
 fn an_export_waits_for_a_running_prep() {
     let dir = scratch("after-prep");
     let (e, _) = set(&dir);
-    let calls = Arc::new(Mutex::new(Vec::new()));
     let (analyse, reached, go) = gated();
-    let mut h = harness(e, &dir, analysis(), &calls);
+    let mut h = harness(e, &dir, analysis());
     let s = soundcraft_engine::model::Session::default();
     let lib = dir.join("lib");
     let job = soundcraft_engine::cmd::prep_start(&s, lib.to_str().unwrap(), Some(dir.join("out").to_str().unwrap()), -14.0, -1.0, analyse).unwrap();
@@ -404,9 +341,8 @@ fn an_export_waits_for_a_running_prep() {
 fn a_quit_cancels_the_export_and_waits_for_it_to_stop() {
     let dir = scratch("quit");
     let (e, _) = set(&dir);
-    let calls = Arc::new(Mutex::new(Vec::new()));
     let (analyse, reached, go) = gated();
-    let mut h = harness(e, &dir, analyse, &calls);
+    let mut h = harness(e, &dir, analyse);
     assert!(!soundcraft_ui_egui::prep::holds_quit(h.state_mut()));
     h.state_mut().run("dj.export_set", json!({"targets": ["rekordbox"]})).unwrap();
     reached.recv_timeout(Duration::from_secs(60)).unwrap();

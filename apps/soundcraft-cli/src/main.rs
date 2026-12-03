@@ -10,8 +10,8 @@
 //! djforge-cli app [--port P] METHOD [JSON]        call a running app's control channel
 //! djforge-cli mcp [--connect PORT | --auto] [--demo] [--library] [--automation-read-root DIR] [--automation-write-root DIR]
 //!                                                 MCP server on stdio. --library: the in-process server reads
-//!                                                 the decks' library as the app does (mixforge's, Mixed In
-//!                                                 Key's, the browser's folders) and runs mixforge for set
+//!                                                 the decks' library as the app does (the browser's folders,
+//!                                                 djforge's analysis, Mixed In Key's keys) for set
 //!                                                 planning and analysis. --auto: the running app when it
 //!                                                 allows AI agents (DJ > Allow AI Agents), else in-process
 //!                                                 with --library. The two roots confine every file the
@@ -207,16 +207,19 @@ fn warn_media(report: &soundcraft_engine::io::OpenReport) {
 }
 
 /// `e` with the app's stem cache and Demucs set up (splits go there, and sessions read their
-/// stems from it), when its folder can be found, and set exports writing into Mixxx's library
-/// through mixforge.
+/// stems from it), when its folder can be found, and djforge's analysis (its cache) for Session
+/// view slots, prep and exports (not in runs without preferences: tests).
 fn with_stems(mut e: Engine) -> Engine {
     match soundcraft_engine::cmd::stems::StemCache::at_default() {
         Ok(cache) => e.set_stems(cache, soundcraft_engine::cmd::stems::demucs_runner()),
         Err(err) => eprintln!("note: no stem cache: {err}"),
     }
-    e.set_mixxx_runner(soundcraft_engine::cmd::mixforge_mixxx_runner());
-    // Files loaded into Session view slots are gridded by mixforge's analysis.
-    e.set_analyse(soundcraft_engine::cmd::prep_mixforge_analysis());
+    if soundcraft_engine::settings::prefs_enabled()
+        && let Ok(dir) = soundcraft_engine::cmd::grids::default_cache()
+    {
+        e.set_analyse(soundcraft_engine::cmd::own_analysis(dir.clone(), true));
+        e.set_grid_cache(dir, true);
+    }
     e
 }
 

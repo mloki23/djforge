@@ -1,4 +1,4 @@
-//! Design tokens. djforge Dark is built from mixforge's studio palette; Light and SoundCraft
+//! Design tokens. djforge Dark is built from the studio palette; Light and SoundCraft
 //! Classic (SoundCraft's grey dark look) were chosen by eye. They are ours.
 
 use egui::{Color32, FontFamily, FontId};
@@ -290,7 +290,7 @@ const ROLL_ROWS: [[Color32; 2]; 3] = [
 const ROLL_LINES: [Color32; 3] = [Color32::from_rgb(50, 50, 54), Color32::from_rgb(80, 80, 86), Color32::from_rgb(64, 64, 68)];
 const STEP_CELLS: [Color32; 2] = [Color32::from_rgb(46, 46, 50), Color32::from_rgb(36, 36, 40)];
 
-/// mixforge's studio palette, which djforge Dark is built from.
+/// The studio palette, which djforge Dark is built from.
 pub mod studio {
     use egui::Color32;
     pub const BG: Color32 = Color32::from_rgb(0x11, 0x13, 0x17);
@@ -320,7 +320,7 @@ pub mod studio {
 }
 
 impl Tokens {
-    /// djforge Dark, the default: mixforge's studio palette ([`studio`]).
+    /// djforge Dark, the default: the studio palette ([`studio`]).
     pub const DARK: Tokens = {
         use studio::*;
         Tokens {
@@ -1063,7 +1063,7 @@ mod tests {
     }
 
     #[test]
-    fn djforge_dark_is_mixforges_studio_palette() {
+    fn djforge_dark_is_the_studio_palette() {
         let t = Tokens::DARK;
         let hex = |c: Color32| format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b());
         for (name, color, want) in [

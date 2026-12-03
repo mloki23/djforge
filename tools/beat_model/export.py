@@ -1,7 +1,7 @@
 """Exports a beat_this checkpoint (CPJKU; MIT licence, code and weights) to ONNX for djforge's
 built-in beat grids (crates/beats): `final0` by default (what djforge ships), or the one named.
 (`small0` is ten times lighter but only half as quick on the CPU, and on a DJ's 161 tracks it put
-12 more beats and 12 more bars' starts off mixforge's.)
+12 more beats and 12 more bars' starts off a reference grid.)
 
     pip install beat_this onnx onnxruntime    # in any Python with PyTorch
     python tools/beat_model/export.py beat_this.onnx [final0|small0]

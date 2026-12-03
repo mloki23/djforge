@@ -1,8 +1,7 @@
-//! Hot cues A–D for a track loaded on a live deck outside a DJ set: its mix points from
-//! mixforge's analysis.
+//! Hot cues A–D for a track loaded on a live deck outside a DJ set: its mix points from its
+//! analysis ([`super::grids::analysis_value`]).
 //!
-//! Ported from mixforge's planner (pass 3, `planner.py`: mix points), which is Marty's own code,
-//! for a track in the middle of a set with the standard transition (blend: 16 bars in and out,
+//! The planner's mix points (Marty's own design), for a track in the middle of a set with the standard transition (blend: 16 bars in and out,
 //! the bass building over 16 bars and going out over 8). Mix in is the first 8-bar phrase in the
 //! first third whose transition bars are on the grid, moved to a section boundary or to the bar
 //! of biggest change near it; Mix out is the last section boundary that leaves room for the whole
@@ -91,12 +90,16 @@ impl Track {
     /// (start, end) bars of the breakdowns.
     fn breaks(&self) -> Vec<(i64, i64)> {
         let s = &self.sections;
-        s.iter().enumerate().filter(|(_, x)| x.1 == "break").map(|(k, x)| (x.0, s.get(k + 1).map_or(x.0 + x.2.unwrap_or(16), |n| n.0))).collect()
+        s.iter()
+            .enumerate()
+            .filter(|(_, x)| x.1 == "break" || x.1 == "breakdown")
+            .map(|(k, x)| (x.0, s.get(k + 1).map_or(x.0 + x.2.unwrap_or(16), |n| n.0)))
+            .collect()
     }
 }
 
 /// The hot cues A (Mix in), B (Bass hit), C (Mix out) and D (Bass gone), in file seconds on
-/// mixforge's timeline, from mixforge analysis `a`; `None` without a usable bpm, first downbeat
+/// the analysis's timeline, from analysis `a`; `None` without a usable bpm, first downbeat
 /// and end.
 pub(crate) fn planned(a: &Value) -> Option<[Option<f64>; 4]> {
     let t = Track::of(a)?;
@@ -135,8 +138,8 @@ pub(crate) fn planned(a: &Value) -> Option<[Option<f64>; 4]> {
     Some([Some(at(in_bar)), Some(at(in_bar + BUILD_BARS)), Some(at(out_bar)), Some(at(out_bar + BUILD_BARS + OUT_BARS))])
 }
 
-/// The track's sections from mixforge analysis `a`: (start, end, label) in file seconds on
-/// mixforge's timeline, each ending where the next starts (the last at its own length, else the
+/// The track's sections from analysis `a`: (start, end, label) in file seconds on the
+/// analysis's timeline, each ending where the next starts (the last at its own length, else the
 /// audio's end), on the same bars [`planned`] places the cues on. Empty without sections or a
 /// usable grid.
 pub(crate) fn sections(a: &Value) -> Vec<(f64, f64, String)> {
@@ -161,8 +164,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// An analysis as mixforge's library holds it (`analysis.py`'s fields, `sections` from
-    /// `structure.py`): 128 bpm, 120 bars.
+    /// A full analysis (with per-bar grid checks and change): 128 bpm, 120 bars.
     fn analysis() -> Value {
         json!({
             "bpm": 128.0, "first_downbeat": 0.5, "duration": 230.0, "audio_start": 0.3, "audio_end": 225.5,

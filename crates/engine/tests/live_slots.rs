@@ -2,7 +2,7 @@
 //! fill, edit and clear clip slots as undoable edits. Slot sources count as used wherever the
 //! session lists its sources (Clear, Remove Stems, health, save and reopen).
 //!
-//! Files live in a temporary folder removed on drop; mixforge's analysis is always a fake.
+//! Files live in a temporary folder removed on drop; the engine's analysis is always a fake.
 
 use serde_json::{Value, json};
 use soundcraft_audio_io::{AudioBuffer, wav_float_header};
@@ -239,7 +239,7 @@ fn a_selection_must_be_a_bar_or_more_of_one_beat_locked_clip() {
     assert!(err(&mut e, "live.slot_from_selection", json!({"column": 0, "slot": 8})).contains("`slot` must be 0..8"));
 }
 
-/// A fake mixforge analysis that answers `answer` and records the paths it was asked about.
+/// A fake analysis that answers `answer` and records the paths it was asked about.
 fn fake_analysis(answer: Result<Value, String>) -> (soundcraft_engine::cmd::PrepAnalyse, Arc<Mutex<Vec<String>>>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&asked);
@@ -271,11 +271,11 @@ fn a_file_loads_as_a_bar_loop_from_its_grid_else_as_a_one_shot() {
     assert!(s.tracks.iter().all(|t| t.clips().is_empty()), "a slot places no clip");
     assert_eq!(s.live.audio_slot(0, 0).unwrap().start_beat, 0.0);
 
-    // mixforge's analysis (a fake here): the loop starts on its first downbeat, 0.5 s in.
+    // The analysis (a fake here): the loop starts on its first downbeat, 0.5 s in.
     let (fake, asked) = fake_analysis(Ok(json!({"bpm": 120.0, "first_downbeat": 0.5, "camelot": "4B"})));
     e.set_analyse(fake);
     let r = run(&mut e, "live.slot_from_file", json!({"column": 0, "path": path}));
-    assert_eq!((r["grid"].as_str(), r["length_beats"].as_f64()), (Some("mixforge"), Some(16.0)), "{r}");
+    assert_eq!((r["grid"].as_str(), r["length_beats"].as_f64()), (Some("djforge"), Some(16.0)), "{r}");
     let key_of = |e: &Engine, r: &Value| e.session().source(SourceId(r["source"].as_u64().unwrap())).unwrap().key.clone();
     assert_eq!(key_of(&e, &r).as_deref(), Some("4B"), "the analysed key is kept");
     assert_eq!(*asked.lock().unwrap(), std::slice::from_ref(&path));
@@ -539,13 +539,13 @@ fn a_file_under_a_bar_from_its_downbeat_is_a_one_shot() {
 fn a_file_is_imported_before_it_is_analysed_and_says_why_analysis_gave_no_grid() {
     let dir = Scratch::new("order");
     let mut e = Engine::default();
-    assert!(e.analyse().is_none(), "an engine reaches no mixforge until the app sets it up");
+    assert!(e.analyse().is_none(), "an engine analyses nothing until the app sets it up");
     run(&mut e, "live.setup", json!({}));
     let r = run(&mut e, "live.slot_from_file", json!({"column": 0, "path": wav(&dir.0, "a.wav", 3.0)}));
-    assert_eq!(r["analysis_error"], "no mixforge analysis is set up", "{r}");
-    let (fake, asked) = fake_analysis(Err("not analysed by mixforge".into()));
+    assert_eq!(r["analysis_error"], "no analysis is set up", "{r}");
+    let (fake, asked) = fake_analysis(Err("not analysed".into()));
     e.set_analyse(fake);
-    // A file that won't decode is refused before mixforge runs, and leaves nothing behind.
+    // A file that won't decode is refused before it is analysed, and leaves nothing behind.
     let junk = dir.0.join("junk.wav");
     std::fs::write(&junk, "not audio").unwrap();
     let sources = e.session().sources.len();
@@ -553,7 +553,7 @@ fn a_file_is_imported_before_it_is_analysed_and_says_why_analysis_gave_no_grid()
     assert!(asked.lock().unwrap().is_empty());
     assert_eq!(e.session().sources.len(), sources);
     let r = run(&mut e, "live.slot_from_file", json!({"column": 0, "path": wav(&dir.0, "b.wav", 3.0)}));
-    assert_eq!((r["analysis_error"].as_str(), r["mode"].as_str()), (Some("not analysed by mixforge"), Some("one_shot")), "{r}");
+    assert_eq!((r["analysis_error"].as_str(), r["mode"].as_str()), (Some("not analysed"), Some("one_shot")), "{r}");
     let (fake, _) = fake_analysis(Ok(json!({"bpm": "fast"})));
     e.set_analyse(fake);
     let r = run(&mut e, "live.slot_from_file", json!({"column": 0, "path": wav(&dir.0, "c.wav", 3.0)}));
@@ -606,7 +606,7 @@ fn a_slot_file_job_loads_off_the_thread_and_fills_the_slot_in_one_undo_step() {
     assert_eq!(*asked.lock().unwrap(), std::slice::from_ref(&path), "analysed on the job's thread, before anything changed");
     assert_eq!(e.session().sources.len(), 0);
     let r = ready.apply(&mut e).unwrap();
-    assert_eq!((r["grid"].as_str(), r["length_beats"].as_f64()), (Some("mixforge"), Some(20.0)), "{r}");
+    assert_eq!((r["grid"].as_str(), r["length_beats"].as_f64()), (Some("djforge"), Some(20.0)), "{r}");
     assert_eq!(e.undo_history().len(), undo + 1);
     assert_eq!(asked.lock().unwrap().len(), 1, "applying doesn't analyse again");
     assert!(e.session().live.audio_slot(2, 0).is_some());

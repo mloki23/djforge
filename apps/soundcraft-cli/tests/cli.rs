@@ -11,9 +11,9 @@ use serde_json::Value;
 fn bin() -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_djforge-cli"));
     cmd.env("SOUNDCRAFT_NO_PREFS", "1");
-    // The binary sets up mixforge, Demucs and the app's stem cache: under test none of them may
+    // The binary sets up djforge's analysis cache, Demucs and the app's stem cache: under test none of them may
     // reach the real ones.
-    for var in ["DJFORGE_PYTHON", "DJFORGE_MIXFORGE", "DJFORGE_DEMUCS_PYTHON", "DJFORGE_FFMPEG"] {
+    for var in ["DJFORGE_DEMUCS_PYTHON", "DJFORGE_FFMPEG"] {
         cmd.env_remove(var);
     }
     let cache = std::env::temp_dir().join("djforge-cli-tests-cache");
@@ -147,10 +147,10 @@ fn usage_lists_the_root_flags() {
 }
 
 #[test]
-fn the_binary_under_test_reaches_no_real_mixforge_demucs_or_stem_cache() {
+fn the_binary_under_test_reaches_no_real_demucs_or_caches() {
     let cmd = bin();
     let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
-    for var in ["DJFORGE_PYTHON", "DJFORGE_MIXFORGE", "DJFORGE_DEMUCS_PYTHON", "DJFORGE_FFMPEG"] {
+    for var in ["DJFORGE_DEMUCS_PYTHON", "DJFORGE_FFMPEG"] {
         assert_eq!(envs.get(std::ffi::OsStr::new(var)), Some(&None), "{var} is passed on");
     }
     let temp = std::env::temp_dir();

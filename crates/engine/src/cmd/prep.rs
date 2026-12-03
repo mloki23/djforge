@@ -1,6 +1,6 @@
 //! `prep.tracks`: level-matched, tagged copies of a set's or a folder's MP3s. Each copy's frames
 //! get a lossless global_gain change (whole 1.5 dB steps, no re-encode) towards a loudness target
-//! without passing a true-peak ceiling; missing key and BPM tags are filled from mixforge's
+//! without passing a true-peak ceiling; missing key and BPM tags are filled from djforge's
 //! analysis. The originals are only read, and nothing in `out` but earlier prep output is replaced.
 
 use super::*;
@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Prep Tracks",
         [],
         None,
-        "{source: a mixforge plan.json or a folder of MP3s, out?: folder for the prepped copies (default Music/djforge-prepped/<set or folder name>), target_lufs?: -14, ceiling?: -1, background?: bool (default false: true returns {job} at once and preps off the UI thread; see job.status, job.cancel)} — copies every MP3 to `out` level-matched without re-encoding (global_gain steps of 1.5 dB, never above the ceiling in dBTP) with missing key/BPM tags filled from mixforge's analysis; originals are never written, and a file already in `out` is replaced only if it is an earlier prep copy or report. Tracks over 30 minutes are copied unadjusted. Writes out/prep-report.txt. Returns {out, report, target_lufs, ceiling, tracks: [{file, lufs_before, tp_before, steps, gain_db, lufs_after, tp_after, limited_by, filled, doubts, status: ok|not_adjusted|failed|cancelled}], totals, cancelled (always false here; true when the app's progress window stopped the run early)}",
+        "{source: a set plan (plan.json) or a folder of MP3s, out?: folder for the prepped copies (default Music/djforge-prepped/<set or folder name>), target_lufs?: -14, ceiling?: -1, background?: bool (default false: true returns {job} at once and preps off the UI thread; see job.status, job.cancel)} — copies every MP3 to `out` level-matched without re-encoding (global_gain steps of 1.5 dB, never above the ceiling in dBTP) with missing key/BPM tags filled from djforge's analysis; originals are never written, and a file already in `out` is replaced only if it is an earlier prep copy or report. Tracks over 30 minutes are copied unadjusted. Writes out/prep-report.txt. Returns {out, report, target_lufs, ceiling, tracks: [{file, lufs_before, tp_before, steps, gain_db, lufs_after, tp_after, limited_by, filled, doubts, status: ok|not_adjusted|failed|cancelled}], totals, cancelled (always false here; true when the app's progress window stopped the run early)}",
         always,
         prep_tracks
     )]
@@ -58,7 +58,7 @@ fn num(p: &Value, key: &str, d: f64, range: std::ops::RangeInclusive<f64>) -> Re
 fn prep_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
     if super::decks::bool_param(CMD, p, "background", Some(false))? {
         // Every check is made, and `out` made, before the job starts; the job watches the run.
-        let mut job = prep_job_in(e, p, None, mixforge_analysis())?;
+        let mut job = prep_job_in(e, p, None, engine_analysis(e))?;
         return super::jobs::start(e, CMD, "prep", move |ctx| {
             loop {
                 if ctx.cancelled() && !job.cancelling() {
@@ -74,24 +74,28 @@ fn prep_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
         });
     }
     let (source, out, target, ceiling) = params(p)?;
-    run(e.session(), source, out, target, ceiling, &|path| mixforge(path, &|| false))
+    let analyse = engine_analysis(e);
+    run(e.session(), source, out, target, ceiling, &|path| analyse(path, &|| false))
 }
 
 /// `prep.tracks`'s `source`, `out`, `target_lufs` and `ceiling`.
 fn params(p: &Value) -> Result<(&str, Option<&str>, f64, f64)> {
-    let source = str_param(p, "source").ok_or_else(|| bad(CMD, "`source` required: a mixforge plan.json or a folder of MP3s"))?;
+    let source = str_param(p, "source").ok_or_else(|| bad(CMD, "`source` required: a set plan (plan.json) or a folder of MP3s"))?;
     let out = str_param(p, "out");
     let target = num(p, "target_lufs", -14.0, -40.0..=0.0)?;
     let ceiling = num(p, "ceiling", -1.0, -20.0..=0.0)?;
     Ok((source, out, target, ceiling))
 }
 
-/// mixforge's analysis of the track at `path`, or why there is none.
-fn mixforge(path: &str, stop: &dyn Fn() -> bool) -> std::result::Result<Value, String> {
-    super::dj::analyze_file_until(CMD, path, stop).map_err(|err| match err {
-        EngineError::BadParams(_, msg) => msg,
-        other => other.to_string(),
-    })
+/// The engine's analysis (the app's: djforge's own, [`super::grids::own_analysis`]), else one
+/// that says none is set up.
+pub fn engine_analysis(e: &Engine) -> Analyse {
+    e.analyse().cloned().unwrap_or_else(no_analysis)
+}
+
+/// An analysis that has none to give.
+pub fn no_analysis() -> Analyse {
+    Arc::new(|_: &str, _: &dyn Fn() -> bool| Err("no analysis is set up (djforge analyses tracks when it runs as the app)".to_string()))
 }
 
 /// `p` made absolute with `.` and `..` resolved by name (not by following links), in the
@@ -378,8 +382,8 @@ fn checked_destinations(
     Ok((dests, earlier, refused))
 }
 
-/// Preps the tracks of `source` (a mixforge plan.json or a folder of MP3s) into `out` (default:
-/// `Music/djforge-prepped/<name>`): see `prep.tracks`. `analyse` gives mixforge's analysis
+/// Preps the tracks of `source` (a set plan or a folder of MP3s) into `out` (default:
+/// `Music/djforge-prepped/<name>`): see `prep.tracks`. `analyse` gives the analysis
 /// (`camelot`, `bpm`) of a track's path. Writes go through `s`'s refusals; nothing is written
 /// until every check has passed, and the originals are only read.
 pub fn run(
@@ -670,9 +674,9 @@ impl Shared {
     }
 }
 
-/// mixforge's analysis of a track's path, callable from the prep thread.
+/// The analysis of a track's path, callable from the prep thread.
 /// The second argument says whether the run was cancelled meanwhile: an analysis still running
-/// should then stop (mixforge's sidecar is killed).
+/// should then stop.
 pub type Analyse = Arc<dyn Fn(&str, &dyn Fn() -> bool) -> std::result::Result<Value, String> + Send + Sync>;
 
 /// A `prep.tracks` run on its own thread (in the browser, which has none, it has run already):
@@ -691,19 +695,14 @@ enum JobState {
 /// Starts the run `prep.tracks` does for `p`: every check is made, and `out` created, before
 /// this returns; the tracks are prepped on another thread.
 pub fn prep_job(e: &Engine, p: &Value) -> Result<PrepJob> {
-    prep_job_in(e, p, None, mixforge_analysis())
+    prep_job_in(e, p, None, engine_analysis(e))
 }
 
 /// [`prep_job`] whose copies go to `<root>/<name>` when `p` gives no `out` (`root` default:
-/// [`default_root`]), with mixforge's analysis given by `analyse` (see [`mixforge_analysis`]).
+/// [`default_root`]), with the analysis given by `analyse` (see [`engine_analysis`]).
 pub fn prep_job_in(e: &Engine, p: &Value, root: Option<&Path>, analyse: Analyse) -> Result<PrepJob> {
     let (source, out, target, ceiling) = params(p)?;
     spawn(Plan::new(e.session(), source, out, root, target, ceiling)?, analyse)
-}
-
-/// mixforge's analysis through its sidecar, as [`prep_job`] uses it.
-pub fn mixforge_analysis() -> Analyse {
-    Arc::new(mixforge)
 }
 
 /// [`run`] on another thread: see [`prep_job`].
@@ -1023,22 +1022,22 @@ pub(crate) fn to_camelot(k: &str) -> Option<String> {
     soundcraft_model::camelot_of(k)
 }
 
-/// mixforge's key and BPM for `src`, when usable; the doubts otherwise.
+/// The analysis's key and BPM for `src`, when usable; the doubts otherwise.
 fn analysis(src: &Path, analyse: &dyn Fn(&str) -> std::result::Result<Value, String>, doubts: &mut Vec<String>) -> (Option<String>, Option<f64>) {
     let Some(path) = src.to_str() else {
-        doubts.push("no mixforge analysis: the path is not Unicode".into());
+        doubts.push("no analysis: the path is not Unicode".into());
         return (None, None);
     };
     let a = match analyse(path) {
         Ok(a) => a,
         Err(m) => {
-            doubts.push(format!("no mixforge analysis: {m}"));
+            doubts.push(format!("no analysis: {m}"));
             return (None, None);
         }
     };
     let key = match a.get("camelot").and_then(Value::as_str) {
         Some(k) => to_camelot(k).or_else(|| {
-            doubts.push(format!("mixforge's key `{k}` is not a key (not filled)"));
+            doubts.push(format!("the analysis's key `{k}` is not a key (not filled)"));
             None
         }),
         None => None,
@@ -1046,7 +1045,7 @@ fn analysis(src: &Path, analyse: &dyn Fn(&str) -> std::result::Result<Value, Str
     let bpm = match a.get("bpm").and_then(Value::as_f64) {
         Some(b) if b.is_finite() && (20.0..=400.0).contains(&b) => Some(b),
         Some(b) => {
-            doubts.push(format!("mixforge's BPM {b} is out of range (not filled)"));
+            doubts.push(format!("the analysis's BPM {b} is out of range (not filled)"));
             None
         }
         None => None,
@@ -1133,7 +1132,7 @@ fn prepare(
     (row, Some(copy))
 }
 
-/// `adjusted` with missing key and BPM tags filled from mixforge and the prep note added; with its
+/// `adjusted` with missing key and BPM tags filled from the analysis and the prep note added; with its
 /// tags untouched when they can't be rewritten. Notes what the tags say in `row`. `None` (the
 /// track failed) if the rewrite changed anything after the tag.
 fn tagged(
@@ -1162,7 +1161,7 @@ fn tagged(
         match (to_camelot(file), &key) {
             (Some(c), Some(mf)) if &c != mf => {
                 let shown = if c == file { c.clone() } else { format!("{file} ({c})") };
-                row.doubts.push(format!("key: file {shown}, mixforge {mf} (file kept)"));
+                row.doubts.push(format!("key: file {shown}, analysis {mf} (file kept)"));
             }
             (None, _) => row.doubts.push(format!("key: file `{file}` is not a key (file kept)")),
             _ => {}
@@ -1172,7 +1171,7 @@ fn tagged(
         match (file.parse::<f64>().ok().filter(|f| f.is_finite()), bpm) {
             (Some(f), Some(mf)) if (f - mf).abs() > 1.0 => {
                 let twice = (f - 2.0 * mf).abs() <= 1.0 || (f - mf / 2.0).abs() <= 1.0;
-                row.doubts.push(format!("bpm: file {f}, mixforge {mf:.1}{} (file kept)", if twice { " (half/double)" } else { "" }));
+                row.doubts.push(format!("bpm: file {f}, analysis {mf:.1}{} (file kept)", if twice { " (half/double)" } else { "" }));
             }
             (None, _) => row.doubts.push(format!("bpm: file `{file}` is not a number (file kept)")),
             _ => {}

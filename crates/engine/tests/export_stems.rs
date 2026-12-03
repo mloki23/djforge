@@ -261,7 +261,7 @@ fn the_stems_add_up_to_the_prepped_mix() {
     let worst = (0..mix.len()).map(|i| (parts.iter().map(|p| p[i]).sum::<f32>() - mix[i]).abs()).fold(0.0f32, f32::max);
     assert!(worst < 2e-3 * peak + 1e-4, "the stems are off the mix by {worst} (peak {peak}, steps {steps})");
 
-    // Its time 0 is the MP3's as a decoder that keeps the priming plays it (mixforge's timeline,
+    // Its time 0 is the MP3's as a decoder that keeps the priming plays it (the analysis's timeline,
     // where the grid and cues are): ffmpeg with skip_manual decodes the copy so.
     let copy = dir.join("prepped/test set/a.mp3");
     let o = Command::new("ffmpeg").args(["-v", "error", "-flags2", "+skip_manual", "-i"]).arg(&copy).args(["-f", "f32le", "-"]).output().unwrap();

@@ -1,5 +1,5 @@
 //! Hot cues the user sets or clears on a deck, kept per track in djforge's own file (never in
-//! the track or mixforge's library): one JSON file in the app's settings folder, set by the app
+//! the track or another app's library): one JSON file in the app's settings folder, set by the app
 //! ([`Engine::set_hotcue_store`]; tests give a temporary one).
 //!
 //! A track is its audio: an entry holds the file's path, its size and time when last seen, and
@@ -24,7 +24,7 @@
 //!
 //! For each slot an entry holds the user's cue (seconds into the track as the deck decodes it)
 //! or `null` when they cleared it; a slot they never touched is left out, and the computed cue
-//! (the set's, mixforge's) fills it.
+//! (the set's, the analysis's) fills it.
 //!
 //! ```json
 //! {"version": 2, "tracks": {"<path key>": {"path": "...", "size": 123, "mtime": 1700000000,

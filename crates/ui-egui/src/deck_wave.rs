@@ -124,7 +124,7 @@ fn compute(audio: &SourceAudio, first: i64, n: usize, step: f64, wave: Color32, 
 /// and the grid read.
 pub const WAVE_BG: Color32 = Color32::from_rgb(5, 6, 8);
 
-/// A section's colour by mixforge's label: intro and outro blue, grooves (verses) teal, builds
+/// A section's colour by its label: intro and outro blue, grooves (verses) teal, builds
 /// orange, drops (choruses) violet, breakdowns silver; anything else a steady colour of its own.
 pub fn section_colour(label: &str) -> Color32 {
     let l = label.to_ascii_lowercase();
@@ -185,7 +185,7 @@ pub struct Phrase {
     /// The bar within the phrase (1..=bars).
     pub bar: u32,
     pub bars: u32,
-    /// The section it is in (its name and colour), if mixforge gave sections.
+    /// The section it is in (its name and colour), if the track has sections.
     pub section: Option<(String, Color32)>,
     /// Whole bars to the next section's start (rounded up), if there is one.
     pub to_next: Option<i64>,

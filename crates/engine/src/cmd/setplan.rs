@@ -1,5 +1,4 @@
-//! Next-track suggestions and set planning, on djforge's own analysis: what mixforge's
-//! `suggest.py` and `planner.py` do, in Rust. Assistive only: the DJ chooses and finalises by ear.
+//! Next-track suggestions and set planning, on djforge's own analysis. Assistive only: the DJ chooses and finalises by ear.
 //!
 //! Key moves follow Mixed In Key's harmonic mixing guide and "Beyond Beatmatching" (Vorobyev &
 //! Coomes): same key, ±1 and the relative key are safe; +2 and +7 are energy boosts, mixed quickly
@@ -453,7 +452,7 @@ fn round(x: f64, places: i32) -> f64 {
     (x * k).round() / k
 }
 
-/// The set plan (`mixforge-plan/2`, as dj.import_set reads it) and the tracks left out, with why.
+/// The set plan (`djforge-plan/2`, as dj.import_set reads it) and the tracks left out, with why.
 /// Mix points sit on 16-bar phrases counted from each track's first downbeat.
 pub(crate) fn plan(tracks: Vec<SetTrack>, ask: &PlanAsk) -> Result<Value, String> {
     let mut warnings: Vec<String> = Vec::new();
@@ -595,7 +594,7 @@ pub(crate) fn plan(tracks: Vec<SetTrack>, ask: &PlanAsk) -> Result<Value, String
     }
     warnings.extend(journey_notes(&usable));
     Ok(json!({
-        "format": "mixforge-plan/2", "made_by": "djforge", "master_bpm": master, "tempo_mode": if use_master { "master" } else { "ramp" },
+        "format": "djforge-plan/2", "made_by": "djforge", "master_bpm": master, "tempo_mode": if use_master { "master" } else { "ramp" },
         "bar_seconds": round(240.0 / master, 6), "sample_rate": 44100, "target_lufs": TARGET_LUFS, "master_fx": [],
         "tracks": entries, "warnings": warnings,
     }))

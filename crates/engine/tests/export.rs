@@ -19,7 +19,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// mixforge's analysis, faked: every track is 8A at 120 bpm.
+/// The analysis, faked: every track is 8A at 120 bpm.
 fn analysis() -> PrepAnalyse {
     Arc::new(|_: &str, _: &dyn Fn() -> bool| Ok(json!({"camelot": "8A", "bpm": 120.0})))
 }
@@ -152,7 +152,6 @@ fn a_set_exports_prepped_copies_and_a_rekordbox_xml() {
     assert_eq!(Path::new(r["root"].as_str().unwrap()), out);
     let xml_path = out.join("test set.rekordbox.xml");
     assert_eq!(Path::new(r["rekordbox"].as_str().unwrap()), xml_path, "{r}");
-    assert_eq!(r["mixxx"]["skipped"], "not requested");
 
     // Every Location is a prepped copy in the export folder, in set order.
     let xml = std::fs::read_to_string(&xml_path).unwrap();

@@ -1,6 +1,6 @@
 [package]
 name = "soundcraft-library"
-description = "djforge's read-only reader of mixforge's track library (library.db: analyses and sections)"
+description = "djforge's read-only reader of Mixed In Key's library (MIKStore.db: key and energy)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

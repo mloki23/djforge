@@ -1,4 +1,4 @@
-//! Background jobs (`job.*`): commands whose work takes seconds or minutes (mixforge's planner,
+//! Background jobs (`job.*`): commands whose work takes seconds or minutes (the set planner,
 //! suggestions and analysis, the library health scan) run it on a thread of their own and return
 //! `{job}` at once, so the app's UI thread is never held. `job.status` gives a job's progress and,
 //! once it ends, its result or error; `job.cancel` asks it to stop. Finished jobs are kept until

@@ -12,7 +12,7 @@
 //!   foot Play, CUE, the loop ‹ size ›, the phrase jump ◀◀ ▶▶ and LOAD, then loop IN, OUT,
 //!   RELOOP and the beat jump. The phrase panel and the Beat FX section sit atop the mixer.
 //!   Sections come from djforge's own phrase analysis when a track loads
-//!   ([`soundcraft_dsp::structure`]), else from mixforge's.
+//!   ([`soundcraft_dsp::structure`]), else from the analysis's.
 //! - **Bottom:** the library browser ([`crate::library_browser`]).
 //!
 //! Everything acts through the `deck.*` commands, so a click does what an agent or a MIDI
@@ -341,7 +341,7 @@ pub fn load_status(v: &Value) -> String {
         }
     }
     if let Some(err) = v.get("analysis_error").and_then(Value::as_str).filter(|_| v.get("grid_from").and_then(Value::as_str) != Some("given")) {
-        s.push_str(&format!("; mixforge's analysis: {err}"));
+        s.push_str(&format!("; analysis: {err}"));
     }
     s
 }
@@ -1000,8 +1000,6 @@ fn armed_outline(ui: &Ui, r: Rect) {
 fn grid_source(from: &str) -> &'static str {
     match from {
         "given" => "grid set by hand",
-        "library" => "grid from mixforge's library",
-        "mixforge" => "grid analysed by mixforge",
         "djforge" => "grid analysed by djforge",
         "tag" => "grid from the BPM tag",
         _ => "beat grid",
@@ -1892,10 +1890,10 @@ fn loop_length(app: &SoundApp, d: DeckId, s: &DeckState) -> Option<f64> {
     Some(g.beat_at(b) - g.beat_at(a))
 }
 
-/// The names of hot cues A–D when they come from a DJ set or mixforge.
+/// The names of hot cues A–D when they come from a DJ set or the analysis's mix points.
 const CUE_NAMES: [&str; 4] = ["Mix in", "Bass hit", "Mix out", "Bass gone"];
 
-/// What hot cue `slot` is called: the set's or mixforge's name while it is still at the cue they
+/// What hot cue `slot` is called: the set's or the analysis's name while it is still at the cue they
 /// gave it, else the section starting there, else its time.
 fn cue_name(slot: usize, s: &DeckState, track: Option<&DeckTrack>, sr: f64) -> Option<String> {
     let at = s.hot.get(slot).copied().flatten()?;
@@ -3112,10 +3110,13 @@ mod tests {
 
     #[test]
     fn load_status_says_where_the_grid_came_from_and_any_fallback() {
-        let v = json!({"deck": "a", "title": "Tidal", "bpm": 138.0, "grid_from": "tag", "key": "9A", "key_source": "mik", "analysis_error": "no mixforge"});
+        let v = json!({"deck": "a", "title": "Tidal", "bpm": 138.0, "grid_from": "tag", "key": "9A", "key_source": "mik", "analysis_error": "no analysis is set up"});
         let s = load_status(&v);
         assert!(
-            s.contains("Deck A: loaded Tidal") && s.contains("grid from the BPM tag") && s.contains("key 9A (MIK)") && s.contains("no mixforge"),
+            s.contains("Deck A: loaded Tidal")
+                && s.contains("grid from the BPM tag")
+                && s.contains("key 9A (MIK)")
+                && s.contains("analysis: no analysis is set up"),
             "{s}"
         );
         let none = load_status(&json!({"deck": "b", "title": "X", "bpm": null, "grid_from": null}));

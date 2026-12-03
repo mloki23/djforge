@@ -271,20 +271,20 @@ pub struct DeckTrack {
     pub bpm: Option<f64>,
     /// Camelot key, when known.
     pub key: Option<String>,
-    /// Hot cues it comes with (source samples): mixforge's cues as A–D.
+    /// Hot cues it comes with (source samples): the set's or the analysis's cues as A–D.
     pub cues: [Option<f64>; HOT_CUES],
     /// The loop each hot cue starts when pressed (beats), when it has one (a saved loop).
     pub cue_loops: [Option<f64>; HOT_CUES],
     pub title: String,
     pub artist: String,
     pub path: String,
-    /// Where the grid came from (`given`, `library`, `mixforge`, `tag`), if it has one.
+    /// Where the grid came from (`given`, `djforge`, `tag`), if it has one.
     pub grid_from: Option<&'static str>,
-    /// Its sections (intro, build, drop…) from mixforge's analysis, in order; none when unknown.
+    /// Its sections (intro, build, drop…) from the analysis, in order; none when unknown.
     pub sections: Vec<Section>,
 }
 
-/// A section of a track: where it starts and ends (source samples) and mixforge's label for it.
+/// A section of a track: where it starts and ends (source samples) and its label.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Section {
     pub start: f64,

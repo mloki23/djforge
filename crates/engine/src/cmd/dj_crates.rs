@@ -8,7 +8,7 @@
 //! It is a pool to pick from, not a running order: the DJ plays it.
 //!
 //! Crates are kept in the app's settings folder ([`Engine::set_crates_file`]), never in
-//! mixforge's library or Rekordbox's. A crate is never replaced or lost without being asked
+//! Rekordbox's library. A crate is never replaced or lost without being asked
 //! (`replace`); a file that can't be read is left as it is and nothing is written over it.
 
 use super::library::LibraryTrack;
@@ -196,7 +196,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Build Crate Around Track",
             [],
             None,
-            "{seed: path (a track in the library with its tempo: analysed by djforge or mixforge), minutes?: the set's length (default 120), extra?: how much more the crate holds to choose from (default 1.5: a 2-hour set gets about 3 hours of tracks), name? (default \"Around <title>\"), replace?: bool (default false: a crate of that name gets a new name, \"… 2\")} — a crate to play a set from around the seed: the seed first, then the library's tracks that mix with it and with each other (Camelot key the same, ±1 or relative best, ±2 or a diagonal next; tempo within 5 % of the seed's and 6 % of a neighbour's, half or double time counting; energy close), grown out from the seed best first until they last `minutes` × `extra`. One version of each song (by its title), and no DJ mixes (over 15 minutes). Returns {name, tracks: [{path, title, artist, bpm, key, energy, length_s, why}], minutes (the crate's length), wanted (the set's)}",
+            "{seed: path (a track in the library with its tempo: analysed by djforge), minutes?: the set's length (default 120), extra?: how much more the crate holds to choose from (default 1.5: a 2-hour set gets about 3 hours of tracks), name? (default \"Around <title>\"), replace?: bool (default false: a crate of that name gets a new name, \"… 2\")} — a crate to play a set from around the seed: the seed first, then the library's tracks that mix with it and with each other (Camelot key the same, ±1 or relative best, ±2 or a diagonal next; tempo within 5 % of the seed's and 6 % of a neighbour's, half or double time counting; energy close), grown out from the seed best first until they last `minutes` × `extra`. One version of each song (by its title), and no DJ mixes (over 15 minutes). Returns {name, tracks: [{path, title, artist, bpm, key, energy, length_s, why}], minutes (the crate's length), wanted (the set's)}",
             always,
             build
         ),

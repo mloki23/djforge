@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load File into Slot",
             [],
             None,
-            "{column (0-based), path, slot? (0-based; default: the column's first empty slot), replace?: bool (default false), bpm? + first_beat? (seconds of a downbeat; default: mixforge's analysis when the app has it, else the file's BPM tag with the first downbeat at 0)} — imports the audio file as the slot's source: a whole-bar loop from its first downbeat when it has a beat grid and at least a bar after it, else a one-shot at its own rate. Refuses an occupied `slot` unless `replace`. Needs 4/4 throughout. Returns {column, slot, source, mode, grid: given|mixforge|tag|null, length_beats, analysis_error (why mixforge gave no grid), grid_error (why a grid was not used)}",
+            "{column (0-based), path, slot? (0-based; default: the column's first empty slot), replace?: bool (default false), bpm? + first_beat? (seconds of a downbeat; default: djforge's analysis when the app has it, else the file's BPM tag with the first downbeat at 0)} — imports the audio file as the slot's source: a whole-bar loop from its first downbeat when it has a beat grid and at least a bar after it, else a one-shot at its own rate. Refuses an occupied `slot` unless `replace`. Needs 4/4 throughout. Returns {column, slot, source, mode, grid: given|djforge|tag|null, length_beats, analysis_error (why the analysis gave no grid), grid_error (why a grid was not used)}",
             has_live,
             from_file
         ),
@@ -567,12 +567,12 @@ struct Loaded {
     beats: Option<Beats>,
     how: Option<&'static str>,
     analysis_error: Option<String>,
-    /// The Camelot key mixforge's analysis gave, if any.
+    /// The Camelot key the analysis gave, if any.
     key: Option<String>,
 }
 
-/// Reads and decodes the file (so one that won't decode is refused before mixforge runs), then
-/// finds its beat grid: given, else mixforge's analysis (`analyse`, when the app set it up),
+/// Reads and decodes the file (so one that won't decode is refused before it is analysed), then
+/// finds its beat grid: given, else djforge's analysis (`analyse`, when the app set it up),
 /// else the file's BPM tag with the first downbeat at the file start, else none (a one-shot).
 fn load(f: &FileParams, rate: u32, analyse: Option<&super::PrepAnalyse>) -> Result<Loaded> {
     let bytes = crate::io::read_file(&f.path)?;
@@ -581,7 +581,7 @@ fn load(f: &FileParams, rate: u32, analyse: Option<&super::PrepAnalyse>) -> Resu
     let (beats, how) = match f.bpm {
         Some(bpm) => (Some(Beats::Constant { bpm, first: f.first_beat }), Some("given")),
         None => match analysed(analyse, &f.path, &mut key) {
-            Ok(b) => (Some(b), Some("mixforge")),
+            Ok(b) => (Some(b), Some("djforge")),
             Err(why) => {
                 analysis_error = Some(why);
                 match tagged_bpm(&f.path) {
@@ -649,14 +649,14 @@ fn from_file(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// The beat grid mixforge's analysis (`analyse`) gives the file at `path`, or why there is none;
+/// The beat grid the analysis (`analyse`) gives the file at `path`, or why there is none;
 /// the key it gives goes into `key` either way. It runs to the end: there is no cancel, and the
 /// sidecar has its time limit.
 fn analysed(analyse: Option<&super::PrepAnalyse>, path: &str, key: &mut Option<String>) -> std::result::Result<Beats, String> {
-    let analyse = analyse.ok_or("no mixforge analysis is set up")?;
+    let analyse = analyse.ok_or("no analysis is set up")?;
     let a = analyse(path, &|| false)?;
     *key = analysed_key(&a);
-    let (bpm, first) = grid_of(&a).ok_or("mixforge's analysis has no usable bpm/first_downbeat")?;
+    let (bpm, first) = grid_of(&a).ok_or("the analysis has no usable bpm/first_downbeat")?;
     Ok(Beats::Constant { bpm, first })
 }
 

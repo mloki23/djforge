@@ -70,23 +70,13 @@ pub fn prefs_enabled() -> bool {
     std::env::var_os("SOUNDCRAFT_NO_PREFS").is_none()
 }
 
-/// The decks' library: mixforge's `library.db` (only ever read) and the browser's folders (the
-/// Music folder and the ones added, kept in `library-folders.json` in the settings folder), and
-/// mixforge for agents ([`crate::cmd::mixforge_agent`]). Runs without preferences (agents' test
-/// runs) leave the user's library, Music folder and settings alone (and keep no hot cues), unless
-/// `DJFORGE_MIXFORGE_HOME` names a library on purpose. (mixforge's sidecar, which grids files
-/// mixforge's library has no fresh row for, still reads mixforge's own library: it runs mixforge's
-/// code.) Mixed In Key's library gives the key and energy where it has them; it too is left alone
-/// without preferences.
+/// The decks' library: the browser's folders (the Music folder and the ones added, kept in
+/// `library-folders.json` in the settings folder) with djforge's analysis (its cache, which also
+/// analyses tracks for prep, the decks, Session view slots and `dj.analyze`) and Mixed In Key's
+/// key and energy where it has them (its library only ever read). Runs without preferences
+/// (agents' test runs) leave the user's library, Music folder, settings and caches alone (and
+/// keep no hot cues).
 pub fn set_up_library(engine: &mut Engine) {
-    engine.set_agent(crate::cmd::mixforge_agent());
-    let chosen = std::env::var_os("DJFORGE_MIXFORGE_HOME").is_some_and(|v| !v.is_empty());
-    if prefs_enabled() || chosen {
-        match crate::cmd::mixforge_library_db() {
-            Ok(db) => engine.set_library(db),
-            Err(e) => log::warn!("no mixforge library: {e}"),
-        }
-    }
     if !prefs_enabled() {
         engine.set_library_folders(None, None);
         return;
@@ -120,8 +110,9 @@ pub fn set_up_library(engine: &mut Engine) {
     if let Ok(dir) = crate::cmd::library_preview::default_cache() {
         engine.set_preview_cache(dir);
     }
-    // djforge's own beat grids, for tracks mixforge hasn't analysed (or when it isn't set up).
+    // djforge's analyses: beat grids, keys, loudness, energy and sections.
     if let Ok(dir) = crate::cmd::grids::default_cache() {
+        engine.set_analyse(crate::cmd::own_analysis(dir.clone(), true));
         engine.set_grid_cache(dir, true);
     }
 }

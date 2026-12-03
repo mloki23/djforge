@@ -1,9 +1,9 @@
-"""A made-up demo DJ set for the README screenshots: four synthesised trance tracks and a mixforge plan.
+"""A made-up demo DJ set for the README screenshots: four synthesised trance tracks and a set plan.
 
     python -I tools/screens/demo_set.py OUT_DIR
 
 Writes OUT_DIR/<title>.wav (48 kHz, 16-bit stereo, 128 bars each), OUT_DIR/plan.json (a
-mixforge-plan/2 that `dj.import_set` reads: bpm and first downbeat given, so nothing needs
+djforge-plan/2 that `dj.import_set` reads: bpm and first downbeat given, so nothing needs
 analysing) and OUT_DIR/view.json (where transition 1 sits, for `stage8.py --plan`).
 
 Each track is a 4/4 kick, an offbeat bass, claps and hats, a pad and a 16th-note arp, arranged in
@@ -204,7 +204,7 @@ def main():
             "out_start": round(OUT_BAR * 4 * 60.0 / bpm, 3) if transition else None,
             "gain_db": 0.0, "nudge_ms": 0.0, "camelot": camelot, "key": key, "transition": transition, "fx": [],
         })
-    plan = {"format": "mixforge-plan/2", "master_bpm": TRACKS[0][1], "tempo_mode": "ramp", "target_lufs": -10.0,
+    plan = {"format": "djforge-plan/2", "master_bpm": TRACKS[0][1], "tempo_mode": "ramp", "target_lufs": -10.0,
             "warnings": [], "tracks": plan_tracks}
     (out / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
     first = TRACKS[0][5]

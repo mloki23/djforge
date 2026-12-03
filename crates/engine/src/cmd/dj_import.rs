@@ -1,4 +1,4 @@
-//! `dj.import_set`: builds a beat-locked arrangement from mixforge's set plan. Every track goes on
+//! `dj.import_set`: builds a beat-locked arrangement from a set plan. Every track goes on
 //! one of two decks with its first downbeat on the bar its transition enters on, the session tempo
 //! follows the plan (ramps or steps), each transition gets Marty's recipe, and each incoming track
 //! is nudged by the plan or by a reliable suggestion.
@@ -16,7 +16,7 @@ const MAXIMIZER: &str = "maximizer";
 /// holds under any tempo map): worked out from the plan alone before anything is imported.
 #[derive(Debug, Clone, PartialEq)]
 struct Layout {
-    /// Bar each track's clip starts on: its mix-in point when mixforge starts it past its first
+    /// Bar each track's clip starts on: its mix-in point when the plan starts it past its first
     /// downbeat, else its lead-in (if any) before its first downbeat.
     at_bar: Vec<i64>,
     /// Bar each track's first downbeat falls on (before `at_bar` when the clip starts on a cue).
@@ -45,7 +45,7 @@ fn lead_in_bars(t: &PlanTrack, per_bar: i64) -> i64 {
     (t.first_downbeat / bar_secs).ceil().clamp(0.0, 1e6) as i64
 }
 
-/// Where mixforge brings track `t` in, as whole bars of its own grid after its first downbeat:
+/// Where the plan brings track `t` in, as whole bars of its own grid after its first downbeat:
 /// it plays the track from `start`, on one of its bar lines ("mixing in at bar N", past an intro
 /// that is off its beat grid). `None` when `start` is at or before the first downbeat (within the
 /// pre-roll), so the track plays from its start.
@@ -201,7 +201,7 @@ fn choose_nudge(plan_ms: f64, beat_ms: f64, suggestion: Option<&NudgeSuggestion>
 
 /// `dj.import_set {plan, report?}`.
 pub(super) fn import_set(e: &mut Engine, p: &Value) -> Result<Value> {
-    let plan_path = str_param(p, "plan").ok_or_else(|| bad(CMD, "`plan` required: the path of mixforge's plan.json"))?;
+    let plan_path = str_param(p, "plan").ok_or_else(|| bad(CMD, "`plan` required: the path of a set plan (plan.json)"))?;
     let report_path = str_param(p, "report").map(str::to_string);
     // Everything is read and checked before the session changes.
     let plan = parse_plan(&crate::io::read_text(plan_path)?).map_err(|m| bad(CMD, m))?;
@@ -457,7 +457,7 @@ pub(super) fn import_set(e: &mut Engine, p: &Value) -> Result<Value> {
             "out_camelot": out.camelot,
             "in_camelot": inc.camelot,
             "style": style,
-            "mixforge_bars": out.transition.map(|x| x.bars),
+            "plan_bars": out.transition.map(|x| x.bars),
             "entry_bar": t.entry_bar,
             "entry_time": clock(entry_secs),
             "hit_bar": t.hit_bar(),
@@ -512,7 +512,7 @@ fn text_report(r: &Value) -> String {
     let rows = r.get("transitions").and_then(Value::as_array).cloned().unwrap_or_default();
     let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let int = |v: &Value, k: &str| v.get(k).and_then(Value::as_i64).unwrap_or(0);
-    let mut out = format!("mixforge set import: {} tracks, {} transitions\n\n", int(r, "tracks"), rows.len());
+    let mut out = format!("djforge set import: {} tracks, {} transitions\n\n", int(r, "tracks"), rows.len());
     for v in &rows {
         out.push_str(&format!(
             "{:>3}  {:<32.32} -> {:<32.32}  {:>3} -> {:<3}  {:<5}  bar {:>4} ({:>6})  hit {:>4}  nudge {:>+7.1} ms {:<9}{}\n",
@@ -551,7 +551,7 @@ fn text_report(r: &Value) -> String {
     }
     let warnings = r.get("warnings").and_then(Value::as_array).cloned().unwrap_or_default();
     if !warnings.is_empty() {
-        out.push_str("\nmixforge warnings:\n");
+        out.push_str("\nplan warnings:\n");
         for w in warnings.iter().filter_map(Value::as_str) {
             out.push_str("  ");
             out.push_str(w);
@@ -623,8 +623,8 @@ mod tests {
         let c = write_wav(&dir, "c.wav", &drums(128.0, 0.0, 0.030, 90));
         // A's beat 64 is bar 17; B's downbeat is on bar 17, so its beat 128 is bar 49.
         let plan = json!({
-            "format": "mixforge-plan/2", "master_bpm": 124.0, "tempo_mode": "ramp", "target_lufs": -10.0,
-            "warnings": ["a warning from mixforge"],
+            "format": "djforge-plan/2", "master_bpm": 124.0, "tempo_mode": "ramp", "target_lufs": -10.0,
+            "warnings": ["a warning from the planner"],
             "tracks": [
                 {"path": a, "title": "A", "bpm": 120.0, "play_bpm": 120.0, "first_downbeat": 0.0, "audio_end": 90.0, "out_start": 32.0,
                  "gain_db": 6.0, "nudge_ms": 0, "camelot": "8A", "transition": {"style": "blend", "bars": 16, "ramp": true}, "fx": [{"kind": "echo"}]},
@@ -711,8 +711,8 @@ mod tests {
         // The report and its doubts.
         assert_eq!(r["tracks"], 3);
         assert_eq!(r["ignored_fx"], 1);
-        assert_eq!(r["warnings"], json!(["a warning from mixforge"]));
-        assert_eq!(r["transitions"][0]["mixforge_bars"], 16);
+        assert_eq!(r["warnings"], json!(["a warning from the planner"]));
+        assert_eq!(r["transitions"][0]["plan_bars"], 16);
         assert_eq!(r["transitions"][0]["entry_time"], "0:32");
         let doubts = |i: usize| r["transitions"][i]["doubts"].to_string();
         assert!(doubts(0).contains("1 planned effect(s) not imported"), "{}", doubts(0));
@@ -798,7 +798,7 @@ mod tests {
     /// B (124 bpm, downbeat 0.5 s in, 90 s long), a blend that ramps when `ramp`.
     fn pair(a: &str, b: &str, a_end: f64, b_start: f64, ramp: bool) -> Value {
         json!({
-            "format": "mixforge-plan/2", "master_bpm": 124.0,
+            "format": "djforge-plan/2", "master_bpm": 124.0,
             "tracks": [
                 {"path": a, "bpm": 120.0, "first_downbeat": 0.0, "audio_end": a_end, "out_start": 32.0,
                  "transition": {"style": "blend", "bars": 16, "ramp": ramp}},
@@ -858,7 +858,7 @@ mod tests {
         let b = write_wav(&dir, "b.wav", &drums(124.0, 0.5, 0.0, 100));
         let c = write_wav(&dir, "c.wav", &drums(128.0, 0.0, 0.0, 10));
         let plan = json!({
-            "format": "mixforge-plan/2", "master_bpm": 124.0,
+            "format": "djforge-plan/2", "master_bpm": 124.0,
             "tracks": [
                 {"path": a, "bpm": 120.0, "first_downbeat": 0.0, "audio_end": 150.0, "out_start": 32.0,
                  "transition": {"style": "blend", "bars": 16, "ramp": false}},
@@ -886,7 +886,7 @@ mod tests {
 
     #[test]
     fn a_track_mixed_in_past_its_intro_starts_on_its_cue() {
-        // B's plan starts it at its bar 9 (8 bars after its downbeat at 0.5 s), as mixforge does
+        // B's plan starts it at its bar 9 (8 bars after its downbeat at 0.5 s), as the planner does
         // past an intro that is off its grid: that bar plays on the entry, nothing before it.
         let dir = folder("cue");
         let a = write_wav(&dir, "a.wav", &drums(120.0, 0.0, 0.0, 90));
@@ -894,7 +894,7 @@ mod tests {
         let c = write_wav(&dir, "c.wav", &drums(128.0, 0.0, 0.0, 60));
         let beat_b = 60.0 / 124.0;
         let plan = json!({
-            "format": "mixforge-plan/2", "master_bpm": 124.0,
+            "format": "djforge-plan/2", "master_bpm": 124.0,
             "tracks": [
                 {"path": a, "bpm": 120.0, "first_downbeat": 0.0, "audio_end": 90.0, "out_start": 32.0,
                  "transition": {"style": "blend", "bars": 16, "ramp": false}},

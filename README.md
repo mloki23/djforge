@@ -12,8 +12,8 @@
   djforge is a fork of <a href="https://github.com/storytold/soundcraft">SoundCraft</a>, the open-source,
   pure-Rust digital audio workstation by the <a href="https://getartcraft.com/">ArtCraft</a> team. It keeps
   SoundCraft's Edit and Mix windows, plugins, automation, MIDI and recording, and adds what a DJ needs on
-  top: set import from mixforge plans, beat-locked transitions, track prep, stems, Session view slots to
-  jam with, and exports to Rekordbox and Mixxx. Everything stays scriptable from the command line or by
+  top: set planning and import, beat-locked transitions, track prep, stems, Session view slots to
+  jam with, and exports to Rekordbox. Everything stays scriptable from the command line or by
   an AI agent.
 </p>
 

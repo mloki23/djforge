@@ -3,7 +3,7 @@
 //! and the Session view's MIDI slot menu and notes window.
 //!
 //! A 120 bpm WAV in a temporary folder (removed on drop) plays beat-locked from bar 1 as the set,
-//! its source keyed Am; no analysis is set up (never mixforge).
+//! its source keyed Am; no analysis is set up.
 #![allow(clippy::unwrap_used)]
 
 use egui::{Modifiers, vec2};

@@ -538,12 +538,13 @@ pub struct SoundApp {
     /// Where Prep Tracks puts each run's folder when no `out` is given (`None`: the engine's
     /// default, which needs the home folder). Tests point it at a scratch folder.
     pub prep_root: Option<std::path::PathBuf>,
-    /// mixforge's analysis for Prep Tracks; tests swap in a fake so no sidecar runs.
+    /// The analysis for Prep Tracks and Export Set: the engine's (djforge's own, in the app);
+    /// tests swap in a fake.
     pub prep_analyse: soundcraft_engine::cmd::PrepAnalyse,
     /// A quit waits for the running prep, stem split or export to stop ([`prep::holds_quit`]).
     pub prep_quit: bool,
     /// The Export Set run in progress, on its own thread. It preps into `prep_root` with
-    /// `prep_analyse`, and writes Mixxx through the engine's Mixxx runner.
+    /// `prep_analyse`.
     pub export: Option<soundcraft_engine::cmd::ExportJob>,
     /// What the last export did, shown until its window is closed.
     pub export_result: Option<export::ExportResult>,
@@ -583,6 +584,8 @@ impl SoundApp {
     pub fn new(mut engine: Engine, player: Option<Player>, services: Services) -> Self {
         // Session view launches run through the player's audio engine.
         engine.live_audio = player.is_some();
+        // Prep and exports analyse as the engine does (djforge's own analysis, in the app).
+        let prep_analyse = engine.analyse().cloned().unwrap_or_else(soundcraft_engine::cmd::prep_no_analysis);
         SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
@@ -659,7 +662,7 @@ impl SoundApp {
             bounce: None,
             prep: None,
             prep_root: soundcraft_engine::cmd::prep_default_root().ok(),
-            prep_analyse: soundcraft_engine::cmd::prep_mixforge_analysis(),
+            prep_analyse,
             prep_quit: false,
             export: None,
             export_result: None,
@@ -1882,7 +1885,6 @@ fn job_name(kind: &str) -> &'static str {
     match kind {
         "plan" => "Set planning",
         "suggest" => "Track suggestions",
-        "analyze" => "mixforge analysis",
         "analyse" => "Track analysis",
         "health" => "Library health check",
         "prep" => "Track prep",
@@ -1899,14 +1901,6 @@ fn job_done(kind: &str, r: &Value) -> String {
             r.get("tracks").and_then(Value::as_array).map_or(0, Vec::len),
             r.get("plan").and_then(Value::as_str).unwrap_or("")
         ),
-        "analyze" => {
-            let failed = r.get("failed").and_then(Value::as_array).map_or(0, Vec::len);
-            format!(
-                "mixforge analysed {} track(s){}",
-                r.get("analysed").and_then(Value::as_u64).unwrap_or(0),
-                if failed > 0 { format!(", {failed} failed") } else { String::new() }
-            )
-        }
         "analyse" => {
             let count = |k: &str| r.get(k).and_then(Value::as_array).map_or(0, Vec::len);
             let (failed, left_out) = (count("failed"), count("left_out"));

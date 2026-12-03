@@ -405,7 +405,7 @@ pub(crate) fn list_files(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
 
 /// The size and modification time (whole seconds since 1970, truncated as Python's
 /// `int(st_mtime)` is) of the regular file at `path`, inside the automation read root when there
-/// is one; `None` when there is no such file. mixforge keys its analyses by these.
+/// is one; `None` when there is no such file. djforge keys its analyses by these.
 pub(crate) fn size_and_mtime(path: impl AsRef<Path>) -> Option<(u64, i64)> {
     let path = path.as_ref();
     crate::file_access::check_read(path).ok()?;
@@ -415,6 +415,18 @@ pub(crate) fn size_and_mtime(path: impl AsRef<Path>) -> Option<(u64, i64)> {
         Err(before) => i64::try_from(before.duration().as_secs()).ok()?.checked_neg()?,
     };
     Some((m.len(), mtime))
+}
+
+/// The modification time (seconds) of the folder at `path`, when it is one the automation read
+/// root lets us see: it changes when a file is made, renamed or removed in it.
+pub(crate) fn dir_mtime(path: impl AsRef<Path>) -> Option<i64> {
+    let path = path.as_ref();
+    crate::file_access::check_read(path).ok()?;
+    let m = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_dir)?;
+    match m.modified().ok()?.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_nanos() / 1_000_000).ok(),
+        Err(_) => None,
+    }
 }
 
 /// Is there a folder at `path` the automation read root lets us see?

@@ -652,7 +652,7 @@ fn loud_source(dir: &Path, secs: f64) -> PathBuf {
 
 /// Runs the real Demucs (in WSL on Windows) over 3 s of a loud master.
 #[test]
-#[ignore = "runs Demucs; needs ~/mixforge-wsl/venv (or DJFORGE_DEMUCS_PYTHON) with demucs installed"]
+#[ignore = "runs Demucs; needs ~/djforge-wsl/venv (or DJFORGE_DEMUCS_PYTHON) with demucs installed"]
 fn the_real_runner_splits_a_short_track() {
     let dir = scratch("real");
     let src = loud_source(&dir, 3.0);

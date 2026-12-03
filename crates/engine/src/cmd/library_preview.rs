@@ -1,5 +1,5 @@
 //! The library browser's track previews: each track's waveform overview coloured by its sections
-//! (as the decks find them: djforge's phrase analysis on mixforge's grid, the DJ's own edits
+//! (as the decks find them: djforge's phrase analysis on its grid, the DJ's own edits
 //! winning) and its cover art. The app asks for the rows it shows ([`Engine::preview_job`]) and
 //! runs the jobs on threads of its own; a preview is kept in the preview cache
 //! ([`Engine::set_preview_cache`], `%LOCALAPPDATA%\djforge\previews` in the app), so a track is
@@ -33,7 +33,6 @@ pub struct Preview {
 #[derive(Debug, Clone)]
 pub struct PreviewJob {
     path: String,
-    library: Option<PathBuf>,
     hotcues: Option<PathBuf>,
     cache: Option<PathBuf>,
     /// djforge's own grids (only kept ones are taken: a preview never analyses).
@@ -50,7 +49,6 @@ impl Engine {
     pub fn preview_job(&self, path: &str) -> PreviewJob {
         PreviewJob {
             path: path.to_string(),
-            library: self.library.db().map(std::path::Path::to_path_buf),
             hotcues: self.hotcues.clone(),
             cache: self.preview_cache.clone(),
             grids: self.grid_cache.as_ref().map(|g| g.0.clone()),
@@ -80,15 +78,10 @@ impl PreviewJob {
             None
         };
         let file = self.cache.as_ref().map(|dir| dir.join(format!("{:016x}.json", fnv(&super::library::path_key(&self.path)))));
-        // mixforge's grid, which the sections are found on: a new analysis's makes a new preview.
-        let grid = match self.library.as_deref().map(|db| super::library::analysis_for(db, &self.path, Some(stamp))) {
-            Some(super::library::FromLibrary::Fresh(a)) => {
-                super::dj::grid_of(&a).map_or_else(|| "none".to_string(), |(b, f)| format!("{b:.4} {f:.4}"))
-            }
-            _ => match self.grids.as_deref().and_then(|c| super::grids::kept_for(c, &self.path)).and_then(|a| a.grid) {
-                Some(g) => format!("{:.4} {:.4} own", g.bpm, g.first_downbeat),
-                None => "none".to_string(),
-            },
+        // The grid the sections are found on: a new analysis's makes a new preview.
+        let grid = match self.grids.as_deref().and_then(|c| super::grids::kept_for(c, &self.path)).and_then(|a| a.grid) {
+            Some(g) => format!("{:.4} {:.4} own", g.bpm, g.first_downbeat),
+            None => "none".to_string(),
         };
         let cached = file.as_ref().and_then(|f| self.cached(f, stamp, &grid));
         let (duration_s, peaks, mut sections) = match cached {
@@ -108,12 +101,11 @@ impl PreviewJob {
         Ok(Preview { duration_s, peaks, sections, cover })
     }
 
-    /// Decodes and analyses the file as a deck load does (without mixforge's sidecar: its library
-    /// row or nothing), for its waveform and sections.
+    /// Decodes and analyses the file as a deck load does (with the analysis kept, analysing
+    /// nothing new), for its waveform and sections.
     fn make(&self, cancel: &AtomicBool) -> std::result::Result<(f64, Vec<u8>, Vec<(f32, f32, String)>), String> {
         let grids = self.grids.clone().map(|cache| super::grids::GridPlan { cache, analyse: false, beat_tracker: false, again: false });
-        let plan =
-            super::decks::LoadPlan { given: None, session_cues: None, library: self.library.clone(), hotcues: None, mik: None, stems: None, grids };
+        let plan = super::decks::LoadPlan { given: None, session_cues: None, hotcues: None, mik: None, stems: None, grids };
         let loaded = super::decks::read_track(&self.path, RATE, None, plan, cancel).map_err(|e| e.to_string())?;
         let t = &loaded.track;
         let frames = t.frames().max(1) as f64;

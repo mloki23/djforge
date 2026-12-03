@@ -4,7 +4,7 @@
     python -I tools/screens/stage8.py --plan DEMO_DIR/plan.json --out OUT_DIR [STEM...]
     python -I tools/screens/stage8.py --session SESSION.djforge --view VIEW.json --out OUT_DIR [STEM...]
 
-`--plan` imports a mixforge plan (`dj.import_set`) into a blank session, saves it next to the plan
+`--plan` imports a set plan (`dj.import_set`) into a blank session, saves it next to the plan
 as `Demo Set.djforge` and shoots that; the transition view comes from `view.json` beside the plan
 (demo_set.py writes both). `--session` opens a session in memory only (never saved): give it a
 scratch copy so nothing can touch the original, and a view.json of
@@ -83,7 +83,7 @@ def ui_shot(work, stem, lines, extra=()):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
-    src.add_argument("--plan", type=Path, help="a mixforge plan.json to import (view.json beside it)")
+    src.add_argument("--plan", type=Path, help="a set plan.json to import (view.json beside it)")
     src.add_argument("--session", type=Path, help="a session to open in memory")
     ap.add_argument("--view", type=Path, help="view.json for --session (default: beside the session)")
     ap.add_argument("--out", type=Path, required=True)

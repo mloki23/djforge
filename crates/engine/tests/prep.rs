@@ -33,7 +33,7 @@ fn source_folder(dir: &Path) -> PathBuf {
 }
 
 fn no_analysis(_: &str) -> Result<Value, String> {
-    Err("DJFORGE_PYTHON is not set".into())
+    Err("no analysis here".into())
 }
 
 fn run(source: &Path, out: &Path, analyse: &dyn Fn(&str) -> Result<Value, String>) -> soundcraft_engine::Result<Value> {
@@ -87,7 +87,7 @@ fn a_folder_preps_every_mp3_to_the_target_without_touching_the_originals() {
         let after = t["lufs_after"].as_f64().unwrap();
         assert!((after - expected).abs() <= 0.76, "{t}");
         assert!(t["tp_after"].as_f64().unwrap() <= -1.0 + 0.05, "{t}");
-        assert!(t["doubts"].as_array().unwrap().iter().any(|d| d.as_str().unwrap().starts_with("no mixforge analysis")), "{t}");
+        assert!(t["doubts"].as_array().unwrap().iter().any(|d| d.as_str().unwrap().starts_with("no analysis")), "{t}");
         assert!(report.contains(file), "{report}");
         // The copy decodes to the same length, at the gain reported.
         let (_, x) = decode(&fixture(file), Some("mp3")).unwrap();
@@ -112,7 +112,7 @@ fn out_inside_the_source_folder_is_refused_before_anything_is_written() {
 
 /// A plan.json from the small fixture plan whose tracks are `paths`.
 fn plan_at(dir: &Path, paths: &[PathBuf]) -> PathBuf {
-    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mixforge-plan-small.json")).unwrap();
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/plan-small.json")).unwrap();
     let mut plan: Value = serde_json::from_str(&text).unwrap();
     let list = plan["tracks"].as_array_mut().unwrap();
     list.truncate(paths.len());
@@ -192,7 +192,7 @@ fn soundcraft_size(b: &[u8]) -> usize {
 }
 
 #[test]
-fn mixforge_analysis_fills_missing_key_and_bpm() {
+fn the_analysis_fills_missing_key_and_bpm() {
     let dir = scratch("tags");
     let src = source_folder(&dir);
     let out = dir.join("out");
@@ -214,8 +214,8 @@ fn mixforge_analysis_fills_missing_key_and_bpm() {
     for t in tracks(&r) {
         assert_eq!(t["filled"], json!([]), "{t}");
         let doubts: Vec<&str> = t["doubts"].as_array().unwrap().iter().map(|d| d.as_str().unwrap()).collect();
-        assert!(doubts.contains(&"key: file 4B, mixforge 9A (file kept)"), "{doubts:?}");
-        assert!(doubts.iter().any(|d| d.starts_with("bpm: file 120, mixforge 60.2") && d.contains("half/double")), "{doubts:?}");
+        assert!(doubts.contains(&"key: file 4B, analysis 9A (file kept)"), "{doubts:?}");
+        assert!(doubts.iter().any(|d| d.starts_with("bpm: file 120, analysis 60.2") && d.contains("half/double")), "{doubts:?}");
     }
 }
 
@@ -417,8 +417,8 @@ fn file_keys_in_musical_notation_are_compared_as_camelot() {
     let r = run(&src, &out, &|_: &str| Ok(json!({"camelot": "8A", "bpm": 120.0}))).unwrap();
     let doubts = |f: &str| -> Vec<String> { track(&r, f)["doubts"].as_array().unwrap().iter().map(|d| d.as_str().unwrap().to_string()).collect() };
     assert!(!doubts("a.mp3").iter().any(|d| d.starts_with("key:")), "{:?}", doubts("a.mp3"));
-    assert!(doubts("b.mp3").contains(&"key: file 04B (4B), mixforge 8A (file kept)".to_string()), "{:?}", doubts("b.mp3"));
-    assert!(doubts("c.mp3").contains(&"key: file F#m (11A), mixforge 8A (file kept)".to_string()), "{:?}", doubts("c.mp3"));
+    assert!(doubts("b.mp3").contains(&"key: file 04B (4B), analysis 8A (file kept)".to_string()), "{:?}", doubts("b.mp3"));
+    assert!(doubts("c.mp3").contains(&"key: file F#m (11A), analysis 8A (file kept)".to_string()), "{:?}", doubts("c.mp3"));
     assert!(doubts("c.mp3").iter().any(|d| d.starts_with("bpm: file `fast` is not a number")), "{:?}", doubts("c.mp3"));
 }
 
@@ -481,10 +481,8 @@ fn after_one_analysis_times_out_the_rest_are_skipped() {
     };
     let r = run(&src, &dir.join("out"), &slow).unwrap();
     assert_eq!(calls.get(), 1);
-    let skipped = tracks(&r)
-        .iter()
-        .filter(|t| t["doubts"].as_array().unwrap().iter().any(|d| d == "no mixforge analysis: skipped after an earlier timeout"))
-        .count();
+    let skipped =
+        tracks(&r).iter().filter(|t| t["doubts"].as_array().unwrap().iter().any(|d| d == "no analysis: skipped after an earlier timeout")).count();
     assert_eq!(skipped, 2, "{r}");
 }
 

@@ -1,5 +1,6 @@
 //! Window › Decks through the real UI on the silent clock: the tab opens, the library browser
-//! lists a fixture mixforge library (built here, in a temporary folder; never the real one), a
+//! lists a fixture Music folder analysed by djforge (built here, in a temporary folder; never the
+//! real one), a
 //! double-click and Shift+Right load its tracks, and the deck controls drive the decks: Play,
 //! the CDJ cue held and released, a hot cue pad set then jumped to, a beat loop, Sync and an EQ
 //! knob. Space plays the focused deck and never the arrangement.
@@ -49,29 +50,13 @@ fn wav(dir: &Path, name: &str, secs: f64, bpm: f64) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// mixforge's schema with a fresh row for each track (title, bpm, key).
-fn library(dir: &Path, tracks: &[(&str, &str, f64, &str, f64)]) -> PathBuf {
-    let db = dir.join("library.db");
-    let c = rusqlite::Connection::open(&db).unwrap();
-    c.execute_batch(
-        "CREATE TABLE IF NOT EXISTS tracks (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, version INTEGER, data TEXT);
-         CREATE TABLE IF NOT EXISTS structure (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, data TEXT);",
-    )
-    .unwrap();
-    for (path, title, bpm, camelot, secs) in tracks {
-        let m = std::fs::metadata(path).unwrap();
-        let mtime = m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let data = json!({"path": path, "title": title, "artist": "Test Artist", "bpm": bpm, "first_downbeat": 0.0, "duration": secs,
-            "audio_end": secs, "camelot": camelot, "key": "A minor", "bars": (secs / (240.0 / bpm)) as i64, "constant_tempo": true});
-        c.execute("INSERT OR REPLACE INTO tracks VALUES (?1, ?2, ?3, 9, ?4)", rusqlite::params![path, m.len() as i64, mtime, data.to_string()])
-            .unwrap();
-        // all-in-one's sections: an intro, a drop and an outro.
-        let st = json!({"segments": [{"start": 0.0, "end": 16.0, "label": "intro"}, {"start": 16.0, "end": 32.0, "label": "drop"},
-            {"start": 32.0, "end": secs, "label": "outro"}]});
-        c.execute("INSERT OR REPLACE INTO structure VALUES (?1, ?2, ?3, ?4)", rusqlite::params![path, m.len() as i64, mtime, st.to_string()])
-            .unwrap();
+/// djforge's analysis of each track (its bpm from 0 s, key, and its sections: an intro, a drop
+/// and an outro, as bars), kept in the grid cache `cache`.
+fn analysed(cache: &Path, tracks: &[(&str, f64, &str, f64, [i64; 3])]) {
+    for (path, bpm, camelot, secs, [intro, drop, outro]) in tracks {
+        let sections = [(*intro, "intro"), (*drop, "drop"), (*outro, "outro")];
+        assert!(soundcraft_engine::cmd::grids::keep_made_up(cache, path, *bpm, 0.0, *secs, Some(camelot), None, &sections));
     }
-    db
 }
 
 fn step(h: &mut Harness<'_, SoundApp>) {
@@ -112,11 +97,14 @@ fn until(h: &mut Harness<'_, SoundApp>, what: &str, done: impl Fn(&Value) -> boo
 }
 
 fn harness(dir: &Path, secs: f64) -> Harness<'static, SoundApp> {
-    let a = wav(dir, "alpha.wav", secs, 120.0);
-    let b = wav(dir, "beta.wav", secs, 126.0);
-    let db = library(dir, &[(&a, "Alpha", 120.0, "8A", secs), (&b, "Beta", 126.0, "9A", secs)]);
+    let a = wav(dir, "Alpha.wav", secs, 120.0);
+    let b = wav(dir, "Beta.wav", secs, 126.0);
+    // Sections at 0, 16 and 32 s: Alpha's bars are 2 s, Beta's 1.905 s.
+    let cache = dir.join("grids");
+    analysed(&cache, &[(&a, 120.0, "8A", secs, [0, 8, 16]), (&b, 126.0, "9A", secs, [0, 8, 17])]);
     let mut e = Engine::default();
-    e.set_library(db);
+    e.set_library_folders(Some(dir.to_path_buf()), None);
+    e.set_grid_cache(cache, false);
     let player = soundcraft_playback::Player::silent(e.session_arc());
     let app = SoundApp::new(e, Some(player), Services::default());
     let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_step_dt(1.0 / 60.0).with_max_steps(1_000_000).build_ui_state(
@@ -191,19 +179,19 @@ fn the_decks_tab_loads_from_the_library_and_its_controls_drive_the_decks() {
     wait_row(&mut h, "Alpha");
     wait_row(&mut h, "Beta");
     double_click(&mut h, "Track Alpha");
-    let st = until(&mut h, "Alpha on Deck A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
-    assert_eq!(st["decks"][0]["track"]["grid"], "library", "{st}");
-    // mixforge's sections came with it, on its bars.
+    let st = until(&mut h, "Alpha on Deck A", |s| s["decks"][0]["track"]["title"] == "Alpha" && s["decks"][0]["loading"] == false);
+    assert_eq!(st["decks"][0]["track"]["grid"], "djforge", "{st}");
+    // Its kept sections came with it, on its bars.
     let sections = &st["decks"][0]["track"]["sections"];
     assert_eq!(sections[0]["label"], "intro", "{st}");
     assert_eq!(sections[1]["label"], "drop", "{st}");
     assert!((sections[1]["start"].as_f64().unwrap() - 16.0).abs() < 0.01, "{st}");
-    assert!(h.state().ui.status.contains("Deck A: loaded alpha"), "{}", h.state().ui.status);
+    assert!(h.state().ui.status.contains("Deck A: loaded Alpha"), "{}", h.state().ui.status);
     // Shift+Right loads the selected row on Deck B.
     h.get_by_label("Track Beta").click();
     steps(&mut h, 2);
     h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
-    until(&mut h, "Beta on Deck B", |s| s["decks"][1]["track"]["title"] == "beta" && s["decks"][1]["loading"] == false);
+    until(&mut h, "Beta on Deck B", |s| s["decks"][1]["track"]["title"] == "Beta" && s["decks"][1]["loading"] == false);
 
     // Play, then Space pauses the focused deck; the arrangement never starts.
     click(&mut h, "Deck A Play");
@@ -229,7 +217,7 @@ fn the_decks_tab_loads_from_the_library_and_its_controls_drive_the_decks() {
         s["decks"][0]["previewing"] == false && s["decks"][0]["playing"] == false && (s["decks"][0]["position"].as_f64().unwrap() - cue).abs() < 0.01
     });
 
-    // A hot cue pad: an empty one (H; A–D hold mixforge's mix points) sets it here; once set, a
+    // A hot cue pad: an empty one (H; A–D hold the analysis's mix points) sets it here; once set, a
     // press jumps there.
     assert!(state(&mut h)["decks"][0]["hot_cues"][7].is_null());
     click(&mut h, "Deck A Hot Cue H");
@@ -269,7 +257,7 @@ fn stray_chords_never_stop_the_decks_and_a_held_cue_always_lets_go() {
     let dir = Scratch::new("safety");
     let mut h = harness(&dir.0, 40.0);
     wait_row(&mut h, "Alpha");
-    for (name, deck) in [("alpha.wav", "a"), ("beta.wav", "b")] {
+    for (name, deck) in [("Alpha.wav", "a"), ("Beta.wav", "b")] {
         let path = dir.0.join(name).to_string_lossy().into_owned();
         h.state_mut().run("deck.load", json!({"path": path, "deck": deck})).unwrap();
     }
@@ -281,7 +269,7 @@ fn stray_chords_never_stop_the_decks_and_a_held_cue_always_lets_go() {
     h.key_press(Key::Enter);
     steps(&mut h, 4);
     assert!(h.state().ui.status.contains("Both decks have a track"), "{}", h.state().ui.status);
-    assert_eq!(state(&mut h)["decks"][1]["track"]["title"], "beta");
+    assert_eq!(state(&mut h)["decks"][1]["track"]["title"], "Beta");
 
     // The pitch fader: dragging it up slows the deck down, as on a CDJ.
     let fader = h.get_by_label("Deck A Pitch").rect();
@@ -374,7 +362,7 @@ fn decks_tab_frame_cost_with_two_ten_minute_tracks_playing() {
     let mut h = harness(&dir.0, 600.0);
     wait_row(&mut h, "Alpha");
     for (title, deck) in [("Alpha", 0), ("Beta", 1)] {
-        let path = dir.0.join(if deck == 0 { "alpha.wav" } else { "beta.wav" }).to_string_lossy().into_owned();
+        let path = dir.0.join(if deck == 0 { "Alpha.wav" } else { "Beta.wav" }).to_string_lossy().into_owned();
         h.state_mut().run("deck.load", json!({"path": path, "deck": if deck == 0 { "a" } else { "b" }})).unwrap();
         until(&mut h, title, |s| s["decks"][deck]["track"].is_object() && s["decks"][deck]["loading"] == false);
     }
@@ -714,11 +702,11 @@ fn shift_pre_triggers_on_the_next_phrase_and_phrase_keys_act_on_phrases() {
     let mut h = harness(&dir.0, 40.0);
     wait_row(&mut h, "Alpha");
     double_click(&mut h, "Track Alpha");
-    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "Alpha" && s["decks"][0]["loading"] == false);
     h.get_by_label("Track Beta").click();
     steps(&mut h, 2);
     h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
-    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "beta" && s["decks"][1]["loading"] == false);
+    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "Beta" && s["decks"][1]["loading"] == false);
     click(&mut h, "Deck A Play");
     until(&mut h, "A plays", |s| s["decks"][0]["playing"] == true);
     // B waits for A's next phrase (8 bars of 120 bpm: 16 s), then plays.
@@ -776,8 +764,8 @@ fn sections_are_edited_on_the_deck() {
     let mut h = harness(&dir.0, 40.0);
     wait_row(&mut h, "Alpha");
     double_click(&mut h, "Track Alpha");
-    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
-    // mixforge's fixture sections: intro 0–16 s, drop 16–32 s, outro after (120 bpm: 8 bars each).
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "Alpha" && s["decks"][0]["loading"] == false);
+    // The fixture's sections: intro 0–16 s, drop 16–32 s, outro after (120 bpm: 8 bars each).
     let v = h.state_mut().run("deck.sections", json!({"deck": "a", "action": "rename", "at": 20.0, "label": "buildup"})).unwrap();
     assert_eq!(v["sections"][1]["label"], "buildup", "{v}");
     let v = h.state_mut().run("deck.sections", json!({"deck": "a", "action": "split", "at": 8.0})).unwrap();
@@ -795,7 +783,7 @@ fn sections_are_edited_on_the_deck() {
     assert!(err.contains("label"), "{err}");
 }
 
-/// MAGIC CUES puts the electronic preset's cues on the track's sections (mixforge's computed
+/// MAGIC CUES puts the electronic preset's cues on the track's sections (the computed mix-point
 /// cues give way, a cue of the user's own stays); with Apply on Load each track gets them.
 #[test]
 fn magic_cues_land_on_the_sections_and_on_load() {
@@ -803,7 +791,7 @@ fn magic_cues_land_on_the_sections_and_on_load() {
     let mut h = harness(&dir.0, 40.0);
     wait_row(&mut h, "Alpha");
     double_click(&mut h, "Track Alpha");
-    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "Alpha" && s["decks"][0]["loading"] == false);
     // A cue of the user's own on pad H.
     h.state_mut().run("deck.seek", json!({"deck": "a", "at": 5.0})).unwrap();
     steps(&mut h, 4);
@@ -828,8 +816,8 @@ fn magic_cues_land_on_the_sections_and_on_load() {
     h.get_by_label("Track Beta").click();
     steps(&mut h, 2);
     h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
-    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "beta" && s["decks"][1]["loading"] == false);
-    // (mixforge's computed cues fill two pads; the preset's intro, drop and outro three, on
+    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "Beta" && s["decks"][1]["loading"] == false);
+    // (the computed mix-point cues fill two pads; the preset's intro, drop and outro three, on
     // Beta's own bars at 126 bpm.)
     let st = until(&mut h, "magic on load", |s| s["decks"][1]["hot_cues"][2].as_f64().is_some_and(|x| (x - 32.4).abs() < 0.1));
     assert!(st["decks"][1]["hot_cues"][1].as_f64().is_some_and(|x| (x - 15.24).abs() < 0.1), "{st}");
@@ -843,7 +831,7 @@ fn sections_pads_sequence_and_jump() {
     let mut h = harness(&dir.0, 40.0);
     wait_row(&mut h, "Alpha");
     double_click(&mut h, "Track Alpha");
-    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "Alpha" && s["decks"][0]["loading"] == false);
     click(&mut h, "Deck A pads: SECTIONS");
     // The fixture's sections: intro 0–16 s, drop 16–32 s, outro 32–40 s. Drop, then intro.
     h.get_by_label("Deck A Section Pad 2").click_modifiers(Modifiers::ALT);
@@ -873,7 +861,7 @@ fn a_split_track_plays_its_stems_on_the_deck() {
     let dir = Scratch::new("deckstems");
     let mut h = harness(&dir.0, 40.0);
     let cache = dir.0.join("stem-cache");
-    let alpha = dir.0.join("alpha.wav");
+    let alpha = dir.0.join("Alpha.wav");
     let runner: StemRunner = std::sync::Arc::new(|input: &Path, out: &Path, _: &dyn Fn() -> bool| {
         let (_, src) = soundcraft_audio_io::decode(&std::fs::read(input).unwrap(), Some("wav")).unwrap();
         let folder = out.join("htdemucs").join(input.file_stem().unwrap());
@@ -893,7 +881,7 @@ fn a_split_track_plays_its_stems_on_the_deck() {
     h.state_mut().engine.set_deck_stem_cache(cache);
     wait_row(&mut h, "Alpha");
     double_click(&mut h, "Track Alpha");
-    until(&mut h, "Alpha on A with its stems", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["stems"]["loaded"] == true);
+    until(&mut h, "Alpha on A with its stems", |s| s["decks"][0]["track"]["title"] == "Alpha" && s["decks"][0]["stems"]["loaded"] == true);
     click(&mut h, "Deck A pads: STEMS");
     click(&mut h, "Deck A Stem Pad 2");
     until(&mut h, "drums muted", |s| s["decks"][0]["stems"]["muted"] == json!(["drums"]));
@@ -916,11 +904,11 @@ fn play_starts_on_the_other_decks_bar_early_or_late() {
     let mut h = harness(&dir.0, 40.0);
     wait_row(&mut h, "Alpha");
     double_click(&mut h, "Track Alpha");
-    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "Alpha" && s["decks"][0]["loading"] == false);
     h.get_by_label("Track Alpha").click();
     steps(&mut h, 2);
     h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
-    until(&mut h, "Alpha on B", |s| s["decks"][1]["track"]["title"] == "alpha" && s["decks"][1]["loading"] == false);
+    until(&mut h, "Alpha on B", |s| s["decks"][1]["track"]["title"] == "Alpha" && s["decks"][1]["loading"] == false);
     click(&mut h, "Deck A Play");
     until(&mut h, "A plays", |s| s["decks"][0]["playing"] == true);
     // Bars apart: A's and B's places differ by whole bars.
@@ -953,11 +941,11 @@ fn a_drop_swap_starts_the_incoming_drop_on_the_playing_drop() {
     let mut h = harness(&dir.0, 40.0);
     wait_row(&mut h, "Alpha");
     double_click(&mut h, "Track Alpha");
-    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "alpha" && s["decks"][0]["loading"] == false);
+    until(&mut h, "Alpha on A", |s| s["decks"][0]["track"]["title"] == "Alpha" && s["decks"][0]["loading"] == false);
     h.get_by_label("Track Beta").click();
     steps(&mut h, 2);
     h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
-    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "beta" && s["decks"][1]["loading"] == false);
+    until(&mut h, "Beta on B", |s| s["decks"][1]["track"]["title"] == "Beta" && s["decks"][1]["loading"] == false);
     // A plays, three seconds before its drop (16 s).
     h.state_mut().run("deck.seek", json!({"deck": "a", "at": 13.0})).unwrap();
     click(&mut h, "Deck A Play");

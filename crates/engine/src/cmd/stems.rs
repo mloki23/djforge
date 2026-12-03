@@ -58,7 +58,7 @@ const INDEX: &str = "stems.json";
 /// How the temporary folders of splits under way are named.
 const TMP_PREFIX: &str = ".tmp-";
 /// The WSL python with Demucs when `DJFORGE_DEMUCS_PYTHON` is not set.
-const DEFAULT_PYTHON: &str = "~/mixforge-wsl/venv/bin/python";
+const DEFAULT_PYTHON: &str = "~/djforge-wsl/venv/bin/python";
 /// Shortest time Demucs is given over one file.
 const DEMUCS_MIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// How long `timeout` waits after asking Demucs to stop before killing it.
@@ -555,7 +555,7 @@ fn regex_literal(text: &str) -> String {
 }
 
 /// The python with Demucs: `DJFORGE_DEMUCS_PYTHON` (a WSL path on Windows) or
-/// `~/mixforge-wsl/venv/bin/python`.
+/// `~/djforge-wsl/venv/bin/python`.
 fn demucs_python() -> String {
     std::env::var("DJFORGE_DEMUCS_PYTHON").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| DEFAULT_PYTHON.to_string())
 }

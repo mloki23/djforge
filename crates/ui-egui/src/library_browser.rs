@@ -1,10 +1,10 @@
-//! The Decks tab's library browser: mixforge's library, the folders (the Music folder and those
-//! added) and the tracks that mix with a deck, searched, sorted and paged through `library.list`,
+//! The Decks tab's library browser: the library (every audio file in the folders), the folders
+//! (the Music folder and those added) and the tracks that mix with a deck, searched, sorted and paged through `library.list`,
 //! `library.search` and `library.compatible`. A track loads by dragging it onto a deck, by the
 //! Load buttons, by double-click (the first free deck) or by Shift+Left/Right.
 //!
 //! Queries run only when what is asked changes (the search text once typing pauses for
-//! [`DEBOUNCE_S`]), or when a read of the libraries ends, and off the UI thread
+//! [`DEBOUNCE_S`]), or when the library is put together again, and off the UI thread
 //! ([`soundcraft_engine::Engine::start_library_query`]): a slow disk never stalls the decks. One
 //! runs at a time and the latest asked wins; the last rows stay meanwhile, with "library
 //! loading…".
@@ -26,7 +26,7 @@ const DEBOUNCE_S: f64 = 0.15;
 /// Where the rows come from.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum Source {
-    /// mixforge's library.
+    /// Every track in the folders.
     #[default]
     Library,
     /// A folder (a root or one below it).
@@ -49,8 +49,6 @@ pub struct Row {
     pub energy: Option<f64>,
     pub length_s: Option<f64>,
     pub analysed: bool,
-    pub stale: bool,
-    pub outdated: bool,
     pub missing: bool,
     /// Taken out of djforge's library (its file is still there).
     pub removed: bool,
@@ -74,8 +72,6 @@ impl Row {
             energy: f("energy"),
             length_s: f("length_s"),
             analysed: b("analysed"),
-            stale: b("stale"),
-            outdated: b("outdated"),
             missing: b("missing"),
             removed: b("removed"),
             why: s("why"),
@@ -86,10 +82,6 @@ impl Row {
     fn status(&self) -> Option<(Color32, &'static str)> {
         if self.missing {
             Some((Color32::from_rgb(0xe0, 0x34, 0x2c), "Missing: no file there"))
-        } else if self.outdated {
-            Some((Color32::from_rgb(0x5a, 0x9b, 0xff), "Outdated: analysed by another mixforge version (analysed again on load)"))
-        } else if self.stale {
-            Some((Color32::from_rgb(0xff, 0xa8, 0x2e), "Stale: the file changed since mixforge analysed it"))
         } else if !self.analysed {
             Some((Color32::from_gray(120), "Not analysed (analysed on load)"))
         } else {
@@ -296,7 +288,7 @@ fn take(app: &mut SoundApp, r: soundcraft_engine::Result<Value>) {
             b.long_hidden = v.get("long_hidden").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
             b.unanalysed = v.get("unanalysed").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
             b.removed_hidden = v.get("removed_hidden").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
-            b.error = v.get("library_error").and_then(Value::as_str).map(|e| format!("mixforge's library: {e}"));
+            b.error = v.get("mik_error").and_then(Value::as_str).map(|e| format!("Mixed In Key's library: {e}"));
             // The selection stays on its track, or on the row asked for (a page turned by key).
             let kept = before.and_then(|p| b.rows.iter().position(|r| r.path == p));
             b.selected = kept.or(b.selected.filter(|i| *i < b.rows.len())).or(if b.rows.is_empty() { None } else { Some(0) });
@@ -445,7 +437,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Sources, search and paging.
     ui.horizontal(|ui| {
         ui.add_space(6.0);
-        if tab(ui, "Library", b.source == Source::Library, "Every track: mixforge's and the audio files in your folders") {
+        if tab(ui, "Library", b.source == Source::Library, "Every track: the audio files in your folders") {
             act = Some(Act::Source(Source::Library));
         }
         for r in &b.roots {
@@ -856,11 +848,10 @@ fn draw_row(ui: &Ui, r: Rect, row: &Row, cols: &[(&'static str, Option<&'static 
     p.hline(r.x_range(), r.max.y, Stroke::new(1.0, Color32::from_black_alpha(40)));
 }
 
-/// A key source in a word: MIK, mf (mixforge), tag.
+/// A key source in a word: MIK, djforge, tag.
 pub fn source_short(s: &str) -> &str {
     match s {
         "mik" => "MIK",
-        "mixforge" => "mf",
         other => other,
     }
 }
@@ -1080,7 +1071,7 @@ mod tests {
     #[test]
     fn rows_read_what_the_library_gives_and_name_their_state() {
         let r = Row::of(&json!({"path": "/m/a.mp3", "name": "a.mp3", "title": "", "bpm": 138.0, "key": "8A", "key_source": "mik",
-            "analysed": false, "stale": false, "outdated": false, "missing": false}));
+            "analysed": false, "missing": false}));
         assert_eq!(r.title, "a.mp3");
         assert_eq!(r.bpm, Some(138.0));
         assert!(r.status().is_some_and(|s| s.1.starts_with("Not analysed")));

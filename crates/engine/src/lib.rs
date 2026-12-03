@@ -213,13 +213,10 @@ pub struct Engine {
     /// The stem cache and Demucs runner splits use: none until the app sets them up
     /// ([`Engine::set_stems`]), so nothing (no test, no hostile command) reaches a real cache.
     stems: Option<cmd::stems::StemSetup>,
-    /// What exports a set to Mixxx: none until the app sets it up ([`Engine::set_mixxx_runner`]),
-    /// so no test reaches Mixxx's library.
-    mixxx: Option<cmd::MixxxRunner>,
     /// The ffmpeg `dj.export_set` makes stem files with: `None` for `DJFORGE_FFMPEG` or the PATH's.
     ffmpeg: Option<std::path::PathBuf>,
     /// What analyses a file loaded into a Session view slot: none until the app sets it up
-    /// ([`Engine::set_analyse`]), so no test runs mixforge's sidecar.
+    /// ([`Engine::set_analyse`]), so no test writes the app's analysis cache.
     analyse: Option<cmd::PrepAnalyse>,
     /// What the live decks play, as the host's audio engine last reported it.
     pub deck_status: soundcraft_mix::DecksState,
@@ -239,14 +236,11 @@ pub struct Engine {
     /// has reported it (after which a report without it means the deck lost it).
     deck_loaded: [u64; 2],
     deck_seen: [bool; 2],
-    /// mixforge's library and the browser's folders: none until the app sets them up
-    /// ([`Engine::set_library`]), so no test reads the real library.
+    /// The browser's folders and Mixed In Key's library: none until the app sets them up
+    /// ([`Engine::set_library_folders`]), so no test reads the real library.
     pub(crate) library: cmd::library::LibraryState,
     /// Background jobs (`job.*`): work that takes a while, off the UI thread.
     pub(crate) jobs: cmd::jobs::Jobs,
-    /// What runs mixforge's suggestions, planner and analysis for agents: none until the app
-    /// sets it up ([`Engine::set_agent`]), so no test runs mixforge.
-    pub(crate) agent: Option<cmd::AgentRunner>,
     /// Where the hot cues the user sets are kept per track: none until the app sets it up
     /// ([`Engine::set_hotcue_store`]), so no test writes the app's.
     hotcues: Option<std::path::PathBuf>,
@@ -308,7 +302,6 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             stems: None,
-            mixxx: None,
             ffmpeg: None,
             analyse: None,
             deck_status: Default::default(),
@@ -321,7 +314,6 @@ impl Engine {
             deck_seen: [false; 2],
             library: Default::default(),
             jobs: Default::default(),
-            agent: None,
             hotcues: None,
             deck_files: [None, None],
             hotcue_edits: Vec::new(),
@@ -456,28 +448,10 @@ impl Engine {
         self.stems = Some(cmd::stems::StemSetup { cache, runner });
     }
 
-    /// `dj.export_set` writes the set into Mixxx's library through `runner`. Only the app's entry
-    /// points call this, with [`cmd::mixforge_mixxx_runner`]; tests give a fake.
-    pub fn set_mixxx_runner(&mut self, runner: cmd::MixxxRunner) {
-        self.mixxx = Some(runner);
-    }
-
-    /// `library.*` lists, and `deck.load` grids files from, mixforge's library at `db` (only ever
-    /// read). Only the app's entry points call this, with [`cmd::mixforge_library_db`]; tests give
-    /// a library they built in a temporary folder.
-    pub fn set_library(&mut self, db: std::path::PathBuf) {
-        self.library.set_db(db);
-    }
-
     /// The library browser's roots: the Music folder `music`, and the folders added, kept in
     /// `prefs` (read now; `None` keeps them for this run only).
     pub fn set_library_folders(&mut self, music: Option<std::path::PathBuf>, prefs: Option<std::path::PathBuf>) {
         self.library.set_folders(music, prefs);
-    }
-
-    /// mixforge's library database, when set up.
-    pub fn library_db(&self) -> Option<&std::path::Path> {
-        self.library.db()
     }
 
     /// `library.*` and `deck.load` take each track's key and energy from Mixed In Key's library
@@ -487,8 +461,8 @@ impl Engine {
         self.library.set_mik(db);
     }
 
-    /// Takes a finished read of the libraries and starts another when their files changed (and
-    /// then stood still a moment: mixforge may be writing). Reads run off the UI thread; listings
+    /// Takes a finished read of the library and starts another when what it is made of changed
+    /// (and then stood still a moment). Reads run off the UI thread; listings
     /// meanwhile give the last read's rows. Call once a frame.
     pub fn poll_library(&mut self) {
         self.library.refresh(false);
@@ -499,14 +473,8 @@ impl Engine {
         self.library.loading()
     }
 
-    /// `library.suggest`, `dj.plan_set` and `library.analyze` run mixforge through `agent`. Only
-    /// the app's entry points call this, with [`cmd::mixforge_agent`]; tests give a fake.
-    pub fn set_agent(&mut self, agent: cmd::AgentRunner) {
-        self.agent = Some(agent);
-    }
-
     /// `live.slot_from_file` grids files through `analyse`. Only the app's entry points call this,
-    /// with [`cmd::prep_mixforge_analysis`]; tests give a fake.
+    /// with [`cmd::own_analysis`]; tests give a fake.
     pub fn set_analyse(&mut self, analyse: cmd::PrepAnalyse) {
         self.analyse = Some(analyse);
     }
@@ -525,11 +493,6 @@ impl Engine {
     /// The ffmpeg set with [`Engine::set_ffmpeg`], if any.
     pub fn ffmpeg(&self) -> Option<&std::path::Path> {
         self.ffmpeg.as_deref()
-    }
-
-    /// What exports a set to Mixxx for this engine, if set up.
-    pub fn mixxx_runner(&self) -> Option<&cmd::MixxxRunner> {
-        self.mixxx.as_ref()
     }
 
     /// The stem cache and runner set up for this engine, if any.

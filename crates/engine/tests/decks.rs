@@ -1,7 +1,7 @@
 //! The live deck commands: `deck.load` reads files on its own thread and grids them (given,
-//! mixforge, BPM tag), and the transport and mixer commands queue the audio engine's
+//! djforge's analysis, BPM tag), and the transport and mixer commands queue the audio engine's
 //! commands, refusing what can't be done. Files live in a temporary folder removed on drop;
-//! mixforge's analysis is always a fake.
+//! the engine's analysis is always a fake.
 
 use serde_json::{Value, json};
 use soundcraft_audio_io::{AudioBuffer, wav_float_header};
@@ -90,7 +90,7 @@ fn deck_load_runs_off_the_ui_thread_and_falls_back_to_the_bpm_tag() {
     let s = Arc::clone(&seen);
     e.set_analyse(Arc::new(move |_: &str, _: &dyn Fn() -> bool| {
         *s.lock().unwrap() = Some(std::thread::current().id());
-        Err("not analysed by mixforge".to_string())
+        Err("not analysed".to_string())
     }));
     let r = run(&mut e, "deck.load", json!({"path": path}));
     assert_eq!((r["deck"].as_str(), r["loading"].as_bool()), (Some("a"), Some(true)), "returns at once");
@@ -99,11 +99,7 @@ fn deck_load_runs_off_the_ui_thread_and_falls_back_to_the_bpm_tag() {
     assert_ne!(ran_on, std::thread::current().id(), "the load ran on a thread of its own");
     assert_eq!(done.len(), 1);
     let v = &done[0];
-    assert_eq!(
-        (v["grid"].as_str(), v["analysis_error"].as_str(), v["key"].as_str()),
-        (Some("tag"), Some("not analysed by mixforge"), Some("8A")),
-        "{v}"
-    );
+    assert_eq!((v["grid"].as_str(), v["analysis_error"].as_str(), v["key"].as_str()), (Some("tag"), Some("not analysed"), Some("8A")), "{v}");
     assert!((v["bpm"].as_f64().unwrap() - 124.0).abs() < 1e-6);
     let t = e.deck_tracks[0].clone().unwrap();
     assert_eq!(t.grid.as_ref().unwrap().first(), 0.0);
@@ -112,8 +108,7 @@ fn deck_load_runs_off_the_ui_thread_and_falls_back_to_the_bpm_tag() {
     assert!(e.messages.iter().any(|m| m.starts_with("Deck A: loaded")));
 }
 
-/// An analysis as mixforge's library holds it (`analysis.py`, sections from `structure.py`):
-/// 128 bpm from 0.5 s, 40 bars.
+/// A full analysis (with per-bar grid checks and change): 128 bpm from 0.5 s, 40 bars.
 fn analysis() -> Value {
     json!({
         "bpm": 128.0, "first_downbeat": 0.5, "duration": 75.0, "audio_end": 75.5, "camelot": "5A", "key": "C minor",
@@ -125,8 +120,8 @@ fn analysis() -> Value {
 }
 
 #[test]
-fn mixforge_gives_the_grid_key_and_its_mix_points_as_hot_cues() {
-    let dir = Scratch::new("mixforge");
+fn the_analysis_gives_the_grid_key_and_its_mix_points_as_hot_cues() {
+    let dir = Scratch::new("analysis");
     let path = wav(&dir.0, "track.wav", 75.0);
     let mut e = engine();
     e.set_analyse(Arc::new(|_: &str, _: &dyn Fn() -> bool| Ok(analysis())));
@@ -134,7 +129,7 @@ fn mixforge_gives_the_grid_key_and_its_mix_points_as_hot_cues() {
     let v = wait(&mut e).remove(0);
     assert_eq!(
         (v["deck"].as_str(), v["grid"].as_str(), v["key"].as_str(), v["title"].as_str(), v["cues_from"].as_str()),
-        (Some("b"), Some("mixforge"), Some("5A"), Some("track"), Some("mixforge")),
+        (Some("b"), Some("djforge"), Some("5A"), Some("track"), Some("analysis")),
         "{v}"
     );
     assert_eq!(v["priming_ms"], 0.0, "not an MP3");
@@ -253,7 +248,7 @@ fn a_rate_change_while_loading_refuses_and_a_lost_track_is_forgotten() {
 }
 
 #[test]
-fn an_mp3s_mixforge_grid_and_cues_move_by_its_priming() {
+fn an_mp3s_analysed_grid_and_cues_move_by_its_priming() {
     let ok = std::process::Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success());
     if !ok {
         println!("note: ffmpeg is not on the PATH; this test checks nothing");
@@ -731,7 +726,7 @@ fn kick_track(dir: &Path, name: &str, bpm: f64, start: f64, bars: usize) -> Path
 }
 
 #[test]
-fn a_track_mixforge_has_no_grid_of_gets_djforges_own_kept_for_the_next_load() {
+fn a_track_gets_djforges_own_grid_kept_for_the_next_load() {
     let dir = Scratch::new("own-grid");
     let path = kick_track(&dir.0, "kicks.wav", 132.0, 0.75, 40);
     let mut e = engine();
@@ -742,7 +737,7 @@ fn a_track_mixforge_has_no_grid_of_gets_djforges_own_kept_for_the_next_load() {
     e.set_grid_cache(cache.clone(), false);
     run(&mut e, "deck.load", json!({"path": path, "deck": "b"}));
     let v = &wait(&mut e)[0];
-    assert_eq!((v["grid"].as_str(), v["analysis_error"].as_str()), (Some("djforge"), None), "mixforge isn't set up: nothing to say {v}");
+    assert_eq!((v["grid"].as_str(), v["analysis_error"].as_str()), (Some("djforge"), None), "nothing to say {v}");
     assert!((v["bpm"].as_f64().unwrap() - 132.0).abs() < 0.02, "{v}");
     let t = e.deck_tracks[1].clone().unwrap();
     let g = t.grid.as_ref().unwrap();
@@ -751,19 +746,19 @@ fn a_track_mixforge_has_no_grid_of_gets_djforges_own_kept_for_the_next_load() {
     assert!((off - off.round()).abs() * beat < 0.01 * f64::from(RATE), "on the kicks: {} beats from the first", off);
     assert_eq!(v["energy_source"], "djforge", "djforge's energy level: {v}");
     assert!((1.0..=10.0).contains(&v["energy"].as_f64().unwrap()));
-    // The library lists it with djforge's tempo and energy: analysed, though not by mixforge.
+    // The library lists it with djforge's tempo and energy: analysed.
     let l = run(&mut e, "library.list", json!({"source": "folder", "folder": dir.0.to_string_lossy()}));
     let r = &l["rows"][0];
-    assert_eq!((r["analysed"].as_bool(), r["stale"].as_bool(), r["outdated"].as_bool()), (Some(true), Some(false), Some(false)), "{r}");
+    assert_eq!(r["analysed"].as_bool(), Some(true), "{r}");
     assert!((r["bpm"].as_f64().unwrap() - 132.0).abs() < 0.02, "{r}");
     assert_eq!(r["energy_source"], "djforge");
     // Kept: the next load takes it (an analysis that fails would show otherwise).
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
     run(&mut e, "deck.load", json!({"path": path, "deck": "a"}));
     assert_eq!(wait(&mut e)[0]["grid"], "djforge");
-    // mixforge failing on it is said, though djforge's grid is used.
-    e.set_analyse(Arc::new(|_: &str, _: &dyn Fn() -> bool| Err("mixforge fell over".to_string())));
+    // With the grid cache the engine's analysis isn't asked: the kept grid is used.
+    e.set_analyse(Arc::new(|_: &str, _: &dyn Fn() -> bool| Err("asked".to_string())));
     run(&mut e, "deck.load", json!({"path": path, "deck": "a"}));
     let v = &wait(&mut e)[0];
-    assert_eq!((v["grid"].as_str(), v["analysis_error"].as_str()), (Some("djforge"), Some("mixforge fell over")));
+    assert_eq!((v["grid"].as_str(), v["analysis_error"].as_str()), (Some("djforge"), None));
 }

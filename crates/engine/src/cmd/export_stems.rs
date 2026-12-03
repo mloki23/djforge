@@ -174,8 +174,8 @@ fn build(j: &Job) -> Result<Option<String>, String> {
     let bytes = crate::io::read_file(j.mix).map_err(|e| e.to_string())?;
     let ext = j.mix.extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase);
     let (_, mix) = soundcraft_audio_io::decode(&bytes, ext.as_deref()).map_err(|e| format!("{}: {e}", j.mix.display()))?;
-    // The decode is gapless, but the set's grid and cues are on mixforge's timeline, which keeps
-    // an MP3's priming: every track starts with that much silence so they fit the stem file.
+    // The decode is gapless, but the set's grid and cues count an MP3's
+    // priming: every track starts with that much silence so they fit the stem file.
     let priming = if ext.as_deref() == Some("mp3") {
         soundcraft_audio_io::mp3gain::gapless_priming(&bytes).filter(|(_, at)| *at == mix.sample_rate).map_or(0, |(n, _)| n as usize)
     } else {

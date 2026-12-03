@@ -28,7 +28,7 @@ const CHUNK: usize = 1500;
 /// Frames at each end of a chunk the network wasn't trained to answer for.
 const BORDER: usize = 6;
 /// Spans heard across a track, at most. Four kept the grids as good as the network on more
-/// (two lost 5 of 161 tracks' beats and 10 bars' starts against mixforge's).
+/// (two lost 5 of 161 tracks' beats and 10 bars' starts against a reference grid).
 const SPANS: usize = 4;
 /// beat_this's beats sit this far before the kicks' attacks (s; measured on a DJ's library).
 const LEAD_S: f64 = -0.035;

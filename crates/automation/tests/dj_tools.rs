@@ -1,13 +1,13 @@
-//! The DJ tools through MCP, as an agent uses them: search the library (a fixture mixforge
-//! library in a temporary folder, never the real one), suggest and plan with a fake mixforge,
-//! health, jobs that outlast the wait, and the tool list naming them all.
+//! The DJ tools through MCP, as an agent uses them: search the library (a fixture Music folder
+//! and analysis cache in a temporary folder, never the real ones), suggest and plan on djforge's
+//! analysis, health, jobs that outlast the wait, and the tool list naming them all.
 #![allow(clippy::unwrap_used)]
 
 use serde_json::{Value, json};
 use soundcraft_automation::{Headless, mcp::Server};
 use soundcraft_engine::Engine;
+use soundcraft_engine::cmd::grids::keep_made_up;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 struct Scratch(PathBuf);
 
@@ -44,53 +44,54 @@ fn tool(s: &mut Server<Headless>, name: &str, args: Value) -> Value {
     v
 }
 
-/// mixforge's schema with a row per (title, bpm, camelot); the files are stand-ins (listing never decodes).
-fn library(dir: &Path, tracks: &[(&str, f64, &str)]) -> (PathBuf, Vec<String>) {
-    let db = dir.join("library.db");
-    let c = rusqlite::Connection::open(&db).unwrap();
-    c.execute_batch(
-        "CREATE TABLE tracks (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, version INTEGER, data TEXT);
-         CREATE TABLE structure (path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, data TEXT);",
-    )
-    .unwrap();
+/// A Music folder in `dir` with a file per (title, bpm, camelot), each analysed in the cache
+/// `dir/grids` (made up: the files are stand-ins, never decoded): (Music, cache, paths).
+fn library(dir: &Path, tracks: &[(&str, f64, &str)]) -> (PathBuf, PathBuf, Vec<String>) {
+    let (music, cache) = (dir.join("Music"), dir.join("grids"));
+    std::fs::create_dir_all(&music).unwrap();
     let mut paths = Vec::new();
-    for (i, (title, bpm, key)) in tracks.iter().enumerate() {
-        let path = dir.join(format!("t{i}.wav"));
+    for (title, bpm, key) in tracks {
+        let path = music.join(format!("{title}.wav"));
         std::fs::write(&path, b"stand-in").unwrap();
-        let m = std::fs::metadata(&path).unwrap();
-        let mtime = m.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let path = path.to_string_lossy().into_owned();
-        let data = json!({"path": path, "title": title, "artist": "Fixture", "bpm": bpm, "first_downbeat": 0.0, "duration": 300.0,
-            "audio_end": 300.0, "camelot": key, "key": "A minor", "bars": 160, "constant_tempo": true, "energy": 6.0});
-        c.execute("INSERT INTO tracks VALUES (?1, ?2, ?3, 9, ?4)", rusqlite::params![path, m.len() as i64, mtime, data.to_string()]).unwrap();
+        assert!(keep_made_up(&cache, &path, *bpm, 0.0, 300.0, Some(key), Some(6), &[(0, "intro"), (32, "drop"), (128, "outro")]));
         paths.push(path);
     }
-    (db, paths)
+    (music, cache, paths)
+}
+
+/// A 16-bit mono WAV of `secs` seconds of a click every half second: long enough that its
+/// analysis outlasts a short wait.
+fn clicks(path: &Path, secs: u32) {
+    let rate = 44_100u32;
+    let n = rate * secs;
+    let mut b = Vec::with_capacity(44 + 2 * n as usize);
+    b.extend(b"RIFF");
+    b.extend((36 + 2 * n).to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(1u16.to_le_bytes());
+    b.extend(rate.to_le_bytes());
+    b.extend((2 * rate).to_le_bytes());
+    b.extend(2u16.to_le_bytes());
+    b.extend(16u16.to_le_bytes());
+    b.extend(b"data");
+    b.extend((2 * n).to_le_bytes());
+    for i in 0..n {
+        let x: i16 = if i % (rate / 2) < 200 { 12_000 } else { 0 };
+        b.extend(x.to_le_bytes());
+    }
+    std::fs::write(path, b).unwrap();
 }
 
 #[test]
 fn an_agent_searches_suggests_plans_and_checks_the_library_through_mcp() {
     let dir = Scratch::new("flow");
-    let (db, paths) = library(&dir.0, &[("Rise", 138.0, "8A"), ("Glow", 140.0, "9A"), ("Fall", 128.0, "3B")]);
+    let (music, cache, paths) = library(&dir.0, &[("Rise", 138.0, "8A"), ("Glow", 140.0, "9A"), ("Fall", 128.0, "3B")]);
     let mut e = Engine::default();
-    e.set_library(db);
-    // mixforge, faked: suggestions name the next track; a plan writes its file; analysis is slow.
-    let next = paths[1].clone();
-    e.set_agent(Arc::new(move |op: &str, args: &Value, progress: &dyn Fn(Value), stop: &dyn Fn() -> bool| match op {
-        "suggest" => Ok(json!([{"path": next, "title": "Glow", "relation": "+1 up", "score": 1.2}])),
-        "plan" => {
-            let out = args["out"].as_str().unwrap();
-            std::fs::write(out, b"{}").unwrap();
-            Ok(json!({"plan": out, "tracks": args["sources"], "warnings": []}))
-        }
-        _ => {
-            while !stop() {
-                progress(json!({"stage": "analysing", "done": 0, "total": 1}));
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            Err("cancelled".into())
-        }
-    }));
+    e.set_library_folders(Some(music), None);
+    e.set_grid_cache(cache, false);
     let mut s = Server::new(Headless::new(e));
     let tools: Vec<String> =
         rpc(&mut s, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
@@ -117,26 +118,26 @@ fn an_agent_searches_suggests_plans_and_checks_the_library_through_mcp() {
     let titles: Vec<&str> = v["rows"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect();
     assert_eq!(titles, ["Glow", "Rise"]);
     // Suggest and plan: jobs, waited for.
-    // djforge's own suggestions: Glow (9A, +1 up) follows Rise; Fall (3B) is a curveball.
+    // Glow (9A, +1 up) follows Rise; Fall (3B) is a curveball.
     let v = tool(&mut s, "suggest_tracks", json!({"from": paths[0], "direction": "up"}));
     assert_eq!((v[0]["title"].as_str(), v[0]["relation"].as_str()), (Some("Glow"), Some("+1 up")), "{v}");
     assert_eq!(v[1]["title"], "Fall", "{v}");
-    let v = tool(&mut s, "suggest_tracks", json!({"from": paths[0], "with": "mixforge"}));
-    assert_eq!(v[0]["score"], 1.2);
     let out = dir.0.join("set.plan.json").to_string_lossy().into_owned();
-    let v = tool(&mut s, "plan_set", json!({"tracks": [paths[0], paths[1]], "out": out, "order": "harmonic", "with": "mixforge"}));
-    assert_eq!(v["plan"], json!(out));
+    let v = tool(&mut s, "plan_set", json!({"tracks": [paths[0], paths[1]], "out": out, "order": "harmonic"}));
+    assert_eq!((v["plan"].as_str(), v["tracks"].as_array().map(Vec::len)), (Some(out.as_str()), Some(2)), "{v}");
     assert!(Path::new(&out).exists());
     // Health: read only, waited for.
-    let v = tool(&mut s, "library_health", json!({"folders": false}));
+    let v = tool(&mut s, "library_health", json!({}));
     assert_eq!(v["counts"]["tracks"], 3);
     // A job that outlasts the wait comes back running; job_status waits again; cancel_job stops it.
-    let v = tool(&mut s, "analyze_tracks", json!({"paths": [paths[2]], "with": "mixforge", "wait_seconds": 0.2}));
+    let long = dir.0.join("long.wav");
+    clicks(&long, 240);
+    let v = tool(&mut s, "analyze_tracks", json!({"paths": [long], "wait_seconds": 0.2}));
     let job = v["job"].as_u64().unwrap_or_else(|| panic!("{v}"));
     assert_eq!(v["state"], "running");
-    assert_eq!(tool(&mut s, "job_status", json!({"job": job, "wait_seconds": 0.1}))["progress"]["stage"], "analysing");
+    assert_eq!(tool(&mut s, "job_status", json!({"job": job, "wait_seconds": 0.1}))["state"], "running");
     tool(&mut s, "cancel_job", json!({"job": job}));
-    let (err, v) = call(&mut s, "job_status", json!({"job": job, "wait_seconds": 5}));
+    let (err, v) = call(&mut s, "job_status", json!({"job": job, "wait_seconds": 30}));
     assert!(err && v.as_str().unwrap().contains("cancelled"), "{v}");
     // Crates: one built around Rise (Glow mixes with it; Fall, 128 bpm 3B, doesn't), one the agent
     // picked, then Rise's listed through library_search.

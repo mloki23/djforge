@@ -19,7 +19,7 @@ pub struct ExportResult {
 }
 
 /// Starts the export `dj.export_set` runs for `params` (without `out`, into a folder in
-/// `app.prep_root`, analysed by `app.prep_analyse`; Mixxx through the engine's Mixxx runner),
+/// `app.prep_root`, analysed by `app.prep_analyse`),
 /// from the Export Set dialog or `app.run` (agents, scripts): its quick checks are made here, the
 /// export runs on another thread and [`step`] collects the result. Returns `{root, started:
 /// true}`; a refusal also goes to the status line.
@@ -112,7 +112,7 @@ pub(crate) fn status(v: &Value, total: usize) -> String {
         return if v["prep"]["cancelled"].as_bool().unwrap_or(false) || !cancelled {
             format!("Export cancelled after {done} of {total} track(s); nothing more was written to {root}")
         } else {
-            format!("Export cancelled after prep ({done} of {total} track(s) prepped into {root}); no XML, Mixxx or stem files were written")
+            format!("Export cancelled after prep ({done} of {total} track(s) prepped into {root}); no XML or stem files were written")
         };
     };
     let mut parts = Vec::new();
@@ -122,17 +122,6 @@ pub(crate) fn status(v: &Value, total: usize) -> String {
         Value::String(_) => parts.push("Rekordbox XML written".to_string()),
         Value::Null => {}
         other => parts.push(format!("Rekordbox: failed — {}", other["error"].as_str().unwrap_or("unknown error"))),
-    }
-    let mixxx = &v["mixxx"];
-    match mixxx["skipped"].as_str() {
-        Some("not requested") => {}
-        Some(why) => parts.push(format!("Mixxx: skipped — {why}")),
-        None if mixxx.is_object() => {
-            let playlist = mixxx["playlist"].as_str().map_or_else(String::new, |p| format!(" in playlist \"{p}\""));
-            parts.push(format!("Mixxx: {} track(s){playlist}", mixxx["tracks"].as_u64().unwrap_or(0)));
-            parts.extend(counted(&files_where(tracks, |t| t["in_mixxx"] == false), "left out of Mixxx"));
-        }
-        None => {}
     }
     match &v["stems"] {
         Value::Array(files) if !files.is_empty() => {
@@ -168,19 +157,17 @@ pub(crate) fn status(v: &Value, total: usize) -> String {
 }
 
 /// Shows how far the running export got, with Cancel (or Esc), which stops it at the next point
-/// it can; while mixforge writes Mixxx's library it can't be stopped, and the window says so.
+/// it can.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(job) = &app.export else { return };
     let p = job.progress();
     let stopping = job.cancelling();
-    let in_mixxx = p.stage == "mixxx";
     // Esc is taken here, so it doesn't also reach what's behind the window.
-    let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) && !in_mixxx;
+    let mut cancel = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     egui::Modal::new(egui::Id::new("export_progress")).show(ctx, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
         ui.set_width(400.0);
         let title = match (p.stage, &p.current, stopping) {
-            ("mixxx", _, _) => "Writing the set into Mixxx — can't stop now".to_string(),
             ("prep", Some(file), true) => format!("Stopping after {file}"),
             (_, _, true) => "Stopping".to_string(),
             ("prep", Some(file), false) => format!("Prepping {} of {}: {file}", p.done + 1, p.total),
@@ -198,7 +185,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 // No count to show: the stage takes as long as it takes.
                 ui.spinner();
             }
-            cancel |= ui.add_enabled(!stopping && !in_mixxx, egui::Button::new("Cancel")).clicked();
+            cancel |= ui.add_enabled(!stopping, egui::Button::new("Cancel")).clicked();
             ui.label(egui::RichText::new(job.out().display().to_string()).color(Tokens::current().text_dim));
         });
     });
@@ -290,7 +277,6 @@ mod tests {
             "root": "C:/x/set",
             "rekordbox": "C:/x/set/set.rekordbox.xml",
             "report": "C:/x/set/set.export.txt",
-            "mixxx": {"skipped": "Mixxx is running — close it and export again"},
             "stems": [
                 {"file": "a.mp3", "stem_file": "C:/x/set/a.stem.mp4"},
                 {"file": "b.mp3", "skipped": "its stems are not loaded; split the clip again"},
@@ -303,22 +289,21 @@ mod tests {
         });
         assert_eq!(
             status(&v, 2),
-            "Exported 2 track(s) to C:/x/set: 1 refused by prep (b.mp3); Rekordbox XML written; Mixxx: skipped — Mixxx is running — close it and export again; 1 stem file(s), 1 skipped (b.mp3: its stems are not loaded; split the clip again); 1 doubt; see set.export.txt"
+            "Exported 2 track(s) to C:/x/set: 1 refused by prep (b.mp3); Rekordbox XML written; 1 stem file(s), 1 skipped (b.mp3: its stems are not loaded; split the clip again); 1 doubt; see set.export.txt"
         );
-        let five: Vec<Value> =
-            ["a", "b", "c", "d", "e"].iter().map(|f| json!({"file": format!("{f}.mp3"), "found": false, "in_mixxx": false})).collect();
+        let five: Vec<Value> = ["a", "b", "c", "d", "e"].iter().map(|f| json!({"file": format!("{f}.mp3"), "found": false})).collect();
         let v = json!({
-            "root": "/x", "rekordbox": {"error": "denied"}, "mixxx": {"playlist": "p", "tracks": 3},
+            "root": "/x", "rekordbox": {"error": "denied"},
             "stems": {"skipped": "ffmpeg not found"}, "report": {"error": "disk full"}, "cancelled": false,
             "tracks": five,
         });
         assert_eq!(
             status(&v, 5),
-            "Exported 5 track(s) to /x: 5 not found (a.mp3, b.mp3, c.mp3, …); Rekordbox: failed — denied; Mixxx: 3 track(s) in playlist \"p\"; 5 left out of Mixxx (a.mp3, b.mp3, c.mp3, …); stem files: skipped — ffmpeg not found; report not written: disk full"
+            "Exported 5 track(s) to /x: 5 not found (a.mp3, b.mp3, c.mp3, …); Rekordbox: failed — denied; stem files: skipped — ffmpeg not found; report not written: disk full"
         );
         let v = json!({"root": "/x", "cancelled": true, "prep": {"cancelled": true, "tracks": [{"status": "ok"}, {"status": "cancelled"}]}});
         assert_eq!(status(&v, 3), "Export cancelled after 1 of 3 track(s); nothing more was written to /x");
         let v = json!({"root": "/x", "cancelled": true, "prep": {"cancelled": false, "tracks": [{"status": "ok"}, {"status": "ok"}]}});
-        assert_eq!(status(&v, 2), "Export cancelled after prep (2 of 2 track(s) prepped into /x); no XML, Mixxx or stem files were written");
+        assert_eq!(status(&v, 2), "Export cancelled after prep (2 of 2 track(s) prepped into /x); no XML or stem files were written");
     }
 }

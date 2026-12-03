@@ -28,7 +28,7 @@ pub enum Dialog {
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
     SaveChanges { then: (String, Value) },
     ClearStemCache { message: String, refused: bool }, // DJ › Clear Stem Cache: what it holds, or why not now
-    ExportSet { rekordbox: bool, mixxx: bool, stems: bool, split: bool, refused: Option<String> }, // DJ › Export Set: targets; stems need a split track; why not
+    ExportSet { rekordbox: bool, stems: bool, split: bool, refused: Option<String> }, // DJ › Export Set: targets; stems need a split track; why not
 }
 
 #[derive(Default)]
@@ -151,7 +151,6 @@ impl Dialogs {
             },
             "dj.export_set" => Dialog::ExportSet {
                 rekordbox: true,
-                mixxx: true,
                 stems: false,
                 split: soundcraft_engine::cmd::export_set_is_split(e.session()),
                 refused: soundcraft_engine::cmd::export_set_refusal(e.session()),
@@ -670,17 +669,13 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     action = Some(("dj.clear_stem_cache".into(), json!({})));
                 }
             }
-            Dialog::ExportSet { rekordbox, mixxx, stems, split, refused } => {
+            Dialog::ExportSet { rekordbox, stems, split, refused } => {
                 ui.set_max_width(380.0);
                 if let Some(why) = refused {
                     ui.label(egui::RichText::new(format!("This session can't be exported: {why}.")).color(ui.visuals().warn_fg_color));
                 }
                 ui.label("Export the set as prepped copies to:");
                 crate::widgets::checkbox(ui, rekordbox, "Rekordbox");
-                ui.horizontal(|ui| {
-                    crate::widgets::checkbox(ui, mixxx, "Mixxx");
-                    ui.label(egui::RichText::new("Mixxx must be closed").color(Tokens::current().text_dim));
-                });
                 const STEMS: &str = "Include stem files (.stem.mp4)";
                 if *split {
                     crate::widgets::checkbox(ui, stems, STEMS);
@@ -688,7 +683,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     *stems = false;
                     ui.add_enabled(false, egui::Checkbox::new(&mut false, STEMS)).on_disabled_hover_text("No track of the set is split");
                 }
-                let any = (*rekordbox || *mixxx) && refused.is_none();
+                let any = *rekordbox && refused.is_none();
                 let mut export = enter && any;
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -697,12 +692,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     }
                     let t = Tokens::current();
                     let ok = egui::Button::new(egui::RichText::new("Export").strong().color(t.accent_text)).fill(t.accent);
-                    let why = if refused.is_some() { "The session can't be exported" } else { "Tick Rekordbox or Mixxx" };
+                    let why = if refused.is_some() { "The session can't be exported" } else { "Tick Rekordbox" };
                     export |= ui.add_enabled(any, ok).on_disabled_hover_text(why).clicked();
                 });
                 if export {
-                    let targets: Vec<&str> =
-                        [(*rekordbox, "rekordbox"), (*mixxx, "mixxx")].into_iter().filter(|(on, _)| *on).map(|(_, t)| t).collect();
+                    let targets: Vec<&str> = [(*rekordbox, "rekordbox")].into_iter().filter(|(on, _)| *on).map(|(_, t)| t).collect();
                     action = Some(("dj.export_set".into(), json!({"targets": targets, "stems": *stems})));
                 }
             }

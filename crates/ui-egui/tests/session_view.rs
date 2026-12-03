@@ -3,7 +3,7 @@
 //! on the silent clock), stops, launches scenes, edits and clears slots, and its keys apply only
 //! while it has focus.
 //!
-//! Files live in a temporary folder removed on drop; no analysis is set up (never mixforge).
+//! Files live in a temporary folder removed on drop; no analysis is set up.
 #![allow(clippy::unwrap_used)]
 
 use egui::{DroppedFile, Event, Key, Modifiers, vec2};

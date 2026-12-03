@@ -40,7 +40,7 @@ pub struct Source {
     /// `origin`'s modification time then, in milliseconds since 1970 (0 = unknown).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub origin_modified_ms: u64,
-    /// The track's key as a Camelot code (`8A`), from the set plan, mixforge's analysis or the
+    /// The track's key as a Camelot code (`8A`), from the set plan, djforge's analysis or the
     /// file's `TKEY` tag (`None`: not known, or from a session older than this).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,

@@ -31,7 +31,6 @@ image = { workspace = true, features = ["jpeg"] }
 [dev-dependencies]
 soundcraft-midi-io = { workspace = true, features = ["testing"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
-rusqlite.workspace = true
 
 [lints]
 workspace = true

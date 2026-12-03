@@ -1,5 +1,5 @@
 {
-  "format": "mixforge-plan/2",
+  "format": "djforge-plan/2",
   "master_bpm": 140.0,
   "tempo_mode": "ramp",
   "bar_seconds": 1.714286,

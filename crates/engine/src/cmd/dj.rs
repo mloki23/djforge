@@ -26,18 +26,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Track Beat-Locked",
             [],
             None,
-            "{path, beats?: [seconds, first a downbeat] | bpm + first_beat (seconds of a downbeat) (default: mixforge's analysis of the file, needs DJFORGE_PYTHON and DJFORGE_MIXFORGE), at_bar?: 1 (the clip starts on this bar; the first downbeat lands on the first bar line at or after the file start), from_beat?: track beat playing at the clip start, track?} — imports an audio file whose beat grid follows the session tempo map in realtime, pitch preserved",
+            "{path, beats?: [seconds, first a downbeat] | bpm + first_beat (seconds of a downbeat) (default: djforge's analysis of the file), at_bar?: 1 (the clip starts on this bar; the first downbeat lands on the first bar line at or after the file start), from_beat?: track beat playing at the clip start, track?} — imports an audio file whose beat grid follows the session tempo map in realtime, pitch preserved",
             always,
             load_warped
         ),
-        // Not journaled (it runs mixforge, which a replay shouldn't), but an undo step of its own
+        // Not journaled (it analyses a file, which a replay shouldn't), but an undo step of its own
         // when it gives a source a new key.
         CommandSpec {
             id: "dj.analyze",
-            label: "Analyse Track (mixforge)",
+            label: "Analyse Track",
             menu: &[],
             shortcut: None,
-            params: "{path} — BPM, first downbeat, key and loudness from mixforge's analysis (needs DJFORGE_PYTHON: mixforge's python.exe, and DJFORGE_MIXFORGE: the mixforge folder); the key is remembered on the session's sources of that file, as an undo step when it changes one",
+            params: "{path} — BPM, first downbeat, key and loudness from djforge's analysis (kept in its analysis cache); the key is remembered on the session's sources of that file, as an undo step when it changes one",
             enabled: always,
             run: analyze,
             journal: false,
@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Set",
             [],
             None,
-            "{plan: path of mixforge's plan.json, report?: path of a text report to write} — into a session without beat-locked clips: Deck A/B (alternating) with every track beat-locked, its first downbeat on the bar its transition enters on (the bar line nearest the previous track's out_start); the plan's tempo (a ramp over each transition's bars, or a step on its hit bar); clip gains; a Maximizer on the master fader; each transition with Marty's recipe (dj.transition; shortened when the clips are too short); each incoming track nudged by the plan's nudge_ms, else by a reliable dj.suggest_nudge. One undo step. Returns {tracks, track_list, sample_rate, decks, master, transitions: [{index, transition, out_title, in_title, out_camelot, in_camelot, style, mixforge_bars, entry_bar, entry_time, hit_bar, nudge_beats, nudge_ms, nudge_source, reliable, ambiguity, alt_ms, doubts}], warnings, ignored_fx}",
+            "{plan: path of a set plan (plan.json, as dj.plan_set writes it), report?: path of a text report to write} — into a session without beat-locked clips: Deck A/B (alternating) with every track beat-locked, its first downbeat on the bar its transition enters on (the bar line nearest the previous track's out_start); the plan's tempo (a ramp over each transition's bars, or a step on its hit bar); clip gains; a Maximizer on the master fader; each transition with Marty's recipe (dj.transition; shortened when the clips are too short); each incoming track nudged by the plan's nudge_ms, else by a reliable dj.suggest_nudge. One undo step. Returns {tracks, track_list, sample_rate, decks, master, transitions: [{index, transition, out_title, in_title, out_camelot, in_camelot, style, plan_bars, entry_bar, entry_time, hit_bar, nudge_beats, nudge_ms, nudge_source, reliable, ambiguity, alt_ms, doubts}], warnings, ignored_fx}",
             always,
             import::import_set
         ),
@@ -221,18 +221,15 @@ fn load_warped(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Err(bad(CMD, BAD_BEATS));
     }
-    // mixforge runs before the import too, so a failed analysis leaves no clip behind.
+    // The analysis runs before the import too, so a failed one leaves no clip behind.
     let mut analysis = None;
     let source = match (given, bpm) {
         (Some(b), _) => Beats::List(b),
         (None, Some(bpm)) => Beats::Constant { bpm, first: first_beat },
         (None, None) => {
             // Through the engine's analysis when the app set one up (a fake in tests).
-            let a = match e.analyse().cloned() {
-                Some(analyse) => analyse(&path, &|| false).map_err(|msg| bad(CMD, msg))?,
-                None => analyze_file(CMD, &path)?,
-            };
-            let (bpm, first) = grid_of(&a).ok_or_else(|| bad(CMD, "mixforge's analysis has no usable bpm/first_downbeat"))?;
+            let a = super::prep::engine_analysis(e)(&path, &|| false).map_err(|msg| bad(CMD, msg))?;
+            let (bpm, first) = grid_of(&a).ok_or_else(|| bad(CMD, "the analysis has no usable bpm/first_downbeat"))?;
             analysis = Some(a);
             Beats::Constant { bpm, first }
         }
@@ -332,23 +329,21 @@ pub(super) fn place_warped(
     Ok(Placed { track: r.get("track").cloned().unwrap_or(Value::Null), clip, start: at, length, beats: track_beats, anchor, downbeat_bar })
 }
 
-/// `dj.analyze {path}`: mixforge's analysis of the file, whose key (Camelot, else its key name)
+/// `dj.analyze {path}`: djforge's analysis of the file, whose key (Camelot, else its key name)
 /// is remembered on every source imported from it.
 fn analyze(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "dj.analyze";
     let path = str_param(p, "path").ok_or_else(|| bad(CMD, "`path` required"))?;
     // Through the engine's analysis when the app set one up (a fake in tests).
-    let a = match e.analyse().cloned() {
-        Some(analyse) => analyse(path, &|| false).map_err(|msg| bad(CMD, msg))?,
-        None => analyze_file(CMD, path)?,
-    };
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let a = super::prep::engine_analysis(e)(path, &|| false).map_err(|msg| bad(CMD, msg))?;
     if let Some(key) = analysed_key(&a) {
         remember_key(e, path, &key);
     }
     Ok(a)
 }
 
-/// The Camelot key of a mixforge analysis: its `camelot`, else its `key` name, when one reads.
+/// The Camelot key of an analysis: its `camelot`, else its `key` name, when one reads.
 pub(crate) fn analysed_key(a: &Value) -> Option<String> {
     let key_in = |k: &str| a.get(k).and_then(Value::as_str).and_then(soundcraft_model::camelot_of);
     key_in("camelot").or_else(|| key_in("key"))
@@ -378,53 +373,10 @@ fn remember_key(e: &mut Engine, path: &str, key: &str) {
     }
 }
 
-/// The mixforge sidecar: prints one JSON object with a file's analysis, or `{error}`.
-const MIXFORGE_BEATS: &str = include_str!("mixforge_beats.py");
-
-/// mixforge's analysis of the audio file at `path`, through the sidecar run with the python in
-/// `DJFORGE_PYTHON` against the mixforge checkout in `DJFORGE_MIXFORGE`. Errors name command `cmd`.
-pub(crate) fn analyze_file(cmd: &str, path: &str) -> Result<Value> {
-    analyze_file_until(cmd, path, &|| false)
-}
-
-/// [`analyze_file`], killing the sidecar as soon as `stop` says so (an error then).
-pub(crate) fn analyze_file_until(cmd: &str, path: &str, stop: &dyn Fn() -> bool) -> Result<Value> {
-    crate::file_access::check_read(path).map_err(EngineError::Io)?;
-    let var =
-        |name: &str, what: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty()).ok_or_else(|| bad(cmd, format!("set {name} to {what}")));
-    let python = var("DJFORGE_PYTHON", "the python.exe of mixforge's environment")?;
-    let mixforge = var("DJFORGE_MIXFORGE", "the mixforge folder (the one holding the `mixforge` package)")?;
-    let mut command = std::process::Command::new(&python);
-    command.args(["-I", "-c", MIXFORGE_BEATS, &mixforge, path]).stdin(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW: the GUI must not flash a console.
-        command.creation_flags(0x0800_0000);
-    }
-    let out = match output_within(&mut command, SIDECAR_TIMEOUT, stop) {
-        Ok(Sidecar::Ran(out)) => out,
-        Ok(Sidecar::TimedOut) => return Err(bad(cmd, format!("{TIMED_OUT} after {} s", SIDECAR_TIMEOUT.as_secs()))),
-        Ok(Sidecar::LeftHolding) => return Err(bad(cmd, "the mixforge sidecar left a process holding its output")),
-        Ok(Sidecar::Stopped) => return Err(bad(cmd, STOPPED)),
-        Err(err) => return Err(bad(cmd, format!("could not run DJFORGE_PYTHON ({python}): {err}"))),
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    if stdout.trim().is_empty() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let lines: Vec<&str> = stderr.lines().collect();
-        let tail = lines.get(lines.len().saturating_sub(5)..).unwrap_or_default().join("\n");
-        return Err(bad(cmd, format!("mixforge printed nothing ({}): {tail}", out.status)));
-    }
-    parse_analysis(cmd, &stdout)
-}
-
 /// How the error for a sidecar that ran out of time starts.
 pub(crate) const TIMED_OUT: &str = "timed out";
 /// The error for a sidecar stopped part-way.
 pub(crate) const STOPPED: &str = "stopped: the prep was cancelled";
-/// Longest the mixforge sidecar may take over one file.
-const SIDECAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// How long the sidecar's output is waited for after it exited.
 const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -513,20 +465,6 @@ pub(crate) fn output_fed(
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-}
-
-/// The sidecar's output as a JSON object; its `{error}` becomes command `cmd`'s error.
-fn parse_analysis(cmd: &str, out: &str) -> Result<Value> {
-    let text = out.trim();
-    let head = || text.chars().take(300).collect::<String>();
-    let v: Value = serde_json::from_str(text).map_err(|_| bad(cmd, format!("mixforge printed something that is not JSON: {}", head())))?;
-    if let Some(msg) = v.get("error") {
-        return Err(bad(cmd, msg.as_str().map_or_else(|| msg.to_string(), str::to_string)));
-    }
-    if !v.is_object() {
-        return Err(bad(cmd, format!("mixforge printed something that is not an object: {}", head())));
-    }
-    Ok(v)
 }
 
 /// (bpm, first downbeat in seconds) of an analysis, when both are usable.
@@ -965,16 +903,6 @@ mod tests {
         let secs: Vec<f64> = (0..8).map(|k| k as f64 * 0.5).collect();
         assert_eq!(grid(&secs, 48_000.0, 48_000 * 4, 4, None).unwrap().0.anchor, 0.0);
         assert_eq!(grid(&secs, 48_000.0, 48_000 * 4, 4, Some(0.25)).unwrap().0.anchor, 0.25);
-    }
-
-    #[test]
-    fn mixforge_output_is_parsed_and_its_errors_kept() {
-        let a = parse_analysis("dj.analyze", "{\"bpm\": 145.0, \"first_downbeat\": 0.2, \"camelot\": \"4B\"}\n").unwrap();
-        assert_eq!(a["camelot"], "4B");
-        let e = parse_analysis("dj.load_warped", r#"{"error":"not analysed by mixforge"}"#).unwrap_err();
-        assert!(matches!(&e, EngineError::BadParams(c, m) if c == "dj.load_warped" && m == "not analysed by mixforge"), "{e}");
-        assert!(parse_analysis("dj.analyze", "Traceback (most recent call last):\n  File ...").is_err());
-        assert!(parse_analysis("dj.analyze", "[1, 2]").is_err());
     }
 
     #[test]
