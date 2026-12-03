@@ -113,7 +113,7 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
 /// The DJ menu: djforge's beat-locked set tools. Items without a prompt act on the selection (the
 /// two selected clips, the selected clip, or the timeline selection).
 const DJ_MENU: &[(&str, &str)] = &[
-    ("DJ > Import mixforge Set...", "dj.import_set"),
+    ("DJ > Import Set...", "dj.import_set"),
     ("DJ > Load Track Beat-Locked...", "dj.load_warped"),
     ("DJ > Prep Tracks...", "prep.tracks"),
     ("DJ > Export Set...", "dj.export_set"),
@@ -125,7 +125,7 @@ const DJ_MENU: &[(&str, &str)] = &[
     ("DJ > Crossfade Selected Clips", "dj.crossfade"),
     ("DJ > Tempo Ramp over Selection...", "dj.tempo_ramp"),
     ("DJ > Clear Stem Cache...", "dj.clear_stem_cache"),
-    ("DJ > Plan Set with mixforge...", "dj.plan_set"),
+    ("DJ > Plan Set...", "dj.plan_set"),
     ("DJ > Cancel Running Jobs", "ui.cancel_jobs"),
     ("DJ > Allow AI Agents (MCP)", "ui.agents"),
     ("DJ > Let Agents Change Playing Decks", "ui.agents_play_decks"),

@@ -54,6 +54,7 @@ mod prod;
 mod prod_presets;
 mod query;
 pub(crate) mod sampler;
+pub(crate) mod setplan;
 mod setup_more;
 pub mod stems;
 mod surround;

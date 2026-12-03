@@ -190,19 +190,14 @@ const LONG_S: f64 = soundcraft_dsp::beatgrid::LONG_RECORDING_S;
 /// Files analysed side by side (each runs the beat tracker on threads of its own).
 const WORKERS: usize = 2;
 
-/// One file's analysis for the job: `Ok(Some(row))` analysed (or kept already), `Ok(None)` left
-/// out (a long recording), `Err` why it couldn't be.
-fn analyse_file(plan: &GridPlan, path: &str, cancel: &AtomicBool) -> Result<Option<Value>, String> {
+/// The file's analysis: the kept one (unless the plan says again), else made and kept.
+/// `Ok(None)`: left out (a long recording); `Err` why it couldn't be analysed.
+pub(crate) fn analysis_of_file(plan: &GridPlan, path: &str, cancel: &AtomicBool) -> Result<Option<Analysis>, String> {
     let stamp = crate::io::size_and_mtime(path).ok_or("no such file")?;
-    let row = |a: &Analysis| {
-        json!({"path": path, "bpm": a.grid.as_ref().map(|g| g.bpm), "first_downbeat": a.grid.as_ref().map(|g| g.first_downbeat),
-            "steady": a.grid.as_ref().map(|g| g.steady), "key": a.key.as_ref().map(|k| &k.0), "energy": a.energy.map(|e| e.level),
-            "lufs": a.energy.map(|e| e.lufs)})
-    };
     if !plan.again
         && let Some(a) = kept(&plan.cache, path, stamp)
     {
-        return Ok(Some(row(&a)));
+        return Ok(Some(a));
     }
     let bytes = crate::io::read_file(path).map_err(|e| e.to_string())?;
     let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("audio");
@@ -214,8 +209,17 @@ fn analyse_file(plan: &GridPlan, path: &str, cancel: &AtomicBool) -> Result<Opti
     let decoded = crate::io::decode_import_as(name, &bytes, RATE, false).map_err(|e| e.to_string())?;
     drop(bytes);
     let (buf, _) = decoded.into_parts();
-    let a = analysis_for(plan, path, Some(stamp), &buf.channels, f64::from(RATE), cancel).ok_or("nothing to analyse in it")?;
-    Ok(Some(row(&a)))
+    analysis_for(plan, path, Some(stamp), &buf.channels, f64::from(RATE), cancel).map(Some).ok_or_else(|| "nothing to analyse in it".to_string())
+}
+
+/// One file's analysis for the job: `Ok(Some(row))` analysed (or kept already), `Ok(None)` left
+/// out (a long recording), `Err` why it couldn't be.
+fn analyse_file(plan: &GridPlan, path: &str, cancel: &AtomicBool) -> Result<Option<Value>, String> {
+    Ok(analysis_of_file(plan, path, cancel)?.map(|a| {
+        json!({"path": path, "bpm": a.grid.as_ref().map(|g| g.bpm), "first_downbeat": a.grid.as_ref().map(|g| g.first_downbeat),
+            "steady": a.grid.as_ref().map(|g| g.steady), "key": a.key.as_ref().map(|k| &k.0), "energy": a.energy.map(|e| e.level),
+            "lufs": a.energy.map(|e| e.lufs)})
+    }))
 }
 
 /// Analyses `paths` with djforge's own analysis, [`WORKERS`] at a time: the job's progress

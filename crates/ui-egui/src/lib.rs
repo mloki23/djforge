@@ -1895,7 +1895,7 @@ fn job_name(kind: &str) -> &'static str {
 fn job_done(kind: &str, r: &Value) -> String {
     match kind {
         "plan" => format!(
-            "Planned {} tracks into {} (DJ > Import mixforge Set... builds it)",
+            "Planned {} tracks into {} (DJ > Import Set... builds it)",
             r.get("tracks").and_then(Value::as_array).map_or(0, Vec::len),
             r.get("plan").and_then(Value::as_str).unwrap_or("")
         ),

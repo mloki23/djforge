@@ -17,7 +17,7 @@ calls never open dialogs. Tools marked APP_ONLY need the desktop app (`djforge -
 DJ work: plan and prepare sets and look after the library with the DJ tools (library_search, suggest_tracks, plan_set, \
 import_set, set_overview, prep_tracks, export_set, library_health, analyze_tracks). A typical set: library_search (filter \
 by BPM, Camelot keys, energy) or suggest_tracks to pick tracks that follow one another, plan_set to order and mix them \
-with mixforge's planner (writes plan.json), new_session + import_set to build the set, set_overview to check its \
+(writes plan.json), new_session + import_set to build the set, set_overview to check its \
 transitions, save_session, then prep_tracks / export_set to play it out. The DJ picks and listens: propose, explain \
 your picks (key relation, tempo, energy), and leave the final say to them. Housekeeping is report-only: library_health \
 lists what needs attention, and analyze_tracks analyses with djforge (its own cache); never change tags or music \
@@ -109,23 +109,23 @@ pub fn tool_definitions() -> Vec<Value> {
         tool("library_folders", "DJ. The library's folders (the Music folder and those added) and mixforge's library file.", json!({}), &[]),
         tool(
             "suggest_tracks",
-            "DJ. mixforge's next-track suggestions after one track (`from`), best first: key relation (same, ±1, relative, energy boosts, curveballs), tempo and energy direction, and tracks that sound like ones already in the set (`set`).",
+            "DJ. Next-track suggestions after one track (`from`), best first, from djforge's own analysis of the library: key relation (same, ±1, relative, energy boosts, curveballs), tempo and energy direction, and versions of songs already in the set (`set`). with=mixforge uses mixforge's instead.",
             json!({"from": {"type": "string", "description": "path of the track to follow"}, "set": {"type": "array", "items": {"type": "string"}, "description": "paths already in the set (left out, and checked for same songs)"},
-                "direction": {"type": "string", "enum": ["steady", "up", "down"], "description": "keep, raise or lower tempo and energy"}, "limit": {"type": "integer"}, "wait_seconds": {"type": "number"}}),
+                "direction": {"type": "string", "enum": ["steady", "up", "down"], "description": "keep, raise or lower tempo and energy"}, "limit": {"type": "integer"}, "with": {"type": "string", "enum": ["djforge", "mixforge"]}, "wait_seconds": {"type": "number"}}),
             &["from"],
         ),
         tool(
             "plan_set",
-            "DJ. Plan a set with mixforge's planner from tracks, a playlist (.m3u/.m3u8) or a folder: order (keep, harmonic, rising), tempo (ramp or one master bpm), transitions. Analyses tracks mixforge hasn't yet. Writes plan.json to `out` and returns the running order, transitions and warnings (key clashes, same songs, off-grid outros).",
+            "DJ. Plan a set from tracks, a playlist (.m3u/.m3u8) or a folder, on djforge's own analysis: order (keep, harmonic, rising), tempo (ramp or one master bpm), transitions on 16-bar phrases. Analyses tracks djforge hasn't yet. Writes plan.json to `out` (import_set builds it) and returns the running order, transitions and warnings (key clashes, same songs, energy jumps). with=mixforge uses mixforge's planner instead.",
             json!({"tracks": {"type": "array", "items": {"type": "string"}}, "source": {"type": "string", "description": "a playlist, folder or file"}, "out": {"type": "string", "description": "where to write plan.json (default Music/djforge-plans/<name>.plan.json)"},
                 "order": {"type": "string", "enum": ["keep", "harmonic", "rising"]}, "tempo": {"type": "string", "enum": ["ramp", "master"]}, "bpm": {"type": "number"},
                 "bars": {"type": "integer"}, "minutes_per_track": {"type": "number"}, "style": {"type": "string", "enum": ["auto", "blend", "quick", "long", "filter", "echo"]},
-                "keep_variable": {"type": "boolean"}, "wait_seconds": {"type": "number"}}),
+                "keep_variable": {"type": "boolean"}, "with": {"type": "string", "enum": ["djforge", "mixforge"]}, "wait_seconds": {"type": "number"}}),
             &[],
         ),
         tool(
             "import_set",
-            "DJ. Build the set from a mixforge plan.json in the open session (start one with new_session first): Deck A/B tracks beat-locked, the plan's tempo, each transition's EQ recipe. Then save_session.",
+            "DJ. Build the set from a plan.json (plan_set's or mixforge's) in the open session (start one with new_session first): Deck A/B tracks beat-locked, the plan's tempo, each transition's EQ recipe. Then save_session.",
             json!({"plan": {"type": "string"}, "report": {"type": "string", "description": "path of a text report to write"}}),
             &["plan"],
         ),

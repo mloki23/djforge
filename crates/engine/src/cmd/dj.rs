@@ -100,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!(
             "dj.import_set",
-            "Import mixforge Set",
+            "Import Set",
             [],
             None,
             "{plan: path of mixforge's plan.json, report?: path of a text report to write} — into a session without beat-locked clips: Deck A/B (alternating) with every track beat-locked, its first downbeat on the bar its transition enters on (the bar line nearest the previous track's out_start); the plan's tempo (a ramp over each transition's bars, or a step on its hit bar); clip gains; a Maximizer on the master fader; each transition with Marty's recipe (dj.transition; shortened when the clips are too short); each incoming track nudged by the plan's nudge_ms, else by a reliable dj.suggest_nudge. One undo step. Returns {tracks, track_list, sample_rate, decks, master, transitions: [{index, transition, out_title, in_title, out_camelot, in_camelot, style, mixforge_bars, entry_bar, entry_time, hit_bar, nudge_beats, nudge_ms, nudge_source, reliable, ambiguity, alt_ms, doubts}], warnings, ignored_fx}",

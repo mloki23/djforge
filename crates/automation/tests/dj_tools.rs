@@ -117,10 +117,14 @@ fn an_agent_searches_suggests_plans_and_checks_the_library_through_mcp() {
     let titles: Vec<&str> = v["rows"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect();
     assert_eq!(titles, ["Glow", "Rise"]);
     // Suggest and plan: jobs, waited for.
+    // djforge's own suggestions: Glow (9A, +1 up) follows Rise; Fall (3B) is a curveball.
     let v = tool(&mut s, "suggest_tracks", json!({"from": paths[0], "direction": "up"}));
-    assert_eq!(v[0]["title"], "Glow");
+    assert_eq!((v[0]["title"].as_str(), v[0]["relation"].as_str()), (Some("Glow"), Some("+1 up")), "{v}");
+    assert_eq!(v[1]["title"], "Fall", "{v}");
+    let v = tool(&mut s, "suggest_tracks", json!({"from": paths[0], "with": "mixforge"}));
+    assert_eq!(v[0]["score"], 1.2);
     let out = dir.0.join("set.plan.json").to_string_lossy().into_owned();
-    let v = tool(&mut s, "plan_set", json!({"tracks": [paths[0], paths[1]], "out": out, "order": "harmonic"}));
+    let v = tool(&mut s, "plan_set", json!({"tracks": [paths[0], paths[1]], "out": out, "order": "harmonic", "with": "mixforge"}));
     assert_eq!(v["plan"], json!(out));
     assert!(Path::new(&out).exists());
     // Health: read only, waited for.

@@ -139,13 +139,13 @@ impl Dialogs {
                 Dialog::Number { cmd: id.into(), title: "Quantize strength".into(), key: "strength".into(), value: 100.0, suffix: "%".into() }
             }
             "edit.fades_create" => Dialog::Fades { shape: "equal power".into() },
-            "dj.import_set" => Dialog::PathPrompt { cmd: id.into(), title: "Import mixforge Set (plan.json)".into(), path: home, key: "plan".into() },
+            "dj.import_set" => Dialog::PathPrompt { cmd: id.into(), title: "Import Set (plan.json)".into(), path: home, key: "plan".into() },
             "prep.tracks" => {
                 Dialog::PathPrompt { cmd: id.into(), title: "Prep Tracks (plan.json or folder)".into(), path: home, key: "source".into() }
             }
             "dj.plan_set" => Dialog::PathPrompt {
                 cmd: id.into(),
-                title: "Plan Set with mixforge (a playlist or folder; the plan goes to Music/djforge-plans)".into(),
+                title: "Plan Set (a playlist or folder; the plan goes to Music/djforge-plans)".into(),
                 path: home,
                 key: "source".into(),
             },

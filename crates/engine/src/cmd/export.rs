@@ -143,7 +143,7 @@ pub(crate) fn cues_for_file(s: &Session, path: &Path) -> Option<[Option<f64>; 4]
 pub(crate) fn collect(s: &Session) -> Result<Vec<ExportTrack>, String> {
     let mut transitions: Vec<&Transition> = s.dj.transitions.iter().collect();
     if transitions.is_empty() {
-        return Err("the session has no DJ transitions: import a set first (DJ > Import mixforge Set)".into());
+        return Err("the session has no DJ transitions: import a set first (DJ > Import Set)".into());
     }
     if let Some(m) = s.tempo.meters().iter().find(|m| (m.numerator, m.denominator) != (4, 4)) {
         let bar = s.tempo.bar_beat_at_tick(m.tick).bar;
@@ -1500,7 +1500,7 @@ mod tests {
     #[test]
     fn a_session_without_transitions_or_with_an_unlocked_clip_is_refused() {
         let err = collect(&Session::default()).unwrap_err();
-        assert!(err.contains("import a set first (DJ > Import mixforge Set)"), "{err}");
+        assert!(err.contains("import a set first (DJ > Import Set)"), "{err}");
         let (mut e, [_, b, _]) = set();
         e.session_mut().find_clip_mut(b).unwrap().warp = None;
         let err = collect(e.session()).unwrap_err();
