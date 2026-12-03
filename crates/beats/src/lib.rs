@@ -27,7 +27,8 @@ pub const N_MELS: usize = 128;
 const CHUNK: usize = 1500;
 /// Frames at each end of a chunk the network wasn't trained to answer for.
 const BORDER: usize = 6;
-/// Spans heard across a track, at most.
+/// Spans heard across a track, at most. Four kept the grids as good as the network on more
+/// (two lost 5 of 161 tracks' beats and 10 bars' starts against mixforge's).
 const SPANS: usize = 4;
 /// beat_this's beats sit this far before the kicks' attacks (s; measured on a DJ's library).
 const LEAD_S: f64 = -0.035;
@@ -102,15 +103,67 @@ pub fn find_model() -> Option<PathBuf> {
 /// The grid of `mono` at `rate` Hz: guided by the network when `model` is given and it hears
 /// beats, else from the signal alone. `None` for too little audio, no beat, or when `cancel`
 /// says stop.
+///
+/// Both run on one copy of the audio at 22 050 Hz (all either needs: kicks are timed to 45 µs).
 pub fn analyse(model: Option<&BeatModel>, mono: &[f32], rate: f64, cancel: &dyn Fn() -> bool) -> Option<Grid> {
-    let guide = model.and_then(|m| match heard(m, mono, rate, cancel) {
+    let y = at_network_rate(mono, rate)?;
+    let guide = model.and_then(|m| match heard_at_rate(m, &y, cancel) {
         Ok(h) => Some(h),
         Err(e) => {
             log::warn!("beat tracker: {e}");
             None
         }
     });
-    beatgrid::analyse_guided(mono, rate, guide.as_ref().map(|g| g as &dyn Guide), cancel)
+    beatgrid::analyse_guided(&y, RATE, guide.as_ref().map(|g| g as &dyn Guide), cancel)
+}
+
+/// `mono` at `rate` brought to the network's 22 050 Hz: low-passed at 10.5 kHz (an eighth-order
+/// Butterworth, the mel bands stop at 11 kHz) and read between samples. Quick (a fraction of a
+/// second for a track), where an audio-grade resampler takes seconds; `None` for a bad rate.
+pub fn at_network_rate(mono: &[f32], rate: f64) -> Option<Vec<f32>> {
+    if !(rate.is_finite() && rate >= 4000.0) {
+        return None;
+    }
+    let clean = |v: &f32| if v.is_finite() { *v } else { 0.0 };
+    if (rate - RATE).abs() < 0.5 {
+        return Some(mono.iter().map(clean).collect());
+    }
+    let mut x: Vec<f32> = mono.iter().map(clean).collect();
+    if rate > RATE {
+        let cut = 10_500.0f64.min(0.45 * rate);
+        for q in [0.509_795_6, 0.601_344_9, 0.899_976_1, 2.562_915_4] {
+            low_pass(&mut x, cut, q, rate);
+        }
+    }
+    let step = rate / RATE;
+    let n = (x.len() as f64 * RATE / rate).round() as usize;
+    Some(
+        (0..n)
+            .map(|i| {
+                let t = i as f64 * step;
+                let i0 = t.floor() as usize;
+                let f = (t - i0 as f64) as f32;
+                let a = x.get(i0).copied().unwrap_or(0.0);
+                let b = x.get(i0 + 1).copied().unwrap_or(a);
+                a + (b - a) * f
+            })
+            .collect(),
+    )
+}
+
+/// One RBJ low-pass section at `freq` with quality `q`, in place.
+fn low_pass(x: &mut [f32], freq: f64, q: f64, rate: f64) {
+    let w = std::f64::consts::TAU * freq / rate;
+    let (cw, alpha) = (w.cos(), w.sin() / (2.0 * q));
+    let a0 = 1.0 + alpha;
+    let (b0, b1, b2, a1, a2) = ((1.0 - cw) / 2.0 / a0, (1.0 - cw) / a0, (1.0 - cw) / 2.0 / a0, -2.0 * cw / a0, (1.0 - alpha) / a0);
+    let (mut x1, mut x2, mut y1, mut y2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    for v in x.iter_mut() {
+        let xi = f64::from(*v);
+        let yi = b0 * xi + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        (x2, x1, y2, y1) = (x1, xi, y1, yi);
+        *v = yi as f32;
+    }
 }
 
 /// What the network heard: its beat and downbeat probabilities at 50 frames a second, over
@@ -161,11 +214,13 @@ fn sigmoid(x: f32) -> f32 {
 /// The network's view of up to [`SPANS`] chunks spread over the track's audio, heard side by
 /// side.
 pub fn heard(model: &BeatModel, mono: &[f32], rate: f64, cancel: &dyn Fn() -> bool) -> Result<Heard, String> {
-    if !(rate.is_finite() && rate >= 4000.0) {
-        return Err("no sample rate".into());
-    }
-    let y = soundcraft_dsp::offline::resample(&[mono.to_vec()], rate.round() as u32, RATE as u32).into_iter().next().unwrap_or_default();
-    let spect = log_mel(&y);
+    let y = at_network_rate(mono, rate).ok_or("no sample rate")?;
+    heard_at_rate(model, &y, cancel)
+}
+
+/// [`heard`] of audio at the network's rate.
+fn heard_at_rate(model: &BeatModel, y: &[f32], cancel: &dyn Fn() -> bool) -> Result<Heard, String> {
+    let spect = log_mel(y);
     if cancel() {
         return Err("cancelled".into());
     }
@@ -314,6 +369,22 @@ mod tests {
         let want = (0..N_MELS).min_by(|a, b| (pts[a + 1] - 440.0).abs().total_cmp(&(pts[b + 1] - 440.0).abs())).unwrap();
         assert!(top.abs_diff(want) <= 1, "{top} {want}");
         assert!(log_mel(&[]).len() == 1);
+    }
+
+    #[test]
+    fn audio_is_brought_to_the_networks_rate_keeping_what_it_hears_and_dropping_what_it_doesnt() {
+        let tone =
+            |f: f64, rate: f64| -> Vec<f32> { (0..(rate as usize)).map(|i| (std::f64::consts::TAU * f * i as f64 / rate).sin() as f32).collect() };
+        let rms = |y: &[f32]| (y.iter().skip(2000).map(|v| f64::from(*v).powi(2)).sum::<f64>() / (y.len() - 2000) as f64).sqrt();
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            let low = at_network_rate(&tone(1000.0, rate), rate).unwrap();
+            assert_eq!(low.len(), 22_050, "{rate}");
+            assert!((rms(&low) - std::f64::consts::FRAC_1_SQRT_2).abs() < 0.02, "{rate}: 1 kHz kept");
+            let high = at_network_rate(&tone(16_000.0, rate), rate).unwrap();
+            assert!(rms(&high) < 0.05, "{rate}: 16 kHz gone, not folded down");
+        }
+        assert_eq!(at_network_rate(&[0.5, f32::NAN], 22_050.0), Some(vec![0.5, 0.0]));
+        assert_eq!(at_network_rate(&[0.5], 0.0), None);
     }
 
     #[test]

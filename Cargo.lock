@@ -4167,6 +4167,7 @@ dependencies = [
  "proptest",
  "quick-xml",
  "rusqlite",
+ "rustfft",
  "serde",
  "serde_json",
  "soundcraft-au-host",

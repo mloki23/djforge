@@ -1,8 +1,10 @@
-"""Exports beat_this's `final0` checkpoint (CPJKU; MIT licence, code and weights) to ONNX for
-djforge's built-in beat grids (crates/beats).
+"""Exports a beat_this checkpoint (CPJKU; MIT licence, code and weights) to ONNX for djforge's
+built-in beat grids (crates/beats): `final0` by default (what djforge ships), or the one named.
+(`small0` is ten times lighter but only half as quick on the CPU, and on a DJ's 161 tracks it put
+12 more beats and 12 more bars' starts off mixforge's.)
 
     pip install beat_this onnx onnxruntime    # in any Python with PyTorch
-    python tools/beat_model/export.py beat_this.onnx
+    python tools/beat_model/export.py beat_this.onnx [final0|small0]
 
 The network takes a log-mel spectrogram chunk (1, frames, 128) and gives the beat and downbeat
 logits (1, frames). The export is checked against PyTorch at two lengths before it is kept.
@@ -25,8 +27,8 @@ class Logits(torch.nn.Module):
         return out["beat"], out["downbeat"]
 
 
-def main(out_path: str) -> None:
-    net = Logits(load_model("final0", "cpu")).eval()
+def main(out_path: str, checkpoint: str) -> None:
+    net = Logits(load_model(checkpoint, "cpu")).eval()
     with torch.no_grad():
         torch.onnx.export(
             net,
@@ -53,4 +55,4 @@ def main(out_path: str) -> None:
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "beat_this.onnx")
+    main(sys.argv[1] if len(sys.argv) > 1 else "beat_this.onnx", sys.argv[2] if len(sys.argv) > 2 else "final0")

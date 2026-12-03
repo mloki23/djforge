@@ -72,7 +72,17 @@ fn main() {
         n += 1;
         let n = if only.is_some() { seen } else { n };
         let t0 = std::time::Instant::now();
-        let g = soundcraft_beats::analyse(model.as_ref(), &mono, rate, &|| false);
+        let g = if std::env::var_os("GRID_TIMING").is_some() {
+            // Where the time goes: the beat tracker, then the signal's analysis.
+            let y = soundcraft_beats::at_network_rate(&mono, rate).unwrap_or_default();
+            let heard = model.as_ref().and_then(|m| soundcraft_beats::heard(m, &y, 22_050.0, &|| false).ok());
+            let t1 = t0.elapsed().as_secs_f64();
+            let g = beatgrid::analyse_guided(&y, 22_050.0, heard.as_ref().map(|h| h as &dyn beatgrid::Guide), &|| false);
+            println!("      timing: beat tracker {t1:.2}s, signal {:.2}s", t0.elapsed().as_secs_f64() - t1);
+            g
+        } else {
+            soundcraft_beats::analyse(model.as_ref(), &mono, rate, &|| false)
+        };
         let took = t0.elapsed().as_secs_f64();
         slow = slow.max(took);
         let Some(g) = g else {
