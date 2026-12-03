@@ -85,7 +85,7 @@ impl PreviewJob {
             Some(super::library::FromLibrary::Fresh(a)) => {
                 super::dj::grid_of(&a).map_or_else(|| "none".to_string(), |(b, f)| format!("{b:.4} {f:.4}"))
             }
-            _ => match self.grids.as_deref().and_then(|c| super::grids::kept_for(c, &self.path)) {
+            _ => match self.grids.as_deref().and_then(|c| super::grids::kept_for(c, &self.path)).and_then(|a| a.grid) {
                 Some(g) => format!("{:.4} {:.4} own", g.bpm, g.first_downbeat),
                 None => "none".to_string(),
             },

@@ -31,6 +31,7 @@ soundcraft-library.workspace = true
 soundcraft-beats.workspace = true
 
 [dev-dependencies]
+rustfft.workspace = true
 rusqlite.workspace = true
 proptest.workspace = true
 quick-xml.workspace = true

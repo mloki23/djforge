@@ -17,6 +17,7 @@ pub mod beat_fx;
 pub mod beatgrid;
 pub mod biquad;
 pub mod dj_strip;
+pub mod energy;
 pub mod meter;
 pub mod offline;
 mod osc;
@@ -26,6 +27,7 @@ pub mod pitch_detect;
 pub mod plugins;
 pub mod spectrum;
 pub mod structure;
+pub mod tonal;
 mod util;
 
 pub use offline::FadeShape;

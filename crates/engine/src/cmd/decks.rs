@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Load Track to Deck",
             [],
             None,
-            "{path, deck?: a|b (default: a deck that is not playing, A first), force?: bool (load onto a playing deck: it fades out first), bpm? + first_beat? (seconds of a downbeat)} — reads and decodes the audio file on a thread of its own and loads it on the deck, stopped at its first downbeat; the last load issued for a deck wins. Refuses a playing deck (a cue preview counts) unless `force`. Its key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). Its beat grid: the given bpm, else mixforge's library row for the file when it is of the file as it is now (same size and time) and of mixforge's analysis version (read directly, no sidecar), else mixforge's analysis through its sidecar (a stale, outdated or missing row), else djforge's own analysis (the app's: kept in its grid cache, so a file is analysed once; the beat_this beat tracker chooses the beat and bars when its model is installed), else the MP3's BPM tag (first downbeat at 0), else none (no sync, loops or quantise). Hot cues A–D (Mix in, Bass hit, Mix out, Bass gone): the open DJ set's when it plays the file, else mixforge's mix points. On an MP3, mixforge's grid and the cues move by its priming to its gapless decode. Returns {deck, path, loading: true}; the result ({deck, title, grid and grid_from: given|library|mixforge|djforge|tag|null, bpm, key, key_source: mik|mixforge|tag|null, energy, energy_source, library: fresh|stale|outdated|absent|unreadable|null (the file's row in mixforge's library), cues_from: session|mixforge|null, user_cues (how many hot cues the user kept for the track took their slots: set ones replace the computed cue, cleared ones leave the slot empty; a track is its audio, so a retag, move or rename keeps them), user_cues_previous ([{cues: {slot: seconds|null}, size, mtime, until?}]: cues kept for audio the file's path held before, never deleted), priming_ms, analysis_error}) goes to the status line",
+            "{path, deck?: a|b (default: a deck that is not playing, A first), force?: bool (load onto a playing deck: it fades out first), bpm? + first_beat? (seconds of a downbeat)} — reads and decodes the audio file on a thread of its own and loads it on the deck, stopped at its first downbeat; the last load issued for a deck wins. Refuses a playing deck (a cue preview counts) unless `force`. Its key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). Its beat grid: the given bpm, else mixforge's library row for the file when it is of the file as it is now (same size and time) and of mixforge's analysis version (read directly, no sidecar), else mixforge's analysis through its sidecar (a stale, outdated or missing row), else djforge's own analysis (the app's: kept in its grid cache, so a file is analysed once; the beat_this beat tracker chooses the beat and bars when its model is installed), else the MP3's BPM tag (first downbeat at 0), else none (no sync, loops or quantise). Hot cues A–D (Mix in, Bass hit, Mix out, Bass gone): the open DJ set's when it plays the file, else mixforge's mix points. On an MP3, mixforge's grid and the cues move by its priming to its gapless decode. Returns {deck, path, loading: true}; the result ({deck, title, grid and grid_from: given|library|mixforge|djforge|tag|null, bpm, key, key_source: mik|mixforge|djforge|tag|null, energy, energy_source: likewise, library: fresh|stale|outdated|absent|unreadable|null (the file's row in mixforge's library), cues_from: session|mixforge|null, user_cues (how many hot cues the user kept for the track took their slots: set ones replace the computed cue, cleared ones leave the slot empty; a track is its audio, so a retag, move or rename keeps them), user_cues_previous ([{cues: {slot: seconds|null}, size, mtime, until?}]: cues kept for audio the file's path held before, never deleted), priming_ms, analysis_error}) goes to the status line",
             always,
             load
         ),
@@ -838,6 +838,8 @@ pub(super) fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, p
     let sr = f64::from(rate);
     let (mut key, mut planned, mut analysis_error, mut library, mut library_error) = (None, None, None, None, None);
     let mut analysed_energy = None;
+    // djforge's own key and energy (when its analysis ran: mixforge had no grid).
+    let (mut own_key, mut own_energy) = (None, None);
     let mut sections = Vec::new();
     let (beats, grid_from) = match plan.given {
         Some((bpm, first)) => (Some(Beats::Constant { bpm, first }), Some("given")),
@@ -870,22 +872,29 @@ pub(super) fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, p
             }) {
                 Ok((bpm, first)) => (Some(Beats::Constant { bpm, first: first - priming }), Some(from)),
                 // djforge's own grid (on the gapless timeline), else the BPM tag's.
-                Err(why) => match plan.grids.as_ref().and_then(|g| super::grids::grid_for(g, path, stamp, &buf.channels, sr, cancel)) {
-                    Some(g) => {
-                        // mixforge failing is worth saying; it not being there isn't.
-                        if analyse.is_some() {
+                Err(why) => {
+                    let own = plan.grids.as_ref().and_then(|g| super::grids::analysis_for(g, path, stamp, &buf.channels, sr, cancel));
+                    if let Some(a) = &own {
+                        own_key = a.key.as_ref().map(|k| k.0.clone());
+                        own_energy = a.energy.map(|e| f64::from(e.level));
+                    }
+                    match own.and_then(|a| a.grid) {
+                        Some(g) => {
+                            // mixforge failing is worth saying; it not being there isn't.
+                            if analyse.is_some() {
+                                analysis_error = Some(why);
+                            }
+                            (Some(Beats::Constant { bpm: g.bpm, first: g.first_downbeat }), Some("djforge"))
+                        }
+                        None => {
                             analysis_error = Some(why);
-                        }
-                        (Some(Beats::Constant { bpm: g.bpm, first: g.first_downbeat }), Some("djforge"))
-                    }
-                    None => {
-                        analysis_error = Some(why);
-                        match tags.bpm.filter(|b| b.is_finite() && (20.0..=400.0).contains(b)) {
-                            Some(bpm) => (Some(Beats::Constant { bpm, first: 0.0 }), Some("tag")),
-                            None => (None, None),
+                            match tags.bpm.filter(|b| b.is_finite() && (20.0..=400.0).contains(b)) {
+                                Some(bpm) => (Some(Beats::Constant { bpm, first: 0.0 }), Some("tag")),
+                                None => (None, None),
+                            }
                         }
                     }
-                },
+                }
             }
         }
     };
@@ -921,17 +930,20 @@ pub(super) fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, p
     let (comment_key, comment_energy) = tags.comment.as_deref().map(super::library::mik_comment).unwrap_or_default();
     let tagged_key = comment_key.or(tag_key).or_else(|| tags.key.as_deref().and_then(soundcraft_model::camelot_of));
     let mik_key = plan.mik.as_ref().and_then(|m| m.camelot.as_deref()).and_then(soundcraft_model::camelot_of);
-    let (key, key_source) = match (mik_key, key, tagged_key) {
-        (Some(k), _, _) => (Some(k), Some("mik")),
-        (None, Some(k), _) => (Some(k), Some("mixforge")),
-        (None, None, Some(k)) => (Some(k), Some("tag")),
-        (None, None, None) => (None, None),
+    let (key, key_source) = match (mik_key, key, own_key, tagged_key) {
+        (Some(k), ..) => (Some(k), Some("mik")),
+        (None, Some(k), ..) => (Some(k), Some("mixforge")),
+        (None, None, Some(k), _) => (Some(k), Some("djforge")),
+        (None, None, None, Some(k)) => (Some(k), Some("tag")),
+        (None, None, None, None) => (None, None),
     };
-    let (energy, energy_source) = match (plan.mik.as_ref().and_then(|m| m.energy), analysed_energy, comment_energy.or(tags.energy.map(f64::from))) {
-        (Some(en), _, _) => (Some(en as f64), Some("mik")),
-        (None, Some(en), _) => (Some(en), Some("mixforge")),
-        (None, None, Some(en)) => (Some(en), Some("tag")),
-        (None, None, None) => (None, None),
+    let tag_energy = comment_energy.or(tags.energy.map(f64::from));
+    let (energy, energy_source) = match (plan.mik.as_ref().and_then(|m| m.energy), analysed_energy, own_energy, tag_energy) {
+        (Some(en), ..) => (Some(en as f64), Some("mik")),
+        (None, Some(en), ..) => (Some(en), Some("mixforge")),
+        (None, None, Some(en), _) => (Some(en), Some("djforge")),
+        (None, None, None, Some(en)) => (Some(en), Some("tag")),
+        (None, None, None, None) => (None, None),
     };
     // mixforge's sections, moved by the MP3's priming as its grid and cues are; none without its grid.
     let mixforge_sections: Vec<soundcraft_mix::Section> = if grid_from == Some("library") || grid_from == Some("mixforge") {

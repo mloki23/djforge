@@ -271,6 +271,36 @@ impl LibraryTrack {
         }
     }
 
+    /// djforge's own analysis of a file mixforge hasn't analysed (kept in its grid cache): its
+    /// tempo, and its key and energy where Mixed In Key has none.
+    fn with_own(mut self, a: Option<super::grids::Analysis>) -> Self {
+        let Some(a) = a else { return self };
+        if self.analysed {
+            return self;
+        }
+        self.bpm = a.grid.as_ref().map(|g| g.bpm).filter(|b| (20.0..=400.0).contains(b)).or(self.bpm);
+        if self.key.is_none()
+            && let Some((k, _)) = a.key
+        {
+            (self.key, self.key_source) = (Some(k), Some("djforge"));
+        }
+        if self.energy.is_none()
+            && let Some(e) = a.energy
+        {
+            (self.energy, self.energy_source) = (Some(f64::from(e.level)), Some("djforge"));
+        }
+        if self.length_s.is_none() {
+            self.length_s = a.grid.as_ref().map(|g| g.duration).filter(|d| *d > 0.0);
+        }
+        // Analysed (by djforge), of the file as it is now.
+        self.analysed = true;
+        self.version = Some(db::ANALYSIS_VERSION);
+        if let Some((size, mtime)) = crate::io::size_and_mtime(&self.path) {
+            (self.size, self.mtime) = (i64::try_from(size).ok(), Some(mtime));
+        }
+        self
+    }
+
     /// Mixed In Key's key and energy, where it has them: MIK is the reference (mixforge prefers
     /// its key too).
     fn with_mik(mut self, m: Option<&Mik>) -> Self {
@@ -981,6 +1011,8 @@ struct Prepared {
     crate_list: Option<(String, Vec<super::dj_crates::Entry>)>,
     /// The tracks taken out of djforge's library, by [`path_key`].
     removed: Arc<std::collections::HashSet<String>>,
+    /// djforge's own analyses (its grid cache), for files mixforge hasn't analysed.
+    own: Option<PathBuf>,
 }
 
 const SEARCH: &str = "library.search";
@@ -1019,7 +1051,8 @@ fn prepare(e: &mut Engine, cmd: &str, p: &Value) -> Result<Prepared> {
         (e.library.snapshot.clone(), e.library.loading())
     };
     let removed = e.library.removed_keys();
-    Ok(Prepared { q, snap, loading, compatible, crate_list, removed })
+    let own = e.grid_cache.as_ref().map(|g| g.0.clone());
+    Ok(Prepared { q, snap, loading, compatible, crate_list, removed, own })
 }
 
 impl Prepared {
@@ -1067,7 +1100,9 @@ impl Prepared {
             let key = path_key(path);
             let mut t = match snap.and_then(|s| s.by_key.get(&key).and_then(|i| s.tracks.get(*i))) {
                 Some(r) => LibraryTrack { path: path.to_string(), ..r.clone() },
-                None => LibraryTrack::plain(path.to_string()).with_mik(snap.and_then(|s| s.mik.get(&key))),
+                None => LibraryTrack::plain(path.to_string())
+                    .with_mik(snap.and_then(|s| s.mik.get(&key)))
+                    .with_own(self.own.as_deref().and_then(|c| super::grids::kept_for(c, path))),
             };
             t.removed = removed.contains(&key);
             t

@@ -749,6 +749,14 @@ fn a_track_mixforge_has_no_grid_of_gets_djforges_own_kept_for_the_next_load() {
     let beat = 60.0 / 132.0 * f64::from(RATE);
     let off = (g.first() - 0.75 * f64::from(RATE)) / beat;
     assert!((off - off.round()).abs() * beat < 0.01 * f64::from(RATE), "on the kicks: {} beats from the first", off);
+    assert_eq!(v["energy_source"], "djforge", "djforge's energy level: {v}");
+    assert!((1.0..=10.0).contains(&v["energy"].as_f64().unwrap()));
+    // The library lists it with djforge's tempo and energy: analysed, though not by mixforge.
+    let l = run(&mut e, "library.list", json!({"source": "folder", "folder": dir.0.to_string_lossy()}));
+    let r = &l["rows"][0];
+    assert_eq!((r["analysed"].as_bool(), r["stale"].as_bool(), r["outdated"].as_bool()), (Some(true), Some(false), Some(false)), "{r}");
+    assert!((r["bpm"].as_f64().unwrap() - 132.0).abs() < 0.02, "{r}");
+    assert_eq!(r["energy_source"], "djforge");
     // Kept: the next load takes it (an analysis that fails would show otherwise).
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
     run(&mut e, "deck.load", json!({"path": path, "deck": "a"}));
