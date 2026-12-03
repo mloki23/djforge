@@ -695,8 +695,8 @@ fn fx(e: &mut Engine, p: &Value, cmd: &str) -> Result<Value> {
 // ---- loading -------------------------------------------------------------------------------
 
 /// A track read, decoded, gridded and prepared for a deck.
-struct Loaded {
-    track: Arc<DeckTrack>,
+pub(super) struct Loaded {
+    pub(super) track: Arc<DeckTrack>,
     prepared: Box<PreparedDeck>,
     analysis_error: Option<String>,
     /// Where hot cues A–D came from: `session` (the open DJ set), `mixforge` (its mix points).
@@ -792,18 +792,18 @@ fn file_stem(path: &str) -> String {
 }
 
 /// What a load reads its track with, worked out on the UI thread.
-struct LoadPlan {
-    given: Option<(f64, f64)>,
+pub(super) struct LoadPlan {
+    pub(super) given: Option<(f64, f64)>,
     /// Cues A–D the open DJ session gives the file (seconds, mixforge's timeline).
-    session_cues: Option<[Option<f64>; 4]>,
+    pub(super) session_cues: Option<[Option<f64>; 4]>,
     /// mixforge's library, read first for the grid, key and mix points.
-    library: Option<std::path::PathBuf>,
+    pub(super) library: Option<std::path::PathBuf>,
     /// Where the user's hot cues are kept.
-    hotcues: Option<std::path::PathBuf>,
+    pub(super) hotcues: Option<std::path::PathBuf>,
     /// What Mixed In Key has for the file: its key and energy win.
-    mik: Option<super::library::Mik>,
+    pub(super) mik: Option<super::library::Mik>,
     /// The stem cache a split track's stems load from.
-    stems: Option<std::path::PathBuf>,
+    pub(super) stems: Option<std::path::PathBuf>,
 }
 
 /// Reads and decodes `path` at `rate`, finds its grid (given, mixforge's library, its sidecar, the BPM tag) and hot
@@ -813,7 +813,7 @@ struct LoadPlan {
 /// An MP3 decodes gaplessly here while mixforge's times are on its decoder's timeline, which
 /// plays the MP3's priming first: mixforge's grid and the cues (also on its timeline) move that
 /// much earlier.
-fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPlan, cancel: &AtomicBool) -> Result<Loaded> {
+pub(super) fn read_track(path: &str, rate: u32, analyse: Option<&PrepAnalyse>, plan: LoadPlan, cancel: &AtomicBool) -> Result<Loaded> {
     let stamp = crate::io::size_and_mtime(path);
     let bytes = crate::io::read_file(path)?;
     let decoded = crate::io::decode_import_as(&file_name(path), &bytes, rate, true)?;

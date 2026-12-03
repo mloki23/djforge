@@ -127,7 +127,8 @@ def main(mixforge_dir, op):
     sys.path.insert(0, mixforge_dir)
     sys.stdout = sys.stderr  # mixforge prints as it works: that is not ours to parse
     try:
-        args = json.loads(sys.stdin.read() or "{}")
+        # UTF-8, as djforge sends it (Windows would read it as the ANSI code page).
+        args = json.loads(sys.stdin.buffer.read().decode("utf-8") or "{}")
         if op not in OPS:
             raise ValueError(f"unknown op {op}")
         emit(result=OPS[op](args))

@@ -116,4 +116,8 @@ pub fn set_up_library(engine: &mut Engine) {
     if let Ok(root) = crate::cmd::stems::default_root() {
         engine.set_deck_stem_cache(root);
     }
+    // The library browser's track previews.
+    if let Ok(dir) = crate::cmd::library_preview::default_cache() {
+        engine.set_preview_cache(dir);
+    }
 }

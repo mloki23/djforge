@@ -184,6 +184,14 @@ pub(crate) fn save_loops(store: &Path, id: &TrackId, loops: &[(usize, Option<f64
 }
 
 /// The sections an entry holds, when the user edited them.
+/// The sections the user edited for the file at `path` as it is now (its size and time), in
+/// seconds: `None` when none are kept for it. Read only.
+pub(crate) fn sections_at(store: &Path, path: &str, stamp: (u64, i64)) -> Option<Vec<(f64, f64, String)>> {
+    let v = read(store)?;
+    let e = v.get("tracks")?.as_object()?.get(&super::library::path_key(path))?;
+    if stamp_of(e) == Some(stamp) { sections_of(e) } else { None }
+}
+
 fn sections_of(e: &Value) -> Option<Vec<(f64, f64, String)>> {
     let list = e.get("sections")?.as_array()?;
     let out: Vec<(f64, f64, String)> = list

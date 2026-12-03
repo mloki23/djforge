@@ -18,6 +18,7 @@ pub(crate) mod deck_phrase;
 pub(crate) mod deck_sections;
 pub mod deck_seq;
 pub(crate) mod deck_stems;
+pub mod library_preview;
 pub(crate) mod magic_cues;
 pub(crate) mod mix_styles;
 pub use deck_sections::LABELS as SECTION_LABELS;

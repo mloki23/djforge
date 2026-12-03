@@ -437,6 +437,49 @@ fn present(v: &str) -> Option<String> {
 }
 
 /// One raw frame, decoded by `id3` on its own.
+/// The cover art in an MP3's ID3v2 tag (`APIC`): the front cover's image bytes (JPEG or PNG, as
+/// stored), else the first picture's. `None` without a tag or a picture.
+pub fn cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.starts_with(b"ID3") {
+        return None;
+    }
+    let tag = OldTag::parse(bytes).ok()?;
+    let mut first = None;
+    for raw in tag.frames.iter().filter_map(|r| tag.body.get(r.clone())).filter(|raw| raw.get(..4) == Some(b"APIC".as_slice())) {
+        // The frame's flags (compression, unsynchronisation) undone; the picture read here, as
+        // the id3 crate is built without its picture decoding (the tags are written byte for byte).
+        let Ok(frame) = decode(tag.major, raw) else { continue };
+        let id3::Content::Unknown(u) = frame.content() else { continue };
+        let Some((front, data)) = picture(&u.data) else { continue };
+        if data.is_empty() {
+            continue;
+        }
+        if front {
+            return Some(data.to_vec());
+        }
+        if first.is_none() {
+            first = Some(data.to_vec());
+        }
+    }
+    first
+}
+
+/// An APIC frame's body: whether it is the front cover, and the picture's bytes. (Its text
+/// encoding, a MIME type ending in a zero, the picture type, a description ending in the
+/// encoding's zero, then the picture.)
+fn picture(b: &[u8]) -> Option<(bool, &[u8])> {
+    let (&enc, rest) = b.split_first()?;
+    let mime_end = rest.iter().position(|&c| c == 0)?;
+    let (&kind, desc) = rest.get(mime_end + 1..)?.split_first()?;
+    let at = if matches!(enc, 1 | 2) {
+        // UTF-16: a two-byte zero on a character boundary.
+        (0..desc.len() / 2).find(|i| desc.get(i * 2..i * 2 + 2) == Some(&[0, 0][..])).map(|i| i * 2 + 2)?
+    } else {
+        desc.iter().position(|&c| c == 0)? + 1
+    };
+    Some((kind == 3, desc.get(at..)?))
+}
+
 fn decode(major: u8, raw: &[u8]) -> Result<Frame, TagError> {
     let size = syncsafe_bytes(raw.len()).ok_or_else(|| TagError::Unsupported("a frame over 256 MiB".into()))?;
     let tag = [&[b'I', b'D', b'3', major, 0, 0][..], &size, raw].concat();
@@ -935,5 +978,28 @@ mod tests {
         // What prep fills reads back.
         let (filled, _) = fill(audio(), &prep("p")).unwrap();
         assert_eq!(read_basic(&filled).key.as_deref(), Some("4B"));
+    }
+
+    #[test]
+    fn cover_is_the_front_covers_bytes_else_the_first_pictures() {
+        let pic = |kind, data: &[u8]| id3::frame::Picture {
+            mime_type: "image/jpeg".into(),
+            picture_type: kind,
+            description: String::new(),
+            data: data.to_vec(),
+        };
+        let mut tag = Tag::new();
+        tag.add_frame(pic(id3::frame::PictureType::Other, b"other"));
+        let one = tagged(&tag, Version::Id3v24);
+        assert_eq!(cover(&one).as_deref(), Some(b"other".as_slice()));
+        tag.add_frame(id3::frame::Picture { description: "front".into(), ..pic(id3::frame::PictureType::CoverFront, b"front") });
+        let both = tagged(&tag, Version::Id3v23);
+        assert_eq!(cover(&both).as_deref(), Some(b"front".as_slice()));
+        assert_eq!(cover(b"not a tag"), None);
+        assert_eq!(cover(audio()), None);
+        // A UTF-16 description, and frames too short to hold a picture.
+        assert_eq!(picture(&[1, b'i', 0, 3, 0xFF, 0xFE, b'a', 0, 0, 0, 9, 9]), Some((true, &[9, 9][..])));
+        assert_eq!(picture(&[0, b'i', 0, 3]), None);
+        assert_eq!(picture(&[]), None);
     }
 }

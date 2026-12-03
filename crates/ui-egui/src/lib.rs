@@ -24,6 +24,7 @@ pub mod icons;
 pub mod knob;
 pub mod layouts;
 pub mod library_browser;
+pub mod library_preview;
 pub mod live_mix;
 mod live_transport;
 pub mod menus;

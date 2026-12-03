@@ -26,7 +26,7 @@ egui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
-image.workspace = true
+image = { workspace = true, features = ["jpeg"] }
 
 [dev-dependencies]
 soundcraft-midi-io = { workspace = true, features = ["testing"] }

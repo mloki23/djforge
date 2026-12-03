@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library List",
             [],
             None,
-            "{source?, folder?, crate?, query?, bpm_min?, bpm_max?, keys?, energy_min?, energy_max?, status?, sort?, desc?, offset?, limit?} — tracks to load on the decks: mixforge's library (read only; what it analysed) or the audio files (mp3, wav, flac, aiff, m4a, ogg) directly in a folder, joined to mixforge's analysis by path. source?: mixforge|folder|crate (default mixforge), folder? (for source folder), crate? (for source crate: its name; its tracks in the crate's order unless sorted, each with `why` it is there when given; see crate.*), query? (words that must all be in the title, artist or file name, any case), bpm_min?/bpm_max? (the track's own tempo), keys? (Camelot keys, any of them: \"8A\" or [\"8A\", \"9A\"]), energy_min?/energy_max? (1–10), status?: any|analysed|unanalysed (a folder's files mixforge hasn't analysed; tracks lacking a value a filter asks about are left out), sort?: title|artist|bpm|key|energy|length|name (default title; key in Camelot order; unknowns last), desc?: bool, offset? (default 0), limit? (default 200, at most 1000). Returns {source, total, offset, rows: [{path, name, title, artist, bpm, key (Camelot), key_source: mik|mixforge|tag|null, energy (1–10), energy_source: mik|mixforge|tag|null, length_s, analysed, stale (the file changed since mixforge analysed it), outdated (analysed by another mixforge version: it analyses the file again), missing (no file there)}], from_copy (the library was busy: a copy was read), loading (the libraries are being read again off the UI thread: these rows are the last read's; ask again), library_error, mik_error}, and for a folder {folder, folders: [{path, name}] (its subfolders), truncated}. Key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). A folder's files aren't decoded: sort, search and the rest use the analysis and the file names, and the tags of the rows returned fill in their title, artist, bpm, key and energy. A file reached by another path than mixforge analysed it under (a mapped drive and its network path) is listed as not analysed",
+            "{source?, folder?, crate?, query?, bpm_min?, bpm_max?, keys?, energy_min?, energy_max?, status?, sort?, desc?, offset?, limit?} — tracks to load on the decks: mixforge's library (read only; what it analysed) or the audio files (mp3, wav, flac, aiff, m4a, ogg) directly in a folder, joined to mixforge's analysis by path. source?: mixforge|folder|crate (default mixforge), folder? (for source folder), crate? (for source crate: its name; its tracks in the crate's order unless sorted, each with `why` it is there when given; see crate.*), query? (words that must all be in the title, artist or file name, any case), bpm_min?/bpm_max? (the track's own tempo), keys? (Camelot keys, any of them: \"8A\" or [\"8A\", \"9A\"]), energy_min?/energy_max? (1–10), status?: any|analysed|unanalysed (a folder's files mixforge hasn't analysed; tracks lacking a value a filter asks about are left out), long?: bool (default false: DJ mixes over 15 minutes are left out, and counted in `long_hidden`; a crate lists all it holds), sort?: title|artist|bpm|key|energy|length|name (default title; key in Camelot order; unknowns last), desc?: bool, offset? (default 0), limit? (default 200, at most 1000). Returns {source, total, offset, rows: [{path, name, title, artist, bpm, key (Camelot), key_source: mik|mixforge|tag|null, energy (1–10), energy_source: mik|mixforge|tag|null, length_s, analysed, stale (the file changed since mixforge analysed it), outdated (analysed by another mixforge version: it analyses the file again), missing (no file there)}], from_copy (the library was busy: a copy was read), loading (the libraries are being read again off the UI thread: these rows are the last read's; ask again), library_error, mik_error}, and for a folder {folder, folders: [{path, name}] (its subfolders), truncated}. Key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). A folder's files aren't decoded: sort, search and the rest use the analysis and the file names, and the tags of the rows returned fill in their title, artist, bpm, key and energy. A file reached by another path than mixforge analysed it under (a mapped drive and its network path) is listed as not analysed",
             always,
             list
         ),
@@ -718,12 +718,17 @@ fn query_of(cmd: &str, p: &Value) -> Result<Query> {
     if limit == 0 || limit > MAX_LIMIT {
         return Err(bad(cmd, format!("`limit` must be 1..={MAX_LIMIT}")));
     }
-    Ok(Query { folder, crate_name, words, filter: filter_of(cmd, p)?, sort, desc, offset, limit })
+    let mut filter = filter_of(cmd, p)?;
+    // A crate lists all it holds: the DJ put it there.
+    filter.long |= crate_name.is_some();
+    Ok(Query { folder, crate_name, words, filter, sort, desc, offset, limit })
 }
 
 /// What `bpm_min`, `bpm_max`, `keys`, `energy_min`, `energy_max` and `status` keep.
 #[derive(Default)]
 struct Filter {
+    /// Long mixes (over [`LONG_MIX_S`]) listed too.
+    long: bool,
     bpm: Option<(f64, f64)>,
     keys: Vec<(u8, u8)>,
     energy: Option<(f64, f64)>,
@@ -750,11 +755,25 @@ fn filter_of(cmd: &str, p: &Value) -> Result<Filter> {
         Some("unanalysed") => Some(false),
         Some(_) => return Err(bad(cmd, "`status` must be any, analysed or unanalysed")),
     };
-    Ok(Filter { bpm: range(n("bpm_min")?, n("bpm_max")?), keys, energy: range(n("energy_min")?, n("energy_max")?), analysed })
+    let long = super::decks::bool_param(cmd, p, "long", Some(false))?;
+    Ok(Filter { long, bpm: range(n("bpm_min")?, n("bpm_max")?), keys, energy: range(n("energy_min")?, n("energy_max")?), analysed })
+}
+
+/// A track longer than this (seconds) is a DJ mix, not a track to play: the library hides it
+/// unless asked (`long`), as crate building leaves it out.
+pub(crate) const LONG_MIX_S: f64 = 15.0 * 60.0;
+
+fn is_long(t: &LibraryTrack) -> bool {
+    t.length_s.is_some_and(|l| l > LONG_MIX_S)
 }
 
 impl Filter {
     fn keeps(&self, t: &LibraryTrack) -> bool {
+        (self.long || !is_long(t)) && self.keeps_any_length(t)
+    }
+
+    /// Whether it keeps `t`, its length aside.
+    fn keeps_any_length(&self, t: &LibraryTrack) -> bool {
         let within = |v: Option<f64>, r: Option<(f64, f64)>| r.is_none_or(|(lo, hi)| v.is_some_and(|v| lo <= v && v <= hi));
         within(t.bpm, self.bpm)
             && within(t.energy, self.energy)
@@ -850,6 +869,8 @@ struct Listing {
     mik_error: Option<String>,
     /// A read of the libraries is under way: what was read before is listed.
     loading: bool,
+    /// Long mixes the listing hides (it would list them with `long`).
+    long_hidden: usize,
 }
 
 /// What a query needs of the engine, taken when it is asked; [`Prepared::run`] then does the
@@ -954,6 +975,7 @@ impl Prepared {
         if let Some((_, entries)) = &self.crate_list {
             let tracks = entries.iter().map(|x| join(&x.path)).filter(|t| matches(t, &q.words) && q.filter.keeps(t)).collect();
             return Ok(Listing {
+                long_hidden: 0,
                 tracks,
                 from_copy: snap.is_some_and(|s| s.from_copy),
                 folder: None,
@@ -964,7 +986,9 @@ impl Prepared {
         }
         let Some(folder) = &q.folder else {
             let tracks = snap.map(|s| s.tracks.iter().filter(|t| matches(t, &q.words) && q.filter.keeps(t)).cloned().collect()).unwrap_or_default();
+            let long_hidden = snap.map_or(0, |s| hidden(s.tracks.iter(), q));
             return Ok(Listing {
+                long_hidden,
                 tracks,
                 from_copy: snap.is_some_and(|s| s.from_copy),
                 folder: None,
@@ -974,9 +998,11 @@ impl Prepared {
             });
         };
         let (dirs, files, truncated) = crate::io::list_folder(folder, MAX_FOLDER_ENTRIES)?;
-        let tracks =
-            files.iter().filter(|p| is_audio(p)).map(|p| join(&p.to_string_lossy())).filter(|t| matches(t, &q.words) && q.filter.keeps(t)).collect();
+        let all: Vec<LibraryTrack> = files.iter().filter(|p| is_audio(p)).map(|p| join(&p.to_string_lossy())).collect();
+        let long_hidden = hidden(all.iter(), q);
+        let tracks = all.into_iter().filter(|t| matches(t, &q.words) && q.filter.keeps(t)).collect();
         Ok(Listing {
+            long_hidden,
             tracks,
             from_copy: snap.is_some_and(|s| s.from_copy),
             folder: Some((folder.clone(), dirs, truncated)),
@@ -985,6 +1011,14 @@ impl Prepared {
             loading: self.loading,
         })
     }
+}
+
+/// How many of `tracks` the query would list but for their length.
+fn hidden<'a>(tracks: impl Iterator<Item = &'a LibraryTrack>, q: &Query) -> usize {
+    if q.filter.long {
+        return 0;
+    }
+    tracks.filter(|t| is_long(t) && matches(t, &q.words) && q.filter.keeps_any_length(t)).count()
 }
 
 /// A library query the app runs off the UI thread ([`Engine::start_library_query`]).
@@ -1083,7 +1117,8 @@ fn page(rows: &[LibraryTrack], q: &Query) -> Vec<Value> {
 
 fn listed(l: &Listing, q: &Query, rows: Vec<Value>) -> Value {
     let mut out = json!({"source": if l.folder.is_some() { "folder" } else { "mixforge" }, "total": l.tracks.len(), "offset": q.offset,
-        "rows": rows, "from_copy": l.from_copy, "loading": l.loading, "library_error": l.library_error, "mik_error": l.mik_error});
+        "rows": rows, "from_copy": l.from_copy, "loading": l.loading, "library_error": l.library_error, "mik_error": l.mik_error,
+        "long_hidden": l.long_hidden});
     if let (Some((folder, dirs, truncated)), Some(o)) = (&l.folder, out.as_object_mut()) {
         let mut subs: Vec<(String, String)> = dirs
             .iter()
@@ -1443,6 +1478,22 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "tests must use a library.db built in a temporary folder: {offenders:#?}");
+    }
+
+    #[test]
+    fn long_mixes_are_left_out_unless_asked_and_counted() {
+        let tracks = [test_track("a.mp3", "Track", "A", 140.0, "8A", 7.0, 420.0), test_track("b.mp3", "Mix", "B", 140.0, "8A", 7.0, 3600.0)];
+        let q = query_of(LIST, &json!({})).unwrap();
+        assert!(q.filter.keeps(&tracks[0]) && !q.filter.keeps(&tracks[1]));
+        assert_eq!(hidden(tracks.iter(), &q), 1);
+        let q = query_of(LIST, &json!({"long": true})).unwrap();
+        assert!(q.filter.keeps(&tracks[1]));
+        assert_eq!(hidden(tracks.iter(), &q), 0);
+        // A crate lists all it holds.
+        assert!(query_of(LIST, &json!({"source": "crate", "crate": "x"})).unwrap().filter.keeps(&tracks[1]));
+        // Only those the search would find are counted.
+        assert_eq!(hidden(tracks.iter(), &query_of(LIST, &json!({"query": "track"})).unwrap()), 0);
+        assert!(query_of(LIST, &json!({"long": "yes"})).is_err());
     }
 
     #[test]

@@ -19,7 +19,7 @@ use soundcraft_mix::DeckId;
 /// Rows a page holds.
 pub const PAGE: usize = 100;
 /// A row's height.
-const ROW_H: f32 = 28.0;
+const ROW_H: f32 = 34.0;
 /// Seconds the search text must stand still before it is asked.
 const DEBOUNCE_S: f64 = 0.15;
 
@@ -135,6 +135,11 @@ pub struct Browser {
     /// The crates (name, tracks, minutes), read again after any change to them.
     pub crates: Vec<(String, usize, Option<f64>)>,
     crates_read: bool,
+    /// DJ mixes (over 15 minutes) listed too; how many the last listing hid.
+    pub show_long: bool,
+    pub long_hidden: usize,
+    /// The rows' cover art and waveform previews.
+    pub previews: crate::library_preview::Previews,
 }
 
 impl Browser {
@@ -181,6 +186,9 @@ fn query(app: &SoundApp) -> (&'static str, Value, String) {
     let q = b.query.trim();
     if !q.is_empty() {
         p["query"] = json!(q);
+    }
+    if b.show_long && !matches!(b.source, Source::Crate(_)) {
+        p["long"] = json!(true);
     }
     let mut extra = String::new();
     let id = match &b.source {
@@ -273,6 +281,7 @@ fn take(app: &mut SoundApp, r: soundcraft_engine::Result<Value>) {
                 .map(|a| a.iter().filter_map(|f| Some((f.get("path")?.as_str()?.to_string(), f.get("name")?.as_str()?.to_string()))).collect())
                 .unwrap_or_default();
             b.stale_rows = v.get("loading").and_then(Value::as_bool).unwrap_or(false);
+            b.long_hidden = v.get("long_hidden").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
             b.error = v.get("library_error").and_then(Value::as_str).map(|e| format!("mixforge's library: {e}"));
             // The selection stays on its track, or on the row asked for (a page turned by key).
             let kept = before.and_then(|p| b.rows.iter().position(|r| r.path == p));
@@ -388,6 +397,8 @@ enum Act {
     /// Split stems for tracks (paths) or a crate (its name), in the background.
     SplitStems(Vec<String>),
     SplitCrate(String),
+    /// Long mixes listed, or left out again.
+    ToggleLong,
 }
 
 /// Draws the browser in `ui`'s rect.
@@ -501,6 +512,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         if ui.add_enabled(to < b.total, egui::Button::new("▶").small()).on_hover_text("Next page").clicked() {
             act = Some(Act::Page(1));
         }
+        if !matches!(b.source, Source::Crate(_)) && (b.long_hidden > 0 || b.show_long) {
+            let (label, tip) = if b.show_long {
+                ("Hide long mixes".to_string(), "Leave out DJ mixes over 15 minutes".to_string())
+            } else {
+                let n = b.long_hidden;
+                (
+                    format!("{n} long mix{} hidden", if n == 1 { "" } else { "es" }),
+                    "DJ mixes over 15 minutes are left out: click to list them".to_string(),
+                )
+            };
+            if ui.small_button(label).on_hover_text(tip).clicked() {
+                act = Some(Act::ToggleLong);
+            }
+        }
         if app.engine.library_loading() || b.stale_rows || b.running.is_some() {
             ui.spinner();
             ui.label(egui::RichText::new("library loading…").color(t.text_dim));
@@ -516,6 +541,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         }
     });
     // The table.
+    let loading = app.engine.library_loading();
+    app.decks_view.browser.previews.poll(ui.ctx(), loading);
     let area = ui.available_rect_before_wrap();
     let cols = columns(area.width() - 12.0);
     let head = Rect::from_min_size(pos2(area.min.x + 6.0, area.min.y), vec2(area.width() - 12.0, ROW_H));
@@ -581,7 +608,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             } else if k % 2 == 1 {
                 ui.painter().rect_filled(r, 0.0, t.panel_bg2.gamma_multiply(0.5));
             }
-            draw_row(ui, r, row, &cols);
+            let ctx = ui.ctx().clone();
+            let engine = &app.engine;
+            let previews = &mut app.decks_view.browser.previews;
+            let preview = if row.missing { None } else { previews.get(&ctx, &row.path, || engine.preview_job(&row.path)) };
+            draw_row(ui, r, row, &cols, preview);
             let label = format!("Track {}", row.title);
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
             let resp = match &row.why {
@@ -674,13 +705,16 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 /// Title, then the tempo and key a trance DJ reads first, then the rest. Kept in
 /// `draw_row`'s order.
 fn columns(w: f32) -> Vec<(&'static str, Option<&'static str>, f32, f32)> {
-    let fixed = 22.0 + 60.0 + 76.0 + 54.0 + 60.0;
+    let preview = (w * 0.16).clamp(110.0, 220.0);
+    let fixed = 22.0 + ROW_H + preview + 60.0 + 76.0 + 54.0 + 60.0;
     let flex = (w - fixed).max(120.0);
     let (tw, aw) = ((flex * 0.55).min(520.0), flex - (flex * 0.55).min(520.0));
     let mut x = 0.0;
     let mut out = Vec::new();
     for (name, sort, width) in [
         ("", None, 22.0),
+        ("", None, ROW_H),
+        ("Preview", None, preview),
         ("Title", Some("title"), tw),
         ("BPM", Some("bpm"), 60.0),
         ("Key", Some("key"), 76.0),
@@ -694,7 +728,7 @@ fn columns(w: f32) -> Vec<(&'static str, Option<&'static str>, f32, f32)> {
     out
 }
 
-fn draw_row(ui: &Ui, r: Rect, row: &Row, cols: &[(&'static str, Option<&'static str>, f32, f32)]) {
+fn draw_row(ui: &Ui, r: Rect, row: &Row, cols: &[(&'static str, Option<&'static str>, f32, f32)], preview: Option<&crate::library_preview::Ready>) {
     let t = Tokens::current();
     let p = ui.painter();
     let cell = |i: usize| cols.get(i).map(|c| (r.min.x + c.2, c.3)).unwrap_or((r.min.x, 0.0));
@@ -715,8 +749,27 @@ fn draw_row(ui: &Ui, r: Rect, row: &Row, cols: &[(&'static str, Option<&'static 
         elided_text(p, pos2(x + 4.0, y), Align2::LEFT_CENTER, s, font.clone(), c, (w - 8.0).max(1.0));
     };
     let dim = if row.missing { t.text_dim } else { t.text };
-    text(1, &row.title, dim);
-    text(2, &row.bpm.map_or_else(|| "–".into(), |b| format!("{b:.1}")), dim);
+    // Cover art, then the waveform coloured by its sections.
+    let (cx, cw) = cell(1);
+    let cover = Rect::from_min_size(pos2(cx + 2.0, r.min.y + 3.0), vec2(cw - 4.0, r.height() - 6.0));
+    match preview.and_then(|pv| pv.cover.as_ref()) {
+        Some(tex) => {
+            p.image(tex.id(), cover, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            p.rect_filled(cover, 3.0, t.panel_bg2);
+        }
+    }
+    let (wx, ww) = cell(2);
+    let wave = Rect::from_min_max(pos2(wx + 4.0, r.min.y + 4.0), pos2(wx + ww - 6.0, r.max.y - 4.0));
+    match preview {
+        Some(pv) => crate::library_preview::draw(p, wave, pv, t.text_dim.gamma_multiply(0.6)),
+        None => {
+            p.rect_filled(Rect::from_min_max(pos2(wave.min.x, wave.max.y - 3.0), wave.max), 1.0, t.panel_bg2);
+        }
+    }
+    text(3, &row.title, dim);
+    text(4, &row.bpm.map_or_else(|| "–".into(), |b| format!("{b:.1}")), dim);
     let key = match (&row.key, &row.key_source) {
         (Some(k), Some(s)) => format!("{k} · {}", source_short(s)),
         (Some(k), None) => k.clone(),
@@ -725,17 +778,17 @@ fn draw_row(ui: &Ui, r: Rect, row: &Row, cols: &[(&'static str, Option<&'static 
     // The key in its colour (round the Camelot wheel), as on the decks.
     match row.key.as_deref().and_then(crate::decks_view::key_colour) {
         Some(kc) if !row.missing => {
-            let (x, w) = cell(3);
+            let (x, w) = cell(5);
             let g = p.layout_no_wrap(key.clone(), bold(12.5), kc);
             let chip = Rect::from_min_size(pos2(x + 2.0, y - g.size().y / 2.0 - 2.0), vec2((g.size().x + 10.0).min(w - 4.0), g.size().y + 4.0));
             p.rect_filled(chip, 4.0, kc.gamma_multiply(0.16));
             p.galley(pos2(chip.min.x + 5.0, chip.min.y + 2.0), g, kc);
         }
-        _ => text(3, &key, dim),
+        _ => text(5, &key, dim),
     }
-    text(4, &row.artist, t.text_dim);
-    text(5, &row.energy.map_or_else(|| "–".into(), |e| format!("{e:.0}")), dim);
-    text(6, &row.length_s.map_or_else(|| "–".into(), clock), dim);
+    text(6, &row.artist, t.text_dim);
+    text(7, &row.energy.map_or_else(|| "–".into(), |e| format!("{e:.0}")), dim);
+    text(8, &row.length_s.map_or_else(|| "–".into(), clock), dim);
     p.hline(r.x_range(), r.max.y, Stroke::new(1.0, Color32::from_black_alpha(40)));
 }
 
@@ -790,6 +843,11 @@ fn apply(app: &mut SoundApp, a: Act) {
                 b.source = Source::Folder { root: root.clone(), path: up.unwrap_or_else(|| root.clone()) };
                 b.offset = 0;
             }
+        }
+        Act::ToggleLong => {
+            b.show_long = !b.show_long;
+            b.offset = 0;
+            b.selected = None;
         }
         Act::Page(d) => {
             b.offset = if d < 0 { b.offset.saturating_sub(PAGE) } else { b.offset.saturating_add(PAGE) };
