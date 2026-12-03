@@ -20,7 +20,7 @@ by BPM, Camelot keys, energy) or suggest_tracks to pick tracks that follow one a
 with mixforge's planner (writes plan.json), new_session + import_set to build the set, set_overview to check its \
 transitions, save_session, then prep_tracks / export_set to play it out. The DJ picks and listens: propose, explain \
 your picks (key relation, tempo, energy), and leave the final say to them. Housekeeping is report-only: library_health \
-lists what needs attention, and analyze_tracks re-analyses with mixforge (its own cache); never change tags or music \
+lists what needs attention, and analyze_tracks analyses with djforge (its own cache); never change tags or music \
 files. Long work runs as a job: a tool waits up to wait_seconds, and if it is still running returns {job, progress}; \
 call job_status to wait more, cancel_job to stop. The live decks are the DJ's: these tools don't play them.
 
@@ -171,9 +171,9 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "analyze_tracks",
-            "DJ. Re-analyse files with mixforge (BPM, grid, key, loudness, sections), into mixforge's own cache. Slow (sections run in WSL): usually returns a running job; follow it with job_status.",
-            json!({"paths": {"type": "array", "items": {"type": "string"}}, "force": {"type": "boolean"}, "sections": {"type": "boolean"}, "wait_seconds": {"type": "number"}}),
-            &["paths"],
+            "DJ. Analyse files with djforge (beat grid, key, loudness, energy level) into its own cache: `paths`, or `unanalysed` for every library track not analysed yet. About 10 seconds a track, two at a time; recordings over 15 minutes are left out. Usually returns a running job; follow it with job_status. `with: mixforge` uses mixforge's analysis instead (its own cache; slow, sections run in WSL).",
+            json!({"paths": {"type": "array", "items": {"type": "string"}}, "unanalysed": {"type": "boolean", "description": "every track in the library neither djforge nor mixforge has analysed (instead of paths)"}, "force": {"type": "boolean", "description": "analyse again what is analysed already"}, "with": {"type": "string", "enum": ["djforge", "mixforge"]}, "sections": {"type": "boolean", "description": "mixforge only"}, "wait_seconds": {"type": "number"}}),
+            &[],
         ),
         tool(
             "job_status",

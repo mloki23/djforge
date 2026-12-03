@@ -81,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library Health",
             [],
             None,
-            "{folders?: bool (default true: also look through the browser's folders), limit?: 1..=10000 (default 100: entries listed per kind; the counts are complete)} — a background job (returns {job}; see job.status): what in the library needs looking after. Read only: it never changes a file or tag. Result {counts: {tracks, missing, stale, outdated, unanalysed, duplicates, key_disagreements, lacking}, missing (mixforge has a track whose file is gone), stale (the file changed since mixforge analysed it; a tag edit such as Mixed In Key's counts, and re-analysing settles it), outdated (analysed by another mixforge version), unanalysed (audio files in the folders mixforge hasn't analysed), duplicates ([{artist, title, paths}]: the same artist and title more than once), key_disagreements ([{path, title, mik, mixforge}]), lacking ([{path, title, lacks: [bpm|key|energy]}]), to_analyze (the stale, outdated and unanalysed files: give them to library.analyze), truncated (kinds with more than `limit`)}. Progress {stage, done, total}",
+            "{folders?: bool (default true: also look through the browser's folders), limit?: 1..=10000 (default 100: entries listed per kind; the counts are complete)} — a background job (returns {job}; see job.status): what in the library needs looking after. Read only: it never changes a file or tag. Result {counts: {tracks, missing, stale, outdated, unanalysed, duplicates, key_disagreements, lacking}, missing (mixforge has a track whose file is gone), stale (the file changed since mixforge analysed it; a tag edit such as Mixed In Key's counts, and re-analysing settles it), outdated (analysed by another mixforge version), unanalysed (audio files in the folders neither mixforge nor djforge has analysed), duplicates ([{artist, title, paths}]: the same artist and title more than once), key_disagreements ([{path, title, mik, mixforge}]), lacking ([{path, title, lacks: [bpm|key|energy]}]), to_analyze (the stale, outdated and unanalysed files: give them to library.analyze), truncated (kinds with more than `limit`)}. Progress {stage, done, total}",
             always,
             health
         ),
@@ -390,6 +390,11 @@ pub struct LibraryState {
     prefs: Option<PathBuf>,
     /// The tracks taken out of djforge's library (kept beside the folders).
     removed: Removed,
+    /// The audio files in the folders (and below), as last looked through; the look under way;
+    /// when it started.
+    files: Option<Arc<Vec<String>>>,
+    scan: Option<std::thread::JoinHandle<Vec<String>>>,
+    scanned: Option<std::time::Instant>,
     /// The crates ([`super::dj_crates`]).
     pub(crate) crates: super::dj_crates::CrateStore,
 }
@@ -449,15 +454,58 @@ impl LibraryState {
         }))
     }
 
-    /// A read under way.
+    /// A read under way (of mixforge's or MIK's library, or the first look through the folders).
     pub(crate) fn loading(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || (self.files.is_none() && self.scan.is_some())
+    }
+
+    /// The folders the library looks through: the Music folder and the added ones.
+    fn roots(&self) -> Vec<PathBuf> {
+        self.music.iter().chain(self.added.iter()).cloned().collect()
+    }
+
+    /// The audio files in the folders, as last looked through (`None` before the first look ends).
+    pub(crate) fn files(&self) -> Option<Arc<Vec<String>>> {
+        self.files.clone()
+    }
+
+    /// Takes a finished look through the folders, and starts another every [`RESCAN`] (at once
+    /// when the folders changed).
+    fn refresh_files(&mut self) {
+        if self.scan.as_ref().is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(h) = self.scan.take()
+        {
+            match h.join() {
+                Ok(f) => self.files = Some(Arc::new(f)),
+                Err(_) => log::warn!("looking through the library's folders failed"),
+            }
+        }
+        let roots = self.roots();
+        if roots.is_empty() {
+            self.files = None;
+            return;
+        }
+        if self.scan.is_some() || self.scanned.is_some_and(|t| t.elapsed() < RESCAN) {
+            return;
+        }
+        self.scanned = Some(std::time::Instant::now());
+        let work = move || crate::file_access::unconfined(|| audio_in(&roots));
+        match std::thread::Builder::new().name("library-folders".into()).spawn(work) {
+            Ok(h) => self.scan = Some(h),
+            Err(e) => log::warn!("could not look through the library's folders: {e}"),
+        }
+    }
+
+    /// The folders changed: look through them again.
+    fn folders_changed(&mut self) {
+        self.scanned = None;
     }
 
     /// Takes a finished read, and starts another when the files changed and then stood still
     /// for [`SETTLE`] (at once when nothing was read yet). `look` checks the files now rather
     /// than at most every [`LOOK_EVERY`].
     pub(crate) fn refresh(&mut self, look: bool) {
+        self.refresh_files();
         if self.job.as_ref().is_some_and(|j| j.handle.is_finished())
             && let Some(job) = self.job.take()
         {
@@ -631,11 +679,11 @@ fn track_of(row: &db::TrackSummary) -> LibraryTrack {
 }
 
 /// What the libraries hold now (the last read while a new one runs), and whether a read is
-/// under way. Refused when the app set no mixforge library up.
+/// under way. Refused when the app set up neither mixforge's library nor any folders.
 fn library(e: &mut Engine, cmd: &str) -> Result<(Arc<Snapshot>, bool)> {
     let lib = &mut e.library;
-    if lib.db.is_none() {
-        return Err(bad(cmd, "mixforge's library isn't set up: djforge reads it when it runs as the app"));
+    if lib.db.is_none() && lib.roots().is_empty() {
+        return Err(bad(cmd, "the library isn't set up: djforge reads it (mixforge's and the Music folder) when it runs as the app"));
     }
     lib.refresh(true);
     let empty =
@@ -995,6 +1043,8 @@ struct Listing {
     long_hidden: usize,
     /// Tracks taken out of djforge's library that the listing hides.
     removed_hidden: usize,
+    /// Tracks the listing covers (searched and filtered or not) that nothing has analysed.
+    unanalysed: usize,
 }
 
 /// What a query needs of the engine, taken when it is asked; [`Prepared::run`] then does the
@@ -1013,6 +1063,8 @@ struct Prepared {
     removed: Arc<std::collections::HashSet<String>>,
     /// djforge's own analyses (its grid cache), for files mixforge hasn't analysed.
     own: Option<PathBuf>,
+    /// The audio files in the library's folders (the library lists them beside mixforge's).
+    files: Option<Arc<Vec<String>>>,
 }
 
 const SEARCH: &str = "library.search";
@@ -1052,7 +1104,8 @@ fn prepare(e: &mut Engine, cmd: &str, p: &Value) -> Result<Prepared> {
     };
     let removed = e.library.removed_keys();
     let own = e.grid_cache.as_ref().map(|g| g.0.clone());
-    Ok(Prepared { q, snap, loading, compatible, crate_list, removed, own })
+    let files = e.library.files();
+    Ok(Prepared { q, snap, loading, compatible, crate_list, removed, own, files })
 }
 
 impl Prepared {
@@ -1111,6 +1164,7 @@ impl Prepared {
         if let Some((_, entries)) = &self.crate_list {
             let tracks = entries.iter().map(|x| join(&x.path)).filter(|t| keeps(t)).collect();
             return Ok(Listing {
+                unanalysed: 0,
                 long_hidden: 0,
                 removed_hidden: 0,
                 tracks,
@@ -1122,10 +1176,16 @@ impl Prepared {
             });
         }
         let Some(folder) = &q.folder else {
-            let all: Vec<LibraryTrack> = snap.map(|s| s.tracks.iter().map(|t| join(&t.path)).collect()).unwrap_or_default();
+            // mixforge's tracks, and the folders' files it hasn't analysed.
+            let mut all: Vec<LibraryTrack> = snap.map(|s| s.tracks.iter().map(|t| join(&t.path)).collect()).unwrap_or_default();
+            if let Some(files) = &self.files {
+                all.extend(files.iter().filter(|f| snap.is_none_or(|s| !s.by_key.contains_key(&path_key(f)))).map(|f| join(f)));
+            }
             let (long_hidden, removed_hidden) = (hidden(all.iter(), q), removed_hidden(all.iter(), q));
+            let unanalysed = all.iter().filter(|t| !t.analysed && !t.removed).count();
             let tracks = all.into_iter().filter(|t| keeps(t)).collect();
             return Ok(Listing {
+                unanalysed,
                 long_hidden,
                 removed_hidden,
                 tracks,
@@ -1139,8 +1199,10 @@ impl Prepared {
         let (dirs, files, truncated) = crate::io::list_folder(folder, MAX_FOLDER_ENTRIES)?;
         let all: Vec<LibraryTrack> = files.iter().filter(|p| is_audio(p)).map(|p| join(&p.to_string_lossy())).collect();
         let (long_hidden, removed_hidden) = (hidden(all.iter(), q), removed_hidden(all.iter(), q));
+        let unanalysed = all.iter().filter(|t| !t.analysed && !t.removed).count();
         let tracks = all.into_iter().filter(|t| keeps(t)).collect();
         Ok(Listing {
+            unanalysed,
             long_hidden,
             removed_hidden,
             tracks,
@@ -1266,7 +1328,7 @@ fn page(rows: &[LibraryTrack], q: &Query) -> Vec<Value> {
 fn listed(l: &Listing, q: &Query, rows: Vec<Value>) -> Value {
     let mut out = json!({"source": if l.folder.is_some() { "folder" } else { "mixforge" }, "total": l.tracks.len(), "offset": q.offset,
         "rows": rows, "from_copy": l.from_copy, "loading": l.loading, "library_error": l.library_error, "mik_error": l.mik_error,
-        "long_hidden": l.long_hidden, "removed_hidden": l.removed_hidden});
+        "long_hidden": l.long_hidden, "removed_hidden": l.removed_hidden, "unanalysed": l.unanalysed});
     if let (Some((folder, dirs, truncated)), Some(o)) = (&l.folder, out.as_object_mut()) {
         let mut subs: Vec<(String, String)> = dirs
             .iter()
@@ -1386,12 +1448,52 @@ fn health(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let roots: Vec<PathBuf> = if folders { e.library.music.iter().chain(e.library.added.iter()).cloned().collect() } else { Vec::new() };
     let removed = e.library.removed_keys();
-    super::jobs::start(e, CMD, "health", move |ctx| health_scan(&snap, &removed, &roots, limit, ctx))
+    let own = e.grid_cache.as_ref().map(|g| g.0.clone());
+    super::jobs::start(e, CMD, "health", move |ctx| health_scan(&snap, &removed, own.as_deref(), &roots, limit, ctx))
 }
 
 /// An artist or title for comparing: lower case, letters and digits, single spaces.
 fn plain_words(s: &str) -> String {
     s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// Every track in the library (mixforge's and the folders' files) that neither mixforge nor
+/// djforge has analysed, those taken out of it left out: what `library.analyze {unanalysed}` does.
+pub(crate) fn unanalysed(e: &mut Engine, cmd: &str) -> Result<Vec<String>> {
+    let (snap, _) = library(e, cmd)?;
+    let removed = e.library.removed_keys();
+    let own = e.grid_cache.as_ref().map(|g| g.0.clone());
+    let files = e.library.files().unwrap_or_default();
+    Ok(files
+        .iter()
+        .filter(|f| {
+            let k = path_key(f);
+            !snap.by_key.contains_key(&k) && !removed.contains(&k) && own.as_deref().is_none_or(|c| super::grids::kept_for(c, f).is_none())
+        })
+        .cloned()
+        .collect())
+}
+
+/// How often the library's folders are looked through again.
+const RESCAN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The audio files in `roots` and below (at most [`HEALTH_MAX_FILES`]).
+fn audio_in(roots: &[PathBuf]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut todo: Vec<PathBuf> = roots.to_vec();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(dir) = todo.pop() {
+        if out.len() >= HEALTH_MAX_FILES {
+            break;
+        }
+        if !seen.insert(path_key(&dir.to_string_lossy())) {
+            continue;
+        }
+        let Ok((dirs, files, _)) = crate::io::list_folder(&dir, MAX_FOLDER_ENTRIES) else { continue };
+        out.extend(files.into_iter().filter(|f| is_audio(f)).map(|f| f.to_string_lossy().into_owned()));
+        todo.extend(dirs);
+    }
+    out
 }
 
 /// The audio files in `roots` and below (at most [`HEALTH_MAX_FILES`]), and whether that cut it short.
@@ -1417,6 +1519,7 @@ fn audio_below(roots: &[PathBuf], ctx: &super::jobs::JobCtx) -> (Vec<PathBuf>, b
 fn health_scan(
     snap: &Snapshot,
     removed: &std::collections::HashSet<String>,
+    own: Option<&Path>,
     roots: &[PathBuf],
     limit: usize,
     ctx: &super::jobs::JobCtx,
@@ -1477,7 +1580,8 @@ fn health_scan(
     for f in files {
         let path = f.to_string_lossy().into_owned();
         let key = path_key(&path);
-        if !snap.by_key.contains_key(&key) && !removed.contains(&key) && listed.insert(key) {
+        let djforge_has = own.is_some_and(|c| super::grids::kept_for(c, &path).is_some());
+        if !snap.by_key.contains_key(&key) && !removed.contains(&key) && !djforge_has && listed.insert(key) {
             unanalysed.push(json!(path));
         }
     }
@@ -1556,6 +1660,7 @@ fn add_folder(e: &mut Engine, p: &Value) -> Result<Value> {
     let added = !e.library.added.iter().any(|a| same_folder(a, &path));
     if added {
         e.library.added.push(path.clone());
+        e.library.folders_changed();
         save_folders(e, CMD)?;
     }
     Ok(json!({"path": path.display().to_string(), "added": added}))
@@ -1568,6 +1673,7 @@ fn remove_folder(e: &mut Engine, p: &Value) -> Result<Value> {
     e.library.added.retain(|a| !same_folder(a, &path));
     let removed = e.library.added.len() != before;
     if removed {
+        e.library.folders_changed();
         save_folders(e, CMD)?;
     }
     Ok(json!({"path": path.display().to_string(), "removed": removed}))

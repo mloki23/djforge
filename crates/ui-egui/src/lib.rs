@@ -744,6 +744,11 @@ impl SoundApp {
                 continue;
             };
             let state = s.get("state").and_then(Value::as_str).unwrap_or("");
+            if state == "running"
+                && let Some(p) = s.get("progress").and_then(|p| job_progress(kind, p))
+            {
+                self.ui.status = p;
+            }
             let name = job_name(kind);
             let note = match state {
                 "done" => Some(job_done(kind, s.get("result").unwrap_or(&Value::Null))),
@@ -755,9 +760,14 @@ impl SoundApp {
                 ended.push((*id, n));
             }
         }
+        let analysed = !ended.is_empty();
         for (id, note) in ended {
             self.jobs.retain(|j| j.0 != id);
             self.ui.status = note;
+        }
+        // An analysis or a health check ended: the library's rows are read again.
+        if analysed {
+            library_browser::reread(self);
         }
     }
 
@@ -1873,6 +1883,7 @@ fn job_name(kind: &str) -> &'static str {
         "plan" => "Set planning",
         "suggest" => "Track suggestions",
         "analyze" => "mixforge analysis",
+        "analyse" => "Track analysis",
         "health" => "Library health check",
         "prep" => "Track prep",
         "export" => "Set export",
@@ -1896,8 +1907,25 @@ fn job_done(kind: &str, r: &Value) -> String {
                 if failed > 0 { format!(", {failed} failed") } else { String::new() }
             )
         }
+        "analyse" => {
+            let count = |k: &str| r.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+            let (failed, left_out) = (count("failed"), count("left_out"));
+            format!(
+                "Analysed {} track(s){}{}",
+                r.get("analysed").and_then(Value::as_u64).unwrap_or(0),
+                if left_out > 0 { format!(", {left_out} long recording(s) left out") } else { String::new() },
+                if failed > 0 { format!(", {failed} couldn't be read") } else { String::new() }
+            )
+        }
         other => format!("{} finished", job_name(other)),
     }
+}
+
+/// The status line while a job runs: how far it has got, when it says.
+fn job_progress(kind: &str, p: &Value) -> Option<String> {
+    let (done, total) = (p.get("done").and_then(Value::as_u64)?, p.get("total").and_then(Value::as_u64)?);
+    let current = p.get("current").and_then(Value::as_str).filter(|c| !c.is_empty());
+    Some(format!("{}: {done} of {total}{} (DJ > Cancel Running Jobs stops it)", job_name(kind), current.map_or(String::new(), |c| format!(", {c}"))))
 }
 
 #[cfg(test)]

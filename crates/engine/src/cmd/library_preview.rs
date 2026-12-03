@@ -111,7 +111,7 @@ impl PreviewJob {
     /// Decodes and analyses the file as a deck load does (without mixforge's sidecar: its library
     /// row or nothing), for its waveform and sections.
     fn make(&self, cancel: &AtomicBool) -> std::result::Result<(f64, Vec<u8>, Vec<(f32, f32, String)>), String> {
-        let grids = self.grids.clone().map(|cache| super::grids::GridPlan { cache, analyse: false, beat_tracker: false });
+        let grids = self.grids.clone().map(|cache| super::grids::GridPlan { cache, analyse: false, beat_tracker: false, again: false });
         let plan =
             super::decks::LoadPlan { given: None, session_cues: None, library: self.library.clone(), hotcues: None, mik: None, stems: None, grids };
         let loaded = super::decks::read_track(&self.path, RATE, None, plan, cancel).map_err(|e| e.to_string())?;

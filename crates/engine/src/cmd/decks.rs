@@ -1056,7 +1056,7 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
         hotcues: e.hotcues.clone(),
         mik: super::library::mik_for(e, &path),
         stems: e.deck_stem_cache.clone(),
-        grids: e.grid_cache.clone().map(|(cache, beat_tracker)| super::grids::GridPlan { cache, analyse: true, beat_tracker }),
+        grids: e.grid_cache.clone().map(|(cache, beat_tracker)| super::grids::GridPlan { cache, analyse: true, beat_tracker, again: false }),
     };
     // The last load issued for a deck wins: earlier ones still running are told to stop.
     let generation = e.deck_generation.get(deck.index()).copied().unwrap_or(0).wrapping_add(1);

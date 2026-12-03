@@ -36,6 +36,11 @@ impl JobCtx {
     pub(crate) fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
     }
+
+    /// The flag the job is told to stop by (for work that polls it itself).
+    pub(crate) fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel
+    }
 }
 
 enum State {

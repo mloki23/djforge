@@ -145,6 +145,8 @@ pub struct Browser {
     /// listing hid.
     pub show_removed: bool,
     pub removed_hidden: usize,
+    /// Tracks the listing covers that nothing has analysed.
+    pub unanalysed: usize,
     /// The rows' cover art and waveform previews.
     pub previews: crate::library_preview::Previews,
 }
@@ -292,6 +294,7 @@ fn take(app: &mut SoundApp, r: soundcraft_engine::Result<Value>) {
                 .unwrap_or_default();
             b.stale_rows = v.get("loading").and_then(Value::as_bool).unwrap_or(false);
             b.long_hidden = v.get("long_hidden").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+            b.unanalysed = v.get("unanalysed").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
             b.removed_hidden = v.get("removed_hidden").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
             b.error = v.get("library_error").and_then(Value::as_str).map(|e| format!("mixforge's library: {e}"));
             // The selection stays on its track, or on the row asked for (a page turned by key).
@@ -415,6 +418,8 @@ enum Act {
     ToggleLong,
     /// The removed tracks listed (to put back), or the library again.
     ToggleRemoved,
+    /// Every track nothing has analysed, analysed by djforge in the background.
+    AnalyseAll,
     /// Tracks taken out of djforge's library (their files stay), or put back.
     RemoveTracks(Vec<String>),
     RestoreTracks(Vec<String>),
@@ -440,7 +445,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Sources, search and paging.
     ui.horizontal(|ui| {
         ui.add_space(6.0);
-        if tab(ui, "mixforge library", b.source == Source::Library, "What mixforge analysed (read only)") {
+        if tab(ui, "Library", b.source == Source::Library, "Every track: mixforge's and the audio files in your folders") {
             act = Some(Act::Source(Source::Library));
         }
         for r in &b.roots {
@@ -543,6 +548,17 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             };
             if ui.small_button(label).on_hover_text(tip).clicked() {
                 act = Some(Act::ToggleLong);
+            }
+        }
+        if !matches!(b.source, Source::Crate(_)) && !b.show_removed && b.unanalysed > 0 {
+            let n = b.unanalysed;
+            let busy = app.jobs.iter().any(|j| j.1 == "analyse");
+            if ui
+                .add_enabled(!busy, egui::Button::new(format!("Analyse {n} unanalysed")).small())
+                .on_hover_text("djforge's analysis of every track in the library not analysed yet: beat grid, key and energy, two at a time in the background (about 10 seconds each)")
+                .clicked()
+            {
+                act = Some(Act::AnalyseAll);
             }
         }
         if !matches!(b.source, Source::Crate(_)) && (b.removed_hidden > 0 || b.show_removed) {
@@ -728,8 +744,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                     ui.close();
                 }
                 if ui
-                    .button("Analyse with mixforge")
-                    .on_hover_text("Analyse it again: grid, key, loudness and sections (in the background)")
+                    .button("Analyse")
+                    .on_hover_text("djforge's analysis: beat grid, key, loudness and energy (in the background; again if it was done)")
                     .clicked()
                 {
                     act = Some(Act::Analyse(path.clone()));
@@ -904,6 +920,11 @@ fn apply(app: &mut SoundApp, a: Act) {
             b.selected = None;
         }
         Act::RemoveTracks(paths) => remove_tracks(app, paths),
+        Act::AnalyseAll => {
+            if let Err(e) = app.run("library.analyze", json!({"unanalysed": true})) {
+                app.ui.status = e;
+            }
+        }
         Act::RestoreTracks(paths) => {
             let n = paths.len();
             match app.run("library.restore_tracks", json!({"paths": paths})) {
@@ -924,7 +945,7 @@ fn apply(app: &mut SoundApp, a: Act) {
         }
         Act::AddFolder => add_folder(app),
         Act::Analyse(path) => {
-            if let Err(e) = app.run("library.analyze", json!({"paths": [path]})) {
+            if let Err(e) = app.run("library.analyze", json!({"paths": [path], "force": true})) {
                 app.ui.status = e;
             }
         }

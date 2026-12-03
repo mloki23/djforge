@@ -541,22 +541,23 @@ fn tracks_removed_from_djforge_leave_its_listings_and_come_back_with_the_files_u
     let mut e = engine();
     e.set_library(db.clone());
     e.set_library_folders(Some(music.clone()), Some(prefs.clone()));
-    assert_eq!(ask(&mut e, "library.list", json!({}))["total"], 6);
+    // mixforge's six and the Music folder's loose file.
+    assert_eq!(ask(&mut e, "library.list", json!({}))["total"], 7);
     // Ocean Drive (any spelling of its path) and the loose file go.
     let v = run(&mut e, "library.remove_tracks", json!({"paths": [paths[0].to_uppercase(), loose]}));
     assert_eq!((v["removed"].as_u64(), v["total"].as_u64()), (Some(2), Some(2)));
     assert_eq!(run(&mut e, "library.remove_tracks", json!({"paths": paths[0]}))["removed"], 0, "once");
     let v = ask(&mut e, "library.list", json!({}));
-    assert_eq!((v["total"].as_u64(), v["removed_hidden"].as_u64()), (Some(5), Some(1)));
+    assert_eq!((v["total"].as_u64(), v["removed_hidden"].as_u64()), (Some(5), Some(2)));
     assert!(!titles(&v).contains(&"Ocean Drive".to_string()));
     assert_eq!(ask(&mut e, "library.search", json!({"query": "ocean"}))["removed_hidden"], 1, "the search counts it");
     let folder = json!({"source": "folder", "folder": music.to_string_lossy()});
     assert_eq!(ask(&mut e, "library.list", folder.clone())["total"], 0, "gone from its folder too");
     // Shown on asking, and only them.
     let v = ask(&mut e, "library.list", json!({"removed": "only"}));
-    assert_eq!(titles(&v), ["Ocean Drive"]);
-    assert_eq!(v["rows"][0]["removed"], true);
-    assert_eq!(ask(&mut e, "library.list", json!({"removed": "show"}))["total"], 6);
+    assert_eq!(titles(&v), ["loose", "Ocean Drive"]);
+    assert!(v["rows"].as_array().unwrap().iter().all(|r| r["removed"] == true));
+    assert_eq!(ask(&mut e, "library.list", json!({"removed": "show"}))["total"], 7);
     assert!(err(&mut e, "library.list", json!({"removed": "maybe"})).contains("removed"));
     // A crate the DJ put it in still lists it.
     e.set_crates_file(dir.0.join("config").join("djforge-crates-test.json"));
@@ -587,4 +588,68 @@ fn tracks_removed_from_djforge_leave_its_listings_and_come_back_with_the_files_u
         assert_eq!(stamp(&p), at, "{p}");
     }
     assert_eq!(std::fs::read(&db).unwrap(), db_bytes);
+}
+
+/// A four-to-the-floor track at `bpm`: kicks on every beat, `bars` bars from half a second in.
+fn kicks(dir: &Path, name: &str, bpm: f64, bars: usize) -> String {
+    let rate = 44_100.0;
+    let beat = 60.0 / bpm;
+    let frames = ((0.5 + bars as f64 * 4.0 * beat + 1.0) * rate) as usize;
+    let mut y = vec![0.0f32; frames];
+    for b in 0..bars * 4 {
+        let at = ((0.5 + b as f64 * beat) * rate) as usize;
+        let mut ph = 0.0f64;
+        for i in 0..(0.25 * rate) as usize {
+            let t = i as f64 / rate;
+            ph += std::f64::consts::TAU * (50.0 + 100.0 * (-t * 30.0).exp()) / rate;
+            if let Some(v) = y.get_mut(at + i) {
+                *v += (ph.sin() * (-t * 12.0).exp() * (t * 2000.0).min(1.0) * 0.6) as f32;
+            }
+        }
+    }
+    let buf = AudioBuffer { sample_rate: 44_100, channels: vec![y.clone(), y] };
+    let mut bytes = wav_float_header(2, 44_100, frames as u64).unwrap();
+    bytes.extend(buf.interleaved().iter().flat_map(|x| x.to_le_bytes()));
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn the_library_holds_the_folders_files_and_djforge_analyses_the_unanalysed_ones() {
+    let dir = Scratch::new("own-library");
+    let music = dir.0.join("Music");
+    std::fs::create_dir_all(music.join("New")).unwrap();
+    let a = kicks(&music, "a.wav", 128.0, 24);
+    let b = kicks(&music.join("New"), "b.wav", 140.0, 24);
+    let mut e = engine();
+    // No mixforge: the library is the Music folder's files (and below).
+    e.set_library_folders(Some(music.clone()), None);
+    let v = ask(&mut e, "library.list", json!({"sort": "name"}));
+    assert_eq!((v["total"].as_u64(), v["unanalysed"].as_u64(), v["library_error"].as_str()), (Some(2), Some(2), None), "{v}");
+    assert!(v["rows"].as_array().unwrap().iter().all(|r| r["analysed"] == false));
+    // djforge's analysis needs its cache (the app's).
+    assert!(err(&mut e, "library.analyze", json!({"unanalysed": true})).contains("cache"));
+    e.set_grid_cache(dir.0.join("grids"), false);
+    let started = run(&mut e, "library.analyze", json!({"unanalysed": true}));
+    let s = job(&mut e, &started);
+    assert_eq!(s["state"], "done", "{s}");
+    let r = &s["result"];
+    assert_eq!((r["analysed"].as_u64(), r["failed"].as_array().map(Vec::len)), (Some(2), Some(0)), "{r}");
+    let v = ask(&mut e, "library.list", json!({"sort": "bpm"}));
+    assert_eq!(v["unanalysed"], 0, "{v}");
+    let rows = v["rows"].as_array().unwrap();
+    let bpm = |p: &str| rows.iter().find(|r| r["path"] == p).and_then(|r| r["bpm"].as_f64()).unwrap();
+    assert!((bpm(&a) - 128.0).abs() < 0.02 && (bpm(&b) - 140.0).abs() < 0.02, "{v}");
+    assert!(rows.iter().all(|r| r["analysed"] == true && r["energy_source"] == "djforge"));
+    // Nothing left to do; a path given is analysed again only with `force`.
+    assert!(err(&mut e, "library.analyze", json!({"unanalysed": true})).contains("every track"));
+    let started = run(&mut e, "library.analyze", json!({"paths": [a]}));
+    let s = job(&mut e, &started);
+    assert_eq!(s["result"]["analysed"], 1, "kept: {s}");
+    assert!(err(&mut e, "library.analyze", json!({"paths": [a], "with": "rekordbox"})).contains("with"));
+    // The health scan counts them analysed.
+    let started = run(&mut e, "library.health", json!({}));
+    let r = job(&mut e, &started)["result"].clone();
+    assert_eq!(r["counts"]["unanalysed"], 0, "{r}");
 }

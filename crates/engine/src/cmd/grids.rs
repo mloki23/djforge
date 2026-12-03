@@ -24,6 +24,8 @@ pub(crate) struct GridPlan {
     pub(crate) analyse: bool,
     /// The beat tracker may guide the analysis (when its model is found).
     pub(crate) beat_tracker: bool,
+    /// Analyse even a file with an analysis kept.
+    pub(crate) again: bool,
 }
 
 impl crate::Engine {
@@ -141,7 +143,9 @@ pub(crate) fn analysis_for(
     rate: f64,
     cancel: &AtomicBool,
 ) -> Option<Analysis> {
-    if let Some(a) = stamp.and_then(|s| kept(&plan.cache, path, s)) {
+    if !plan.again
+        && let Some(a) = stamp.and_then(|s| kept(&plan.cache, path, s))
+    {
         return Some(a);
     }
     if !plan.analyse {
@@ -180,6 +184,88 @@ pub(crate) fn kept_for(cache: &Path, path: &str) -> Option<Analysis> {
     kept(cache, path, crate::io::size_and_mtime(path)?)
 }
 
+/// Files longer than this (s) are DJ mixes or recordings: the analysis leaves them out (an hour
+/// decoded is over a gigabyte).
+const LONG_S: f64 = soundcraft_dsp::beatgrid::LONG_RECORDING_S;
+/// Files analysed side by side (each runs the beat tracker on threads of its own).
+const WORKERS: usize = 2;
+
+/// One file's analysis for the job: `Ok(Some(row))` analysed (or kept already), `Ok(None)` left
+/// out (a long recording), `Err` why it couldn't be.
+fn analyse_file(plan: &GridPlan, path: &str, cancel: &AtomicBool) -> Result<Option<Value>, String> {
+    let stamp = crate::io::size_and_mtime(path).ok_or("no such file")?;
+    let row = |a: &Analysis| {
+        json!({"path": path, "bpm": a.grid.as_ref().map(|g| g.bpm), "first_downbeat": a.grid.as_ref().map(|g| g.first_downbeat),
+            "steady": a.grid.as_ref().map(|g| g.steady), "key": a.key.as_ref().map(|k| &k.0), "energy": a.energy.map(|e| e.level),
+            "lufs": a.energy.map(|e| e.lufs)})
+    };
+    if !plan.again
+        && let Some(a) = kept(&plan.cache, path, stamp)
+    {
+        return Ok(Some(row(&a)));
+    }
+    let bytes = crate::io::read_file(path).map_err(|e| e.to_string())?;
+    let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("audio");
+    let ext = Path::new(path).extension().and_then(|x| x.to_str()).map(str::to_ascii_lowercase);
+    if soundcraft_audio_io::probe(&bytes, ext.as_deref()).is_ok_and(|i| i.duration_secs() > LONG_S) {
+        return Ok(None);
+    }
+    const RATE: u32 = 44_100;
+    let decoded = crate::io::decode_import_as(name, &bytes, RATE, false).map_err(|e| e.to_string())?;
+    drop(bytes);
+    let (buf, _) = decoded.into_parts();
+    let a = analysis_for(plan, path, Some(stamp), &buf.channels, f64::from(RATE), cancel).ok_or("nothing to analyse in it")?;
+    Ok(Some(row(&a)))
+}
+
+/// Analyses `paths` with djforge's own analysis, [`WORKERS`] at a time: the job's progress
+/// {stage, done, total, current, failed}, its result {analysed, left_out (long recordings),
+/// failed: [{path, error}], tracks: [{path, bpm, first_downbeat, steady, key, energy, lufs}]}.
+pub(crate) fn analyse_job(ctx: &super::jobs::JobCtx, plan: &GridPlan, paths: &[String]) -> crate::Result<Value> {
+    let total = paths.len();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let out: std::sync::Mutex<(Vec<Value>, Vec<Value>, Vec<String>)> = std::sync::Mutex::new((Vec::new(), Vec::new(), Vec::new()));
+    let say = |current: &str| {
+        let failed = out.lock().map_or(0, |o| o.1.len());
+        ctx.progress(json!({"stage": "analysing", "done": done.load(Ordering::Relaxed), "total": total, "current": current, "failed": failed}));
+    };
+    say("");
+    std::thread::scope(|s| {
+        for _ in 0..WORKERS.min(total) {
+            s.spawn(|| {
+                loop {
+                    if ctx.cancelled() {
+                        return;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(path) = paths.get(i) else { return };
+                    let name = Path::new(path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+                    say(&name);
+                    let r = analyse_file(plan, path, ctx.cancel_flag());
+                    if ctx.cancelled() {
+                        return;
+                    }
+                    if let Ok(mut o) = out.lock() {
+                        match r {
+                            Ok(Some(row)) => o.0.push(row),
+                            Ok(None) => o.2.push(path.clone()),
+                            Err(error) => o.1.push(json!({"path": path, "error": error})),
+                        }
+                    }
+                    done.fetch_add(1, Ordering::Relaxed);
+                    say(&name);
+                }
+            });
+        }
+    });
+    if ctx.cancelled() {
+        return Err(crate::EngineError::Io("cancelled".into()));
+    }
+    let (tracks, failed, left_out) = out.into_inner().unwrap_or_default();
+    Ok(json!({"analysed": tracks.len(), "left_out": left_out, "failed": failed, "tracks": tracks}))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -206,7 +292,7 @@ mod tests {
         keep(&dir, "C:\\Music\\a.mp3", (10, 20), &a, true);
         assert_eq!(kept(&dir, "c:/music/A.mp3", (10, 20)), Some(a.clone()), "any spelling of the path");
         assert_eq!(kept(&dir, "C:\\Music\\a.mp3", (11, 20)), None, "the file changed");
-        let plan = GridPlan { cache: dir.clone(), analyse: false, beat_tracker: false };
+        let plan = GridPlan { cache: dir.clone(), analyse: false, beat_tracker: false, again: false };
         assert_eq!(analysis_for(&plan, "C:\\Music\\a.mp3", Some((10, 20)), &[], 44_100.0, &AtomicBool::new(false)), Some(a));
         assert_eq!(analysis_for(&plan, "C:\\Music\\b.mp3", Some((10, 20)), &[], 44_100.0, &AtomicBool::new(false)), None, "none kept, none made");
         // A beatless file: its key and energy are kept without a grid.

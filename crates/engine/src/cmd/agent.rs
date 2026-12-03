@@ -156,7 +156,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Analyse Library Tracks",
             [],
             None,
-            "{paths: [paths], force?: bool (analyse again even when mixforge has it), sections?: bool (default true: also all-in-one's sections, which runs in WSL and is slow)} — a background job (returns {job}; see job.status, job.cancel): mixforge's analysis of the files (BPM, beat grid, key, loudness, sections), stored in mixforge's own library as `mixforge analyze` does. Progress {stage, done, total, current, failed}; result {analysed, failed: [{path, error}], tracks: [{path, title, bpm, camelot, …}]}. library.health lists the files that need it. Music files are only read",
+            "{paths?: [paths], unanalysed?: bool (instead of paths: every track in the library neither djforge nor mixforge has analysed, those taken out of it left out), force?: bool (analyse again what is analysed already), with?: djforge|mixforge (default djforge), sections?: bool (mixforge only; default true: also all-in-one's sections, which runs in WSL and is slow)} — a background job (returns {job}; see job.status, job.cancel). djforge: its own analysis (beat grid, guided by the beat_this beat tracker when its model is installed; key; loudness; energy level), two files at a time, kept in its analysis cache (the decks and the library use it); recordings over 15 minutes (DJ mixes) are left out; result {analysed, left_out, failed: [{path, error}], tracks: [{path, bpm, first_downbeat, steady, key, energy, lufs}]}. mixforge: its analysis through its sidecar, stored in mixforge's own library as `mixforge analyze` does; result {analysed, failed, tracks: [{path, title, bpm, camelot, …}]}. Progress {stage, done, total, current, failed}. library.health lists the files that need it. Music files are only read",
             always,
             analyze
         ),
@@ -277,14 +277,33 @@ fn default_plan_path(source: Option<&str>) -> Result<String> {
 }
 
 fn analyze(e: &mut Engine, p: &Value) -> Result<Value> {
-    let paths = paths_param(ANALYZE, p, "paths")?;
+    let unanalysed = bool_param(ANALYZE, p, "unanalysed", Some(false))?;
+    let mut paths = paths_param(ANALYZE, p, "paths")?;
+    if unanalysed {
+        paths.extend(super::library::unanalysed(e, ANALYZE)?);
+        if paths.is_empty() {
+            return Err(bad(ANALYZE, "every track in the library is analysed"));
+        }
+    }
     if paths.is_empty() {
-        return Err(bad(ANALYZE, "`paths` required: the files to analyse (library.health lists the ones that need it)"));
+        return Err(bad(ANALYZE, "`paths` required: the files to analyse (or `unanalysed`: every track not analysed yet)"));
     }
     let paths: Vec<String> = paths.iter().map(|s| readable(ANALYZE, s)).collect::<Result<_>>()?;
     let force = bool_param(ANALYZE, p, "force", Some(false))?;
-    let sections = bool_param(ANALYZE, p, "sections", Some(true))?;
-    start_op(e, ANALYZE, "analyze", "analyze", json!({"paths": paths, "force": force, "sections": sections}))
+    match str_param(p, "with") {
+        None | Some("djforge") => {
+            let Some((cache, beat_tracker)) = e.grid_cache.clone() else {
+                return Err(bad(ANALYZE, "djforge's analysis cache isn't set up: djforge keeps its analyses when it runs as the app"));
+            };
+            let plan = super::grids::GridPlan { cache, analyse: true, beat_tracker, again: force };
+            super::jobs::start(e, ANALYZE, "analyse", move |ctx| super::grids::analyse_job(ctx, &plan, &paths))
+        }
+        Some("mixforge") => {
+            let sections = bool_param(ANALYZE, p, "sections", Some(true))?;
+            start_op(e, ANALYZE, "analyze", "analyze", json!({"paths": paths, "force": force, "sections": sections}))
+        }
+        Some(_) => Err(bad(ANALYZE, "`with` must be djforge or mixforge")),
+    }
 }
 
 #[cfg(test)]
@@ -337,7 +356,7 @@ mod tests {
         };
         assert_eq!(s["state"], "done");
         {
-            let v = e.execute("library.analyze", &json!({"paths": [track]})).unwrap();
+            let v = e.execute("library.analyze", &json!({"paths": [track], "with": "mixforge"})).unwrap();
             wait(&mut e, &v)
         };
         let calls = seen.lock().unwrap().clone();

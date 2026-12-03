@@ -127,7 +127,7 @@ fn an_agent_searches_suggests_plans_and_checks_the_library_through_mcp() {
     let v = tool(&mut s, "library_health", json!({"folders": false}));
     assert_eq!(v["counts"]["tracks"], 3);
     // A job that outlasts the wait comes back running; job_status waits again; cancel_job stops it.
-    let v = tool(&mut s, "analyze_tracks", json!({"paths": [paths[2]], "wait_seconds": 0.2}));
+    let v = tool(&mut s, "analyze_tracks", json!({"paths": [paths[2]], "with": "mixforge", "wait_seconds": 0.2}));
     let job = v["job"].as_u64().unwrap_or_else(|| panic!("{v}"));
     assert_eq!(v["state"], "running");
     assert_eq!(tool(&mut s, "job_status", json!({"job": job, "wait_seconds": 0.1}))["progress"]["stage"], "analysing");
