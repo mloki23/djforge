@@ -34,12 +34,15 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/mloki23/djforge/issues" />
 
     <StandardDirectory Id="ProgramFiles6432Folder">
-      <Directory Id="INSTALLFOLDER" Name="djforge" />
+      <Directory Id="INSTALLFOLDER" Name="djforge">
+        <Directory Id="MODELSFOLDER" Name="models" />
+      </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
 
     <Feature Id="Main" Title="djforge" Level="1">
       <ComponentGroupRef Id="DjforgeFiles" />
+      <ComponentGroupRef Id="DjforgeModels" />
     </Feature>
   </Package>
 
@@ -101,6 +104,15 @@
         <File Id="LicenseMit" Source="$(var.DocDir)\LICENSE-MIT" KeyPath="yes" />
         <File Id="LicenseApache" Source="$(var.DocDir)\LICENSE-APACHE" />
         <File Id="Notice" Source="$(var.DocDir)\NOTICE" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- The beat tracker's model (beat_this, CPJKU: MIT; exported to ONNX by
+         tools/beat_model/export.py), found beside djforge.exe in models\, with its licence. -->
+    <ComponentGroup Id="DjforgeModels" Directory="MODELSFOLDER">
+      <Component Id="BeatModel" Guid="6C2E8F41-3B7D-4D52-9A0E-5F1B2C7D8E93">
+        <File Id="BeatThisOnnx" Source="$(var.BinDir)\models\beat_this.onnx" KeyPath="yes" />
+        <File Id="BeatThisLicense" Source="$(var.BinDir)\models\beat_this-LICENSE.txt" />
       </Component>
     </ComponentGroup>
   </Fragment>

@@ -5,7 +5,7 @@
 .DESCRIPTION
   Produces, in $env:DIST (default: dist/release):
     djforge-<version>-windows-<arch>.msi            per-machine installer (WiX v5)
-    djforge-<version>-windows-<arch>-portable.zip   djforge.exe + djforge-cli.exe
+    djforge-<version>-windows-<arch>-portable.zip   djforge.exe + djforge-cli.exe + models\
 
   The binaries link the C runtime statically (+crt-static), so neither the MSI nor the portable
   zip needs the Visual C++ redistributable. Signing is delegated to sign.ps1 (skipped with a
@@ -21,7 +21,9 @@
 #>
 param(
   [ValidateSet('x64', 'x86', 'arm64')] [string] $Arch = 'x64',
-  [switch] $SkipBuild
+  [switch] $SkipBuild,
+  # The beat tracker's ONNX model (tools/beat_model/export.py writes it here by default).
+  [string] $BeatModel = (Join-Path $env:LOCALAPPDATA 'djforge\models\beat_this.onnx')
 )
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -87,6 +89,11 @@ $Stage = Join-Path $TargetDir "windows-package\$Arch"
 Remove-Item -Recurse -Force $Stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 Copy-Item (Join-Path $Bin 'djforge.exe'), (Join-Path $Bin 'djforge-cli.exe') $Stage
+# The beat tracker's model ships beside the app (models\), with its licence.
+if (-not (Test-Path $BeatModel)) { throw "no beat tracker model at ${BeatModel}: export it with tools/beat_model/export.py, or pass -BeatModel" }
+New-Item -ItemType Directory -Force -Path (Join-Path $Stage 'models') | Out-Null
+Copy-Item $BeatModel (Join-Path $Stage 'models\beat_this.onnx')
+Copy-Item (Join-Path $Root 'packaging\notices\beat_this-LICENSE.txt') (Join-Path $Stage 'models')
 
 & (Join-Path $PSScriptRoot 'sign.ps1') (Join-Path $Stage 'djforge.exe') (Join-Path $Stage 'djforge-cli.exe')
 
@@ -106,6 +113,7 @@ $Portable = Join-Path $TargetDir "windows-package\djforge-$Version-windows-$Arch
 Remove-Item -Recurse -Force $Portable -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $Portable | Out-Null
 Copy-Item (Join-Path $Stage '*.exe') $Portable
+Copy-Item -Recurse (Join-Path $Stage 'models') $Portable
 foreach ($f in 'README.md', 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md') {
   $p = Join-Path $Root $f
   if (Test-Path $p) { Copy-Item $p $Portable }
