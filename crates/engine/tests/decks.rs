@@ -695,3 +695,67 @@ fn beat_fx_commands_queue_their_controls_and_refuse_bad_values() {
     let mut off = Engine::default();
     assert!(off.execute("deck.fx_on", &json!({})).is_err());
 }
+
+/// A four-to-the-floor track: kicks (a falling sine sweep) on every beat at `bpm` from `start`
+/// seconds, `bars` bars, a hat on each off-beat.
+fn kick_track(dir: &Path, name: &str, bpm: f64, start: f64, bars: usize) -> PathBuf {
+    let rate = f64::from(RATE);
+    let beat = 60.0 / bpm;
+    let frames = ((start + bars as f64 * 4.0 * beat + 1.0) * rate) as usize;
+    let mut y = vec![0.0f32; frames];
+    let mut seed = 3u64;
+    for b in 0..bars * 4 {
+        let at = ((start + b as f64 * beat) * rate) as usize;
+        let mut ph = 0.0f64;
+        for i in 0..(0.25 * rate) as usize {
+            let t = i as f64 / rate;
+            ph += std::f64::consts::TAU * (50.0 + 100.0 * (-t * 30.0).exp()) / rate;
+            if let Some(v) = y.get_mut(at + i) {
+                *v += (ph.sin() * (-t * 12.0).exp() * (t * 2000.0).min(1.0) * 0.6) as f32;
+            }
+        }
+        let off = at + (beat / 2.0 * rate) as usize;
+        for i in 0..(0.04 * rate) as usize {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            if let Some(v) = y.get_mut(off + i) {
+                *v += (((seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * (-(i as f64) / (0.01 * rate)).exp() * 0.15) as f32;
+            }
+        }
+    }
+    let buf = AudioBuffer { sample_rate: RATE, channels: vec![y.clone(), y] };
+    let mut bytes = wav_float_header(2, RATE, frames as u64).unwrap();
+    bytes.extend(buf.interleaved().iter().flat_map(|x| x.to_le_bytes()));
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+#[test]
+fn a_track_mixforge_has_no_grid_of_gets_djforges_own_kept_for_the_next_load() {
+    let dir = Scratch::new("own-grid");
+    let path = kick_track(&dir.0, "kicks.wav", 132.0, 0.75, 40);
+    let mut e = engine();
+    // Without a grid cache (no app): no grid of djforge's own.
+    run(&mut e, "deck.load", json!({"path": path}));
+    assert_eq!(wait(&mut e)[0]["grid"], Value::Null);
+    let cache = dir.0.join("grids");
+    e.set_grid_cache(cache.clone(), false);
+    run(&mut e, "deck.load", json!({"path": path, "deck": "b"}));
+    let v = &wait(&mut e)[0];
+    assert_eq!((v["grid"].as_str(), v["analysis_error"].as_str()), (Some("djforge"), None), "mixforge isn't set up: nothing to say {v}");
+    assert!((v["bpm"].as_f64().unwrap() - 132.0).abs() < 0.02, "{v}");
+    let t = e.deck_tracks[1].clone().unwrap();
+    let g = t.grid.as_ref().unwrap();
+    let beat = 60.0 / 132.0 * f64::from(RATE);
+    let off = (g.first() - 0.75 * f64::from(RATE)) / beat;
+    assert!((off - off.round()).abs() * beat < 0.01 * f64::from(RATE), "on the kicks: {} beats from the first", off);
+    // Kept: the next load takes it (an analysis that fails would show otherwise).
+    assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+    run(&mut e, "deck.load", json!({"path": path, "deck": "a"}));
+    assert_eq!(wait(&mut e)[0]["grid"], "djforge");
+    // mixforge failing on it is said, though djforge's grid is used.
+    e.set_analyse(Arc::new(|_: &str, _: &dyn Fn() -> bool| Err("mixforge fell over".to_string())));
+    run(&mut e, "deck.load", json!({"path": path, "deck": "a"}));
+    let v = &wait(&mut e)[0];
+    assert_eq!((v["grid"].as_str(), v["analysis_error"].as_str()), (Some("djforge"), Some("mixforge fell over")));
+}

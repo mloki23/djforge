@@ -260,6 +260,8 @@ pub struct Engine {
     pub(crate) deck_stem_cache: Option<std::path::PathBuf>,
     /// Where the library browser's track previews are kept (`library_preview`).
     pub(crate) preview_cache: Option<std::path::PathBuf>,
+    /// djforge's own beat grids ([`cmd::grids`]); none: the decks don't make grids of their own.
+    pub(crate) grid_cache: Option<(std::path::PathBuf, bool)>,
     /// What a stopped deck's Play starts on while the other plays (quantise on): free, beat,
     /// bar or phrase.
     pub play_start: String,
@@ -326,6 +328,7 @@ impl Engine {
             deck_seq: Default::default(),
             deck_stem_cache: None,
             preview_cache: None,
+            grid_cache: None,
             play_start: "bar".into(),
             hotcue_seq: 0,
             live_rec: Default::default(),

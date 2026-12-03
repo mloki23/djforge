@@ -1,0 +1,17 @@
+[package]
+name = "soundcraft-beats"
+description = "djforge's beat grids: the built-in analysis guided by the beat_this neural beat tracker (MIT), run with tract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+soundcraft-dsp.workspace = true
+log.workspace = true
+rustfft.workspace = true
+tract-onnx.workspace = true
+
+[lints]
+workspace = true

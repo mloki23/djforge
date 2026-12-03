@@ -120,4 +120,8 @@ pub fn set_up_library(engine: &mut Engine) {
     if let Ok(dir) = crate::cmd::library_preview::default_cache() {
         engine.set_preview_cache(dir);
     }
+    // djforge's own beat grids, for tracks mixforge hasn't analysed (or when it isn't set up).
+    if let Ok(dir) = crate::cmd::grids::default_cache() {
+        engine.set_grid_cache(dir, true);
+    }
 }

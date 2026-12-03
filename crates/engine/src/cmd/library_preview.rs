@@ -36,6 +36,8 @@ pub struct PreviewJob {
     library: Option<PathBuf>,
     hotcues: Option<PathBuf>,
     cache: Option<PathBuf>,
+    /// djforge's own grids (only kept ones are taken: a preview never analyses).
+    grids: Option<PathBuf>,
 }
 
 impl Engine {
@@ -51,6 +53,7 @@ impl Engine {
             library: self.library.db().map(std::path::Path::to_path_buf),
             hotcues: self.hotcues.clone(),
             cache: self.preview_cache.clone(),
+            grids: self.grid_cache.as_ref().map(|g| g.0.clone()),
         }
     }
 }
@@ -82,7 +85,10 @@ impl PreviewJob {
             Some(super::library::FromLibrary::Fresh(a)) => {
                 super::dj::grid_of(&a).map_or_else(|| "none".to_string(), |(b, f)| format!("{b:.4} {f:.4}"))
             }
-            _ => "none".to_string(),
+            _ => match self.grids.as_deref().and_then(|c| super::grids::kept_for(c, &self.path)) {
+                Some(g) => format!("{:.4} {:.4} own", g.bpm, g.first_downbeat),
+                None => "none".to_string(),
+            },
         };
         let cached = file.as_ref().and_then(|f| self.cached(f, stamp, &grid));
         let (duration_s, peaks, mut sections) = match cached {
@@ -105,7 +111,9 @@ impl PreviewJob {
     /// Decodes and analyses the file as a deck load does (without mixforge's sidecar: its library
     /// row or nothing), for its waveform and sections.
     fn make(&self, cancel: &AtomicBool) -> std::result::Result<(f64, Vec<u8>, Vec<(f32, f32, String)>), String> {
-        let plan = super::decks::LoadPlan { given: None, session_cues: None, library: self.library.clone(), hotcues: None, mik: None, stems: None };
+        let grids = self.grids.clone().map(|cache| super::grids::GridPlan { cache, analyse: false, beat_tracker: false });
+        let plan =
+            super::decks::LoadPlan { given: None, session_cues: None, library: self.library.clone(), hotcues: None, mik: None, stems: None, grids };
         let loaded = super::decks::read_track(&self.path, RATE, None, plan, cancel).map_err(|e| e.to_string())?;
         let t = &loaded.track;
         let frames = t.frames().max(1) as f64;
@@ -183,7 +191,7 @@ fn peaks(channels: &[&[f32]]) -> Vec<u8> {
 }
 
 /// FNV-1a: the cache's file name for a path (the same on every run).
-fn fnv(s: &str) -> u64 {
+pub(crate) fn fnv(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
 

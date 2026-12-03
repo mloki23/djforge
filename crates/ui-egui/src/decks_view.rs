@@ -1002,6 +1002,7 @@ fn grid_source(from: &str) -> &'static str {
         "given" => "grid set by hand",
         "library" => "grid from mixforge's library",
         "mixforge" => "grid analysed by mixforge",
+        "djforge" => "grid analysed by djforge",
         "tag" => "grid from the BPM tag",
         _ => "beat grid",
     }
