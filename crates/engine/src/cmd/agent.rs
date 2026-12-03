@@ -220,7 +220,9 @@ fn suggest(e: &mut Engine, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => 25,
         Some(v) => v.as_u64().filter(|n| (1..=200).contains(n)).ok_or_else(|| bad(SUGGEST, "`limit` must be 1..=200"))?,
     };
-    let args = json!({"from": from, "set": set, "direction": direction, "limit": limit});
+    // Tracks taken out of djforge's library aren't suggested.
+    let exclude = e.library.removed_paths().to_vec();
+    let args = json!({"from": from, "set": set, "direction": direction, "limit": limit, "exclude": exclude});
     start_op(e, SUGGEST, "suggest", "suggest", args)
 }
 

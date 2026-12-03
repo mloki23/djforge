@@ -527,3 +527,64 @@ fn listings_filter_by_tempo_key_energy_and_status() {
     let v = ask(&mut e, "library.list", json!({"source": "folder", "folder": dir.0, "status": "unanalysed"}));
     assert_eq!(v["rows"].as_array().unwrap().iter().map(|r| r["path"].as_str().unwrap()).collect::<Vec<_>>(), [plain.as_str()]);
 }
+
+#[test]
+fn tracks_removed_from_djforge_leave_its_listings_and_come_back_with_the_files_untouched() {
+    let dir = Scratch::new("removed");
+    let (db, paths) = library(&dir.0);
+    let music = dir.0.join("Music");
+    std::fs::create_dir_all(&music).unwrap();
+    let loose = wav(&music, "loose.wav", 1.0);
+    let prefs = dir.0.join("config").join("library-folders.json");
+    let before: Vec<(String, (i64, i64))> = paths.iter().chain([&loose]).map(|p| (p.clone(), stamp(p))).collect();
+    let db_bytes = std::fs::read(&db).unwrap();
+    let mut e = engine();
+    e.set_library(db.clone());
+    e.set_library_folders(Some(music.clone()), Some(prefs.clone()));
+    assert_eq!(ask(&mut e, "library.list", json!({}))["total"], 6);
+    // Ocean Drive (any spelling of its path) and the loose file go.
+    let v = run(&mut e, "library.remove_tracks", json!({"paths": [paths[0].to_uppercase(), loose]}));
+    assert_eq!((v["removed"].as_u64(), v["total"].as_u64()), (Some(2), Some(2)));
+    assert_eq!(run(&mut e, "library.remove_tracks", json!({"paths": paths[0]}))["removed"], 0, "once");
+    let v = ask(&mut e, "library.list", json!({}));
+    assert_eq!((v["total"].as_u64(), v["removed_hidden"].as_u64()), (Some(5), Some(1)));
+    assert!(!titles(&v).contains(&"Ocean Drive".to_string()));
+    assert_eq!(ask(&mut e, "library.search", json!({"query": "ocean"}))["removed_hidden"], 1, "the search counts it");
+    let folder = json!({"source": "folder", "folder": music.to_string_lossy()});
+    assert_eq!(ask(&mut e, "library.list", folder.clone())["total"], 0, "gone from its folder too");
+    // Shown on asking, and only them.
+    let v = ask(&mut e, "library.list", json!({"removed": "only"}));
+    assert_eq!(titles(&v), ["Ocean Drive"]);
+    assert_eq!(v["rows"][0]["removed"], true);
+    assert_eq!(ask(&mut e, "library.list", json!({"removed": "show"}))["total"], 6);
+    assert!(err(&mut e, "library.list", json!({"removed": "maybe"})).contains("removed"));
+    // A crate the DJ put it in still lists it.
+    e.set_crates_file(dir.0.join("config").join("djforge-crates-test.json"));
+    run(&mut e, "crate.create", json!({"name": "Keep", "tracks": [paths[0]]}));
+    assert_eq!(titles(&ask(&mut e, "library.list", json!({"source": "crate", "crate": "Keep"}))), ["Ocean Drive"]);
+    // The health scan leaves them be.
+    let started = run(&mut e, "library.health", json!({}));
+    let r = job(&mut e, &started)["result"].clone();
+    assert_eq!(
+        (r["counts"]["tracks"].as_u64(), r["counts"]["unanalysed"].as_u64(), r["counts"]["removed"].as_u64()),
+        (Some(5), Some(0), Some(2)),
+        "{r}"
+    );
+    // Kept for the next run; put back one at a time or all at once.
+    let mut again = engine();
+    again.set_library(db.clone());
+    again.set_library_folders(Some(music.clone()), Some(prefs.clone()));
+    assert_eq!(ask(&mut again, "library.list", json!({}))["total"], 5);
+    assert_eq!(run(&mut again, "library.restore_tracks", json!({"paths": [paths[0]]}))["restored"], 1);
+    assert_eq!(ask(&mut again, "library.list", json!({}))["total"], 6);
+    assert!(err(&mut again, "library.restore_tracks", json!({})).contains("paths"));
+    let v = run(&mut again, "library.restore_tracks", json!({"all": true}));
+    assert_eq!((v["restored"].as_u64(), v["total"].as_u64()), (Some(1), Some(0)));
+    assert_eq!(ask(&mut again, "library.list", folder)["total"], 1);
+    assert!(err(&mut again, "library.remove_tracks", json!({"paths": []})).contains("paths"));
+    // Nothing of the music or mixforge's library was touched.
+    for (p, at) in before {
+        assert_eq!(stamp(&p), at, "{p}");
+    }
+    assert_eq!(std::fs::read(&db).unwrap(), db_bytes);
+}

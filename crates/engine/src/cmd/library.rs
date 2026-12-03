@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library List",
             [],
             None,
-            "{source?, folder?, crate?, query?, bpm_min?, bpm_max?, keys?, energy_min?, energy_max?, status?, sort?, desc?, offset?, limit?} — tracks to load on the decks: mixforge's library (read only; what it analysed) or the audio files (mp3, wav, flac, aiff, m4a, ogg) directly in a folder, joined to mixforge's analysis by path. source?: mixforge|folder|crate (default mixforge), folder? (for source folder), crate? (for source crate: its name; its tracks in the crate's order unless sorted, each with `why` it is there when given; see crate.*), query? (words that must all be in the title, artist or file name, any case), bpm_min?/bpm_max? (the track's own tempo), keys? (Camelot keys, any of them: \"8A\" or [\"8A\", \"9A\"]), energy_min?/energy_max? (1–10), status?: any|analysed|unanalysed (a folder's files mixforge hasn't analysed; tracks lacking a value a filter asks about are left out), long?: bool (default false: DJ mixes over 15 minutes are left out, and counted in `long_hidden`; a crate lists all it holds), sort?: title|artist|bpm|key|energy|length|name (default title; key in Camelot order; unknowns last), desc?: bool, offset? (default 0), limit? (default 200, at most 1000). Returns {source, total, offset, rows: [{path, name, title, artist, bpm, key (Camelot), key_source: mik|mixforge|tag|null, energy (1–10), energy_source: mik|mixforge|tag|null, length_s, analysed, stale (the file changed since mixforge analysed it), outdated (analysed by another mixforge version: it analyses the file again), missing (no file there)}], from_copy (the library was busy: a copy was read), loading (the libraries are being read again off the UI thread: these rows are the last read's; ask again), library_error, mik_error}, and for a folder {folder, folders: [{path, name}] (its subfolders), truncated}. Key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). A folder's files aren't decoded: sort, search and the rest use the analysis and the file names, and the tags of the rows returned fill in their title, artist, bpm, key and energy. A file reached by another path than mixforge analysed it under (a mapped drive and its network path) is listed as not analysed",
+            "{source?, folder?, crate?, query?, bpm_min?, bpm_max?, keys?, energy_min?, energy_max?, status?, sort?, desc?, offset?, limit?} — tracks to load on the decks: mixforge's library (read only; what it analysed) or the audio files (mp3, wav, flac, aiff, m4a, ogg) directly in a folder, joined to mixforge's analysis by path. source?: mixforge|folder|crate (default mixforge), folder? (for source folder), crate? (for source crate: its name; its tracks in the crate's order unless sorted, each with `why` it is there when given; see crate.*), query? (words that must all be in the title, artist or file name, any case), bpm_min?/bpm_max? (the track's own tempo), keys? (Camelot keys, any of them: \"8A\" or [\"8A\", \"9A\"]), energy_min?/energy_max? (1–10), status?: any|analysed|unanalysed (a folder's files mixforge hasn't analysed; tracks lacking a value a filter asks about are left out), long?: bool (default false: DJ mixes over 15 minutes are left out, and counted in `long_hidden`; a crate lists all it holds), removed?: hide|show|only (default hide: tracks taken out of djforge's library with library.remove_tracks are left out, and counted in `removed_hidden`; show lists them too, only lists just them; each row says `removed`; a crate lists all it holds), sort?: title|artist|bpm|key|energy|length|name (default title; key in Camelot order; unknowns last), desc?: bool, offset? (default 0), limit? (default 200, at most 1000). Returns {source, total, offset, rows: [{path, name, title, artist, bpm, key (Camelot), key_source: mik|mixforge|tag|null, energy (1–10), energy_source: mik|mixforge|tag|null, length_s, analysed, stale (the file changed since mixforge analysed it), outdated (analysed by another mixforge version: it analyses the file again), missing (no file there)}], from_copy (the library was busy: a copy was read), loading (the libraries are being read again off the UI thread: these rows are the last read's; ask again), library_error, mik_error}, and for a folder {folder, folders: [{path, name}] (its subfolders), truncated}. Key and energy: Mixed In Key's (when the app set it up), else mixforge's, else the MP3's tags (MIK's comment `8A - Energy 6`, EnergyLevel, TKEY). A folder's files aren't decoded: sort, search and the rest use the analysis and the file names, and the tags of the rows returned fill in their title, artist, bpm, key and energy. A file reached by another path than mixforge analysed it under (a mapped drive and its network path) is listed as not analysed",
             always,
             list
         ),
@@ -93,6 +93,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{path} — adds a folder to the library browser's roots (kept in the app's preferences, on this computer). It must exist",
             always,
             add_folder
+        ),
+        cmd!(
+            noundo "library.remove_tracks",
+            "Remove Tracks from djforge",
+            [],
+            None,
+            "{paths: [path] | path} — takes tracks out of djforge's library: the library, its folders, searches, crate building and suggestions leave them out (a crate the DJ put one in still lists it). The files, their tags and mixforge's library are left alone; library.restore_tracks puts them back. Kept in the app's preferences, on this computer. Returns {removed (newly), total (removed in all)}",
+            always,
+            remove_tracks
+        ),
+        cmd!(
+            noundo "library.restore_tracks",
+            "Restore Removed Tracks",
+            [],
+            None,
+            "{paths?: [path] | path, all?: bool} — puts tracks taken out with library.remove_tracks back in djforge's library (all of them with `all`). Returns {restored, total (still removed)}",
+            always,
+            restore_tracks
         ),
         cmd!(
             noundo "library.remove_folder",
@@ -227,6 +245,8 @@ pub struct LibraryTrack {
     /// The file's size and time when it was analysed.
     size: Option<i64>,
     mtime: Option<i64>,
+    /// Taken out of djforge's library (library.remove_tracks).
+    pub removed: bool,
 }
 
 impl LibraryTrack {
@@ -247,6 +267,7 @@ impl LibraryTrack {
             version: None,
             size: None,
             mtime: None,
+            removed: false,
         }
     }
 
@@ -337,6 +358,8 @@ pub struct LibraryState {
     added: Vec<PathBuf>,
     /// Where the added folders are kept; `None` keeps them for this run only.
     prefs: Option<PathBuf>,
+    /// The tracks taken out of djforge's library (kept beside the folders).
+    removed: Removed,
     /// The crates ([`super::dj_crates`]).
     pub(crate) crates: super::dj_crates::CrateStore,
 }
@@ -365,7 +388,18 @@ impl LibraryState {
     pub(crate) fn set_folders(&mut self, music: Option<PathBuf>, prefs: Option<PathBuf>) {
         self.music = music;
         self.added = prefs.as_deref().map(read_folders).unwrap_or_default();
+        self.removed = Removed::of(prefs.as_deref().map(removed_file).as_deref().map(read_removed).unwrap_or_default());
         self.prefs = prefs;
+    }
+
+    /// The tracks taken out of djforge's library, by [`path_key`].
+    pub(crate) fn removed_keys(&self) -> Arc<std::collections::HashSet<String>> {
+        Arc::clone(&self.removed.keys)
+    }
+
+    /// The tracks taken out of djforge's library, as given.
+    pub(crate) fn removed_paths(&self) -> &[String] {
+        &self.removed.paths
     }
 
     /// The libraries as last read (a new read started when they changed), if any.
@@ -500,6 +534,34 @@ fn read_snapshot(db: Option<&Path>, mik_db: Option<&Path>, old: Option<&Snapshot
     Snapshot { tracks: Arc::new(tracks), by_key: Arc::new(by_key), mik, from_copy, error, mik_error }
 }
 
+/// The tracks taken out of djforge's library: as given, and by [`path_key`].
+#[derive(Default)]
+struct Removed {
+    paths: Vec<String>,
+    keys: Arc<std::collections::HashSet<String>>,
+}
+
+impl Removed {
+    /// `paths`, one of each file.
+    fn of(paths: Vec<String>) -> Removed {
+        let mut keys = std::collections::HashSet::new();
+        let paths = paths.into_iter().filter(|p| keys.insert(path_key(p))).collect();
+        Removed { paths, keys: Arc::new(keys) }
+    }
+}
+
+/// Where the removed tracks are kept: beside the folders' preferences file.
+fn removed_file(prefs: &Path) -> PathBuf {
+    prefs.with_file_name("library-removed.json")
+}
+
+/// The removed tracks kept at `path` (`{"tracks": [...]}`); none when it can't be read.
+fn read_removed(path: &Path) -> Vec<String> {
+    let text = crate::file_access::unconfined(|| crate::io::read_text(path)).ok();
+    let v: Value = text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    v.get("tracks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
 /// The folders kept in the preferences file at `path` (`{"folders": [...]}`); none when it
 /// can't be read.
 fn read_folders(path: &Path) -> Vec<PathBuf> {
@@ -534,6 +596,7 @@ fn track_of(row: &db::TrackSummary) -> LibraryTrack {
         version: row.version,
         size: row.size,
         mtime: row.mtime,
+        removed: false,
     }
 }
 
@@ -665,6 +728,15 @@ enum Sort {
     Name,
 }
 
+/// What a listing does with the tracks taken out of djforge's library.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum RemovedMode {
+    #[default]
+    Hide,
+    Show,
+    Only,
+}
+
 struct Query {
     folder: Option<String>,
     /// A crate's name (source crate).
@@ -721,6 +793,9 @@ fn query_of(cmd: &str, p: &Value) -> Result<Query> {
     let mut filter = filter_of(cmd, p)?;
     // A crate lists all it holds: the DJ put it there.
     filter.long |= crate_name.is_some();
+    if crate_name.is_some() {
+        filter.removed = RemovedMode::Show;
+    }
     Ok(Query { folder, crate_name, words, filter, sort, desc, offset, limit })
 }
 
@@ -729,6 +804,8 @@ fn query_of(cmd: &str, p: &Value) -> Result<Query> {
 struct Filter {
     /// Long mixes (over [`LONG_MIX_S`]) listed too.
     long: bool,
+    /// Tracks taken out of djforge's library.
+    removed: RemovedMode,
     bpm: Option<(f64, f64)>,
     keys: Vec<(u8, u8)>,
     energy: Option<(f64, f64)>,
@@ -756,7 +833,13 @@ fn filter_of(cmd: &str, p: &Value) -> Result<Filter> {
         Some(_) => return Err(bad(cmd, "`status` must be any, analysed or unanalysed")),
     };
     let long = super::decks::bool_param(cmd, p, "long", Some(false))?;
-    Ok(Filter { long, bpm: range(n("bpm_min")?, n("bpm_max")?), keys, energy: range(n("energy_min")?, n("energy_max")?), analysed })
+    let removed = match str_param(p, "removed") {
+        None | Some("hide") => RemovedMode::Hide,
+        Some("show") => RemovedMode::Show,
+        Some("only") => RemovedMode::Only,
+        Some(_) => return Err(bad(cmd, "`removed` must be hide, show or only")),
+    };
+    Ok(Filter { long, removed, bpm: range(n("bpm_min")?, n("bpm_max")?), keys, energy: range(n("energy_min")?, n("energy_max")?), analysed })
 }
 
 /// A track longer than this (seconds) is a DJ mix, not a track to play: the library hides it
@@ -770,6 +853,15 @@ fn is_long(t: &LibraryTrack) -> bool {
 impl Filter {
     fn keeps(&self, t: &LibraryTrack) -> bool {
         (self.long || !is_long(t)) && self.keeps_any_length(t)
+    }
+
+    /// Whether the removed-tracks setting keeps `t`.
+    fn keeps_removed(&self, t: &LibraryTrack) -> bool {
+        match self.removed {
+            RemovedMode::Hide => !t.removed,
+            RemovedMode::Show => true,
+            RemovedMode::Only => t.removed,
+        }
     }
 
     /// Whether it keeps `t`, its length aside.
@@ -871,6 +963,8 @@ struct Listing {
     loading: bool,
     /// Long mixes the listing hides (it would list them with `long`).
     long_hidden: usize,
+    /// Tracks taken out of djforge's library that the listing hides.
+    removed_hidden: usize,
 }
 
 /// What a query needs of the engine, taken when it is asked; [`Prepared::run`] then does the
@@ -885,6 +979,8 @@ struct Prepared {
     compatible: Option<(soundcraft_mix::DeckId, f64, Option<String>)>,
     /// A crate listed: its name and tracks in order.
     crate_list: Option<(String, Vec<super::dj_crates::Entry>)>,
+    /// The tracks taken out of djforge's library, by [`path_key`].
+    removed: Arc<std::collections::HashSet<String>>,
 }
 
 const SEARCH: &str = "library.search";
@@ -922,7 +1018,8 @@ fn prepare(e: &mut Engine, cmd: &str, p: &Value) -> Result<Prepared> {
         e.library.refresh(true);
         (e.library.snapshot.clone(), e.library.loading())
     };
-    Ok(Prepared { q, snap, loading, compatible, crate_list })
+    let removed = e.library.removed_keys();
+    Ok(Prepared { q, snap, loading, compatible, crate_list, removed })
 }
 
 impl Prepared {
@@ -965,17 +1062,22 @@ impl Prepared {
     fn listing(&self) -> Result<Listing> {
         let q = &self.q;
         let snap = self.snap.as_ref();
+        let removed = &self.removed;
         let join = |path: &str| {
             let key = path_key(path);
-            match snap.and_then(|s| s.by_key.get(&key).and_then(|i| s.tracks.get(*i))) {
+            let mut t = match snap.and_then(|s| s.by_key.get(&key).and_then(|i| s.tracks.get(*i))) {
                 Some(r) => LibraryTrack { path: path.to_string(), ..r.clone() },
                 None => LibraryTrack::plain(path.to_string()).with_mik(snap.and_then(|s| s.mik.get(&key))),
-            }
+            };
+            t.removed = removed.contains(&key);
+            t
         };
+        let keeps = |t: &LibraryTrack| matches(t, &q.words) && q.filter.keeps(t) && q.filter.keeps_removed(t);
         if let Some((_, entries)) = &self.crate_list {
-            let tracks = entries.iter().map(|x| join(&x.path)).filter(|t| matches(t, &q.words) && q.filter.keeps(t)).collect();
+            let tracks = entries.iter().map(|x| join(&x.path)).filter(|t| keeps(t)).collect();
             return Ok(Listing {
                 long_hidden: 0,
+                removed_hidden: 0,
                 tracks,
                 from_copy: snap.is_some_and(|s| s.from_copy),
                 folder: None,
@@ -985,10 +1087,12 @@ impl Prepared {
             });
         }
         let Some(folder) = &q.folder else {
-            let tracks = snap.map(|s| s.tracks.iter().filter(|t| matches(t, &q.words) && q.filter.keeps(t)).cloned().collect()).unwrap_or_default();
-            let long_hidden = snap.map_or(0, |s| hidden(s.tracks.iter(), q));
+            let all: Vec<LibraryTrack> = snap.map(|s| s.tracks.iter().map(|t| join(&t.path)).collect()).unwrap_or_default();
+            let (long_hidden, removed_hidden) = (hidden(all.iter(), q), removed_hidden(all.iter(), q));
+            let tracks = all.into_iter().filter(|t| keeps(t)).collect();
             return Ok(Listing {
                 long_hidden,
+                removed_hidden,
                 tracks,
                 from_copy: snap.is_some_and(|s| s.from_copy),
                 folder: None,
@@ -999,10 +1103,11 @@ impl Prepared {
         };
         let (dirs, files, truncated) = crate::io::list_folder(folder, MAX_FOLDER_ENTRIES)?;
         let all: Vec<LibraryTrack> = files.iter().filter(|p| is_audio(p)).map(|p| join(&p.to_string_lossy())).collect();
-        let long_hidden = hidden(all.iter(), q);
-        let tracks = all.into_iter().filter(|t| matches(t, &q.words) && q.filter.keeps(t)).collect();
+        let (long_hidden, removed_hidden) = (hidden(all.iter(), q), removed_hidden(all.iter(), q));
+        let tracks = all.into_iter().filter(|t| keeps(t)).collect();
         Ok(Listing {
             long_hidden,
+            removed_hidden,
             tracks,
             from_copy: snap.is_some_and(|s| s.from_copy),
             folder: Some((folder.clone(), dirs, truncated)),
@@ -1018,7 +1123,15 @@ fn hidden<'a>(tracks: impl Iterator<Item = &'a LibraryTrack>, q: &Query) -> usiz
     if q.filter.long {
         return 0;
     }
-    tracks.filter(|t| is_long(t) && matches(t, &q.words) && q.filter.keeps_any_length(t)).count()
+    tracks.filter(|t| is_long(t) && matches(t, &q.words) && q.filter.keeps_any_length(t) && q.filter.keeps_removed(t)).count()
+}
+
+/// How many of `tracks` the query hides for being taken out of djforge's library.
+fn removed_hidden<'a>(tracks: impl Iterator<Item = &'a LibraryTrack>, q: &Query) -> usize {
+    if q.filter.removed != RemovedMode::Hide {
+        return 0;
+    }
+    tracks.filter(|t| t.removed && matches(t, &q.words) && q.filter.keeps(t)).count()
 }
 
 /// A library query the app runs off the UI thread ([`Engine::start_library_query`]).
@@ -1108,7 +1221,7 @@ fn row(t: &LibraryTrack) -> Value {
     }
     json!({"path": t.path, "name": file_name(&t.path), "title": t.title, "artist": t.artist, "bpm": t.bpm, "key": t.key,
         "key_source": t.key_source, "energy": t.energy, "energy_source": t.energy_source, "length_s": t.length_s,
-        "analysed": t.analysed, "stale": stale, "outdated": outdated, "missing": stamp.is_none()})
+        "analysed": t.analysed, "stale": stale, "outdated": outdated, "missing": stamp.is_none(), "removed": t.removed})
 }
 
 fn page(rows: &[LibraryTrack], q: &Query) -> Vec<Value> {
@@ -1118,7 +1231,7 @@ fn page(rows: &[LibraryTrack], q: &Query) -> Vec<Value> {
 fn listed(l: &Listing, q: &Query, rows: Vec<Value>) -> Value {
     let mut out = json!({"source": if l.folder.is_some() { "folder" } else { "mixforge" }, "total": l.tracks.len(), "offset": q.offset,
         "rows": rows, "from_copy": l.from_copy, "loading": l.loading, "library_error": l.library_error, "mik_error": l.mik_error,
-        "long_hidden": l.long_hidden});
+        "long_hidden": l.long_hidden, "removed_hidden": l.removed_hidden});
     if let (Some((folder, dirs, truncated)), Some(o)) = (&l.folder, out.as_object_mut()) {
         let mut subs: Vec<(String, String)> = dirs
             .iter()
@@ -1237,7 +1350,8 @@ fn health(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(CMD, "the libraries are being read for the first time: ask again in a moment"));
     }
     let roots: Vec<PathBuf> = if folders { e.library.music.iter().chain(e.library.added.iter()).cloned().collect() } else { Vec::new() };
-    super::jobs::start(e, CMD, "health", move |ctx| health_scan(&snap, &roots, limit, ctx))
+    let removed = e.library.removed_keys();
+    super::jobs::start(e, CMD, "health", move |ctx| health_scan(&snap, &removed, &roots, limit, ctx))
 }
 
 /// An artist or title for comparing: lower case, letters and digits, single spaces.
@@ -1265,10 +1379,17 @@ fn audio_below(roots: &[PathBuf], ctx: &super::jobs::JobCtx) -> (Vec<PathBuf>, b
     (out, false)
 }
 
-fn health_scan(snap: &Snapshot, roots: &[PathBuf], limit: usize, ctx: &super::jobs::JobCtx) -> Result<Value> {
+fn health_scan(
+    snap: &Snapshot,
+    removed: &std::collections::HashSet<String>,
+    roots: &[PathBuf],
+    limit: usize,
+    ctx: &super::jobs::JobCtx,
+) -> Result<Value> {
     const CMD: &str = "library.health";
     let stopped = || bad(CMD, "cancelled");
-    let tracks = &snap.tracks;
+    // Tracks taken out of djforge's library need no looking after.
+    let tracks: Vec<&LibraryTrack> = snap.tracks.iter().filter(|t| !removed.contains(&path_key(&t.path))).collect();
     let (mut missing, mut stale, mut outdated, mut key_off, mut lacking) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut by_name: HashMap<String, Vec<&LibraryTrack>> = HashMap::new();
     for (i, t) in tracks.iter().enumerate() {
@@ -1321,11 +1442,11 @@ fn health_scan(snap: &Snapshot, roots: &[PathBuf], limit: usize, ctx: &super::jo
     for f in files {
         let path = f.to_string_lossy().into_owned();
         let key = path_key(&path);
-        if !snap.by_key.contains_key(&key) && listed.insert(key) {
+        if !snap.by_key.contains_key(&key) && !removed.contains(&key) && listed.insert(key) {
             unanalysed.push(json!(path));
         }
     }
-    let counts = json!({"tracks": tracks.len(), "missing": missing.len(), "stale": stale.len(), "outdated": outdated.len(),
+    let counts = json!({"removed": removed.len(), "tracks": tracks.len(), "missing": missing.len(), "stale": stale.len(), "outdated": outdated.len(),
         "unanalysed": unanalysed.len(), "duplicates": duplicates.len(), "key_disagreements": key_off.len(), "lacking": lacking.len()});
     let to_analyze: Vec<Value> = stale.iter().chain(outdated.iter()).chain(unanalysed.iter()).take(limit).cloned().collect();
     let mut truncated: Vec<&str> = Vec::new();
@@ -1415,6 +1536,71 @@ fn remove_folder(e: &mut Engine, p: &Value) -> Result<Value> {
         save_folders(e, CMD)?;
     }
     Ok(json!({"path": path.display().to_string(), "removed": removed}))
+}
+
+// ---- removed tracks ------------------------------------------------------------------------
+
+/// Saves the removed tracks, when the app keeps its preferences.
+fn save_removed(e: &mut Engine, cmd: &str) -> Result<()> {
+    let Some(file) = e.library.prefs.as_deref().map(removed_file) else { return Ok(()) };
+    let bytes = serde_json::to_vec_pretty(&json!({"tracks": e.library.removed.paths})).map_err(|err| bad(cmd, err.to_string()))?;
+    crate::file_access::unconfined(|| {
+        if let Some(dir) = file.parent() {
+            crate::io::make_dir(dir)?;
+        }
+        crate::io::write_file_atomic(&file, &bytes)
+    })
+}
+
+fn paths_of(cmd: &str, p: &Value, required: bool) -> Result<Vec<String>> {
+    let paths: Vec<String> = match p.get("paths") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => {
+            a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`paths` must be paths (strings)"))).collect::<Result<_>>()?
+        }
+        Some(_) => return Err(bad(cmd, "`paths` must be a path or a list of paths")),
+    };
+    let paths: Vec<String> = paths.into_iter().filter(|p| !p.trim().is_empty()).collect();
+    if required && paths.is_empty() {
+        return Err(bad(cmd, "`paths` required: the tracks"));
+    }
+    Ok(paths)
+}
+
+fn remove_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "library.remove_tracks";
+    let paths = paths_of(CMD, p, true)?;
+    let before = e.library.removed.paths.len();
+    let all = e.library.removed.paths.iter().cloned().chain(paths).collect();
+    let now = Removed::of(all);
+    let removed = now.paths.len() - before;
+    let old = std::mem::replace(&mut e.library.removed, now);
+    if removed > 0
+        && let Err(err) = save_removed(e, CMD)
+    {
+        e.library.removed = old;
+        return Err(err);
+    }
+    Ok(json!({"removed": removed, "total": e.library.removed.paths.len()}))
+}
+
+fn restore_tracks(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "library.restore_tracks";
+    let all = super::decks::bool_param(CMD, p, "all", Some(false))?;
+    let paths = paths_of(CMD, p, !all)?;
+    let back: std::collections::HashSet<String> = paths.iter().map(|p| path_key(p)).collect();
+    let before = e.library.removed.paths.len();
+    let kept = if all { Vec::new() } else { e.library.removed.paths.iter().filter(|p| !back.contains(&path_key(p))).cloned().collect() };
+    let old = std::mem::replace(&mut e.library.removed, Removed::of(kept));
+    let restored = before - e.library.removed.paths.len();
+    if restored > 0
+        && let Err(err) = save_removed(e, CMD)
+    {
+        e.library.removed = old;
+        return Err(err);
+    }
+    Ok(json!({"restored": restored, "total": e.library.removed.paths.len()}))
 }
 
 #[cfg(test)]

@@ -52,6 +52,8 @@ pub struct Row {
     pub stale: bool,
     pub outdated: bool,
     pub missing: bool,
+    /// Taken out of djforge's library (its file is still there).
+    pub removed: bool,
     /// Why it mixes (compatible rows).
     pub why: Option<String>,
 }
@@ -75,6 +77,7 @@ impl Row {
             stale: b("stale"),
             outdated: b("outdated"),
             missing: b("missing"),
+            removed: b("removed"),
             why: s("why"),
         }
     }
@@ -138,6 +141,10 @@ pub struct Browser {
     /// DJ mixes (over 15 minutes) listed too; how many the last listing hid.
     pub show_long: bool,
     pub long_hidden: usize,
+    /// Only the tracks taken out of djforge's library listed (to put back); how many the last
+    /// listing hid.
+    pub show_removed: bool,
+    pub removed_hidden: usize,
     /// The rows' cover art and waveform previews.
     pub previews: crate::library_preview::Previews,
 }
@@ -189,6 +196,9 @@ fn query(app: &SoundApp) -> (&'static str, Value, String) {
     }
     if b.show_long && !matches!(b.source, Source::Crate(_)) {
         p["long"] = json!(true);
+    }
+    if b.show_removed && !matches!(b.source, Source::Crate(_)) {
+        p["removed"] = json!("only");
     }
     let mut extra = String::new();
     let id = match &b.source {
@@ -282,6 +292,7 @@ fn take(app: &mut SoundApp, r: soundcraft_engine::Result<Value>) {
                 .unwrap_or_default();
             b.stale_rows = v.get("loading").and_then(Value::as_bool).unwrap_or(false);
             b.long_hidden = v.get("long_hidden").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+            b.removed_hidden = v.get("removed_hidden").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
             b.error = v.get("library_error").and_then(Value::as_str).map(|e| format!("mixforge's library: {e}"));
             // The selection stays on its track, or on the row asked for (a page turned by key).
             let kept = before.and_then(|p| b.rows.iter().position(|r| r.path == p));
@@ -328,8 +339,12 @@ fn read_roots(app: &mut SoundApp) {
     let b = &mut app.decks_view.browser;
     b.roots_read = true;
     let Ok(v) = app.engine.execute("library.folders", &json!({})) else { return };
-    let roots: Vec<Root> = v
-        .get("folders")
+    app.decks_view.browser.roots = roots_of(&v);
+}
+
+/// The browser's roots in `library.folders`' answer.
+fn roots_of(v: &Value) -> Vec<Root> {
+    v.get("roots")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
@@ -343,8 +358,7 @@ fn read_roots(app: &mut SoundApp) {
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    app.decks_view.browser.roots = roots;
+        .unwrap_or_default()
 }
 
 /// Forgets the folders read and the rows asked for, so both are read again.
@@ -399,6 +413,11 @@ enum Act {
     SplitCrate(String),
     /// Long mixes listed, or left out again.
     ToggleLong,
+    /// The removed tracks listed (to put back), or the library again.
+    ToggleRemoved,
+    /// Tracks taken out of djforge's library (their files stay), or put back.
+    RemoveTracks(Vec<String>),
+    RestoreTracks(Vec<String>),
 }
 
 /// Draws the browser in `ui`'s rect.
@@ -526,6 +545,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                 act = Some(Act::ToggleLong);
             }
         }
+        if !matches!(b.source, Source::Crate(_)) && (b.removed_hidden > 0 || b.show_removed) {
+            let (label, tip) = if b.show_removed {
+                ("Done".to_string(), "Back to the library (right-click a track here to put it back)".to_string())
+            } else {
+                let n = b.removed_hidden;
+                (
+                    format!("{n} removed"),
+                    "Tracks you took out of djforge (their files are still on disk): click to see them and put any back".to_string(),
+                )
+            };
+            if ui.small_button(label).on_hover_text(tip).clicked() {
+                act = Some(Act::ToggleRemoved);
+            }
+        }
         if app.engine.library_loading() || b.stale_rows || b.running.is_some() {
             ui.spinner();
             ui.label(egui::RichText::new("library loading…").color(t.text_dim));
@@ -626,6 +659,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                 app.decks_view.browser.selected = Some(k);
             }
             let path = row.path.clone();
+            let removed = row.removed;
             let crate_names: Vec<String> = app.decks_view.browser.crates.iter().map(|c| c.0.clone()).collect();
             let in_crate = match &app.decks_view.browser.source {
                 Source::Crate(n) => Some(n.clone()),
@@ -679,6 +713,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
                     ui.close();
                 }
                 ui.separator();
+                if removed {
+                    if ui.button("Put Back in djforge's Library").clicked() {
+                        act = Some(Act::RestoreTracks(vec![path.clone()]));
+                        ui.close();
+                    }
+                } else if in_crate.is_none()
+                    && ui
+                        .button("Remove from djforge")
+                        .on_hover_text("Take it out of djforge's library (Delete key): the file stays on disk, and \"N removed\" puts it back")
+                        .clicked()
+                {
+                    act = Some(Act::RemoveTracks(vec![path.clone()]));
+                    ui.close();
+                }
                 if ui
                     .button("Analyse with mixforge")
                     .on_hover_text("Analyse it again: grid, key, loudness and sections (in the background)")
@@ -818,6 +866,7 @@ fn apply(app: &mut SoundApp, a: Act) {
                 b.source = s;
                 b.offset = 0;
                 b.selected = None;
+                b.show_removed = false;
             }
         }
         Act::Load(path, deck) => crate::decks_view::load(app, &path, deck, false),
@@ -849,14 +898,31 @@ fn apply(app: &mut SoundApp, a: Act) {
             b.offset = 0;
             b.selected = None;
         }
+        Act::ToggleRemoved => {
+            b.show_removed = !b.show_removed;
+            b.offset = 0;
+            b.selected = None;
+        }
+        Act::RemoveTracks(paths) => remove_tracks(app, paths),
+        Act::RestoreTracks(paths) => {
+            let n = paths.len();
+            match app.run("library.restore_tracks", json!({"paths": paths})) {
+                Ok(v) => {
+                    let left = v.get("total").and_then(Value::as_u64).unwrap_or(0);
+                    app.ui.status = format!("Put {n} track{} back in djforge's library", if n == 1 { "" } else { "s" });
+                    if left == 0 {
+                        app.decks_view.browser.show_removed = false;
+                    }
+                }
+                Err(e) => app.ui.status = e,
+            }
+            reread(app);
+        }
         Act::Page(d) => {
             b.offset = if d < 0 { b.offset.saturating_sub(PAGE) } else { b.offset.saturating_add(PAGE) };
             b.selected = None;
         }
-        Act::AddFolder => {
-            let _ = app.dialogs.open_for_command(&app.engine, "library.add_folder");
-            reread(app);
-        }
+        Act::AddFolder => add_folder(app),
         Act::Analyse(path) => {
             if let Err(e) = app.run("library.analyze", json!({"paths": [path]})) {
                 app.ui.status = e;
@@ -939,6 +1005,44 @@ fn crates_changed(app: &mut SoundApp) {
 }
 
 /// Shows crate `name` in its own order.
+/// Adds a folder of music to the browser, picked in the system's folder dialog (else typed),
+/// and shows it.
+fn add_folder(app: &mut SoundApp) {
+    let Some(pick) = &app.services.pick_folder else {
+        let _ = app.dialogs.open_for_command(&app.engine, "library.add_folder");
+        reread(app);
+        return;
+    };
+    let start = app.decks_view.browser.roots.first().map(|r| r.path.clone()).unwrap_or_default();
+    let Some(path) = pick(&start) else { return };
+    match app.run("library.add_folder", json!({"path": path})) {
+        Ok(_) => {
+            let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+            app.ui.status = format!("Added \"{name}\" to the library's folders");
+            app.decks_view.browser.source = Source::Folder { root: path.clone(), path };
+            app.decks_view.browser.offset = 0;
+            app.decks_view.browser.selected = None;
+            app.decks_view.browser.show_removed = false;
+        }
+        Err(e) => app.ui.status = e,
+    }
+    reread(app);
+}
+
+/// Takes tracks out of djforge's library (their files stay on disk).
+pub fn remove_tracks(app: &mut SoundApp, paths: Vec<String>) {
+    let n = paths.len();
+    let title = match paths.as_slice() {
+        [one] => app.decks_view.browser.rows.iter().find(|r| r.path == *one).map_or_else(|| one.clone(), |r| r.title.clone()),
+        _ => format!("{n} tracks"),
+    };
+    match app.run("library.remove_tracks", json!({"paths": paths})) {
+        Ok(_) => app.ui.status = format!("Removed \"{title}\" from djforge (the file is still on disk; \"removed\" puts it back)"),
+        Err(e) => app.ui.status = e,
+    }
+    reread(app);
+}
+
 fn show_crate(app: &mut SoundApp, name: String) {
     let b = &mut app.decks_view.browser;
     b.source = Source::Crate(name);
@@ -963,5 +1067,18 @@ mod tests {
         assert!(m.status().is_some_and(|s| s.1.starts_with("Missing")));
         assert_eq!(clock(125.9), "2:05");
         assert_eq!(clock(f64::NAN), "–");
+        assert!(Row::of(&json!({"path": "/m/c.mp3", "removed": true})).removed);
+    }
+
+    #[test]
+    fn the_folder_tabs_are_the_roots_library_folders_gives() {
+        let dir = std::env::temp_dir().join(format!("djforge-roots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut e = soundcraft_engine::Engine::default();
+        e.set_library_folders(Some(dir.clone()), None);
+        let roots = roots_of(&e.execute("library.folders", &json!({})).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(roots.len(), 1, "the Music folder");
+        assert_eq!((roots[0].path.as_str(), roots[0].added, roots[0].found), (dir.to_str().unwrap(), false, true));
     }
 }

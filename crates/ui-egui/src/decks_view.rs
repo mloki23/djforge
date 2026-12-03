@@ -371,6 +371,15 @@ pub fn key(app: &mut SoundApp, k: Key, physical: Key, m: Modifiers) -> bool {
         Key::ArrowLeft => app.decks_view.focus = 0,
         Key::ArrowRight => app.decks_view.focus = 1,
         Key::ArrowUp | Key::ArrowDown => app.decks_view.browser.step_selection(if k == Key::ArrowUp { -1 } else { 1 }),
+        // The selected track out of djforge's library (its file stays): not in a crate's list, or
+        // the removed tracks' own.
+        Key::Delete => {
+            let b = &app.decks_view.browser;
+            let listed = !matches!(b.source, crate::library_browser::Source::Crate(_)) && !b.show_removed;
+            if listed && let Some(p) = b.selected_path() {
+                crate::library_browser::remove_tracks(app, vec![p]);
+            }
+        }
         Key::Enter => {
             if let Some(p) = app.decks_view.browser.selected_path() {
                 load(app, &p, None, false);

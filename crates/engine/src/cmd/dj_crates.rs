@@ -380,7 +380,10 @@ fn build(e: &mut Engine, p: &Value) -> Result<Value> {
     if seed.bpm.is_none() {
         return Err(bad(CMD, format!("{} has no tempo in mixforge's library: analyse it first", seed.title)));
     }
-    let picks = pick(&seed, snap.tracks(), minutes * 60.0 * extra);
+    // Tracks taken out of djforge's library aren't picked.
+    let removed = e.library.removed_keys();
+    let kept: Vec<LibraryTrack> = snap.tracks().iter().filter(|t| !removed.contains(&super::library::path_key(&t.path))).cloned().collect();
+    let picks = pick(&seed, &kept, minutes * 60.0 * extra);
     let base = match str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) => n.to_string(),
         None => format!("Around {}", seed.title),

@@ -8,6 +8,7 @@ suggest and plan read mixforge's library; only analyze writes it (mixforge's ana
 as `mixforge analyze` does). Music files are never written.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -46,7 +47,10 @@ def op_suggest(a):
     in_set = [by_path[resolved(p)] for p in a.get("set", []) if resolved(p) in by_path]
     if all(t["path"] != current["path"] for t in in_set):
         in_set.append(current)
-    return suggest(current, full, in_set, a.get("direction", "steady"), int(a.get("limit", 40)))
+    # Tracks the DJ took out of djforge's library aren't suggested.
+    exclude = {os.path.normcase(resolved(p)) for p in a.get("exclude", [])}
+    pool = [t for t in full if os.path.normcase(t["path"]) not in exclude]
+    return suggest(current, pool, in_set, a.get("direction", "steady"), int(a.get("limit", 40)))
 
 
 def collect(sources):

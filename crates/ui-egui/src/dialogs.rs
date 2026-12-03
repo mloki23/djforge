@@ -512,16 +512,18 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     cmd.as_str(),
                     "session.save_as" | "session.save_copy" | "session.save_template" | "file.export_selected_tracks_as_session"
                 );
+                // A folder is asked for: the folder dialog.
+                let wants_folder = key == "dir" || cmd == "library.add_folder";
                 if let Some(pick) = &app.services.pick_open
                     && !writes_session
-                    && key != "dir"
+                    && !wants_folder
                     && ui.button("Browse…").clicked()
                     && let Some(p) = pick(cmd, &[])
                 {
                     *path = p;
                 }
                 if let Some(pick) = &app.services.pick_folder
-                    && key == "dir"
+                    && wants_folder
                     && ui.button("Browse…").clicked()
                     && let Some(p) = pick(path)
                 {
