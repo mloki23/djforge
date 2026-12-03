@@ -116,7 +116,7 @@ pub fn tool_definitions() -> Vec<Value> {
         ),
         tool(
             "plan_set",
-            "DJ. Plan a set from tracks, a playlist (.m3u/.m3u8) or a folder, on djforge's own analysis: order (keep, harmonic, rising), tempo (ramp or one master bpm), transitions on 16-bar phrases. Analyses tracks djforge hasn't yet. Writes plan.json to `out` (import_set builds it) and returns the running order, transitions and warnings (key clashes, same songs, energy jumps). with=mixforge uses mixforge's planner instead.",
+            "DJ. Plan a set from tracks, a playlist (.m3u/.m3u8) or a folder, on djforge's own analysis: order (keep, harmonic, rising), tempo (ramp or one master bpm), mix points on its sections (out clear of breakdowns). Analyses tracks djforge hasn't yet. Writes plan.json to `out` (import_set builds it) and returns the running order, transitions and warnings (key clashes, same songs, energy jumps). with=mixforge uses mixforge's planner instead.",
             json!({"tracks": {"type": "array", "items": {"type": "string"}}, "source": {"type": "string", "description": "a playlist, folder or file"}, "out": {"type": "string", "description": "where to write plan.json (default Music/djforge-plans/<name>.plan.json)"},
                 "order": {"type": "string", "enum": ["keep", "harmonic", "rising"]}, "tempo": {"type": "string", "enum": ["ramp", "master"]}, "bpm": {"type": "number"},
                 "bars": {"type": "integer"}, "minutes_per_track": {"type": "number"}, "style": {"type": "string", "enum": ["auto", "blend", "quick", "long", "filter", "echo"]},

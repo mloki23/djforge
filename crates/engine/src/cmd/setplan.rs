@@ -31,6 +31,9 @@ pub(crate) struct SetTrack {
     pub first_downbeat: f64,
     pub audio_end: f64,
     pub lufs: Option<f64>,
+    /// Its sections (intro, buildup, drop, groove, breakdown, outro), each its first bar from the
+    /// first downbeat, in order; empty when not known.
+    pub sections: Vec<(i64, String)>,
 }
 
 /// A Camelot key as (number 1–12, minor).
@@ -407,6 +410,44 @@ fn journey_notes(tracks: &[SetTrack]) -> Vec<String> {
     notes
 }
 
+/// The labels of `t`'s sections that bars `first .. first + length` overlap.
+fn labels_in(t: &SetTrack, first: i64, length: i64) -> Vec<&str> {
+    let s = &t.sections;
+    s.iter()
+        .enumerate()
+        .filter(|(k, (start, _))| {
+            let end = s.get(k + 1).map_or(i64::MAX, |n| n.0);
+            *start < first + length && end > first
+        })
+        .map(|(_, (_, l))| l.as_str())
+        .collect()
+}
+
+/// Bars `b .. b + n` of `t` overlap a breakdown.
+fn over_breakdown(t: &SetTrack, b: i64, n: i64) -> bool {
+    labels_in(t, b, n).contains(&"breakdown")
+}
+
+/// Beyond Beatmatching ch. 5: let breakdowns play through; don't mix a breakdown into a
+/// breakdown, a breakdown straight into a drop, or a drop into an intro.
+fn intensity_notes(a: &SetTrack, out_bar: i64, n: i64, b: &SetTrack, in_bar: i64) -> Vec<String> {
+    let (la, lb) = (labels_in(a, out_bar, n), labels_in(b, in_bar, n));
+    let mut notes = Vec::new();
+    let a_break = la.contains(&"breakdown");
+    if a_break && lb.contains(&"breakdown") {
+        notes.push("breakdown into breakdown - fine for a chill room, not the dance floor".to_string());
+    } else if a_break {
+        notes.push("mixing over the outgoing breakdown - better to let it play through".to_string());
+    }
+    if a_break && lb.contains(&"drop") {
+        notes.push("breakdown straight into a drop can feel abrupt".to_string());
+    }
+    if la.contains(&"drop") && !lb.is_empty() && lb.iter().all(|l| *l == "intro") {
+        notes.push("a drop into an intro can lose momentum".to_string());
+    }
+    notes
+}
+
 fn round(x: f64, places: i32) -> f64 {
     let k = 10f64.powi(places);
     (x * k).round() / k
@@ -489,7 +530,8 @@ pub(crate) fn plan(tracks: Vec<SetTrack>, ask: &PlanAsk) -> Result<Value, String
 
     // Mix points: in on the first downbeat, out on a 16-bar phrase that leaves room for the
     // transition (or near `minutes_per_track` of the track).
-    let mut entries = Vec::new();
+    let mut entries: Vec<Value> = Vec::new();
+    let mut out_bars: Vec<Option<i64>> = Vec::new();
     for (i, t) in usable.iter().enumerate() {
         let mult = mults[i];
         let bar = 240.0 / (t.tune.bpm * mult);
@@ -497,26 +539,38 @@ pub(crate) fn plan(tracks: Vec<SetTrack>, ask: &PlanAsk) -> Result<Value, String
         let n_in = if i > 0 { transitions[i - 1]["bars"].as_i64().unwrap_or(0) } else { 0 };
         let n = transitions.get(i).and_then(|x| x["bars"].as_i64()).unwrap_or(0);
         let cue_in = t.first_downbeat;
-        let out_start = if n > 0 {
+        let out_bar = if n > 0 {
             let earliest = n_in + 8;
             let latest = total - n;
             let on_phrase = |b: i64, step: i64| b.div_euclid(step) * step;
-            let out_bar = match ask.minutes_per_track {
-                Some(m) => {
-                    let target = ((m * 60.0 / bar) as i64 - n).max(earliest);
-                    let b = ((target as f64 / PHRASE_BARS as f64).round() as i64) * PHRASE_BARS;
+            let target = ask.minutes_per_track.map(|m| ((m * 60.0 / bar) as i64 - n).max(earliest));
+            // On a section's start (at the track's own tempo), the transition clear of a
+            // breakdown when one can be; else on a 16-bar phrase.
+            let bounds: Vec<i64> =
+                if mult == 1.0 { t.sections.iter().map(|x| x.0).filter(|b| (earliest..=latest).contains(b)).collect() } else { Vec::new() };
+            let clear: Vec<i64> = bounds.iter().copied().filter(|&b| !over_breakdown(t, b, n)).collect();
+            let cands = if clear.is_empty() { bounds } else { clear };
+            let on_section = match target {
+                Some(tg) => cands.iter().copied().min_by_key(|b| (b - tg).abs()),
+                None => cands.iter().copied().max(),
+            };
+            let out_bar = on_section.unwrap_or_else(|| match target {
+                Some(tg) => {
+                    let b = ((tg as f64 / PHRASE_BARS as f64).round() as i64) * PHRASE_BARS;
                     let b = if b > latest { on_phrase(latest, PHRASE_BARS) } else { b };
                     b.max(earliest).min(latest.max(earliest))
                 }
                 None => [PHRASE_BARS, 8, 1].into_iter().map(|s| on_phrase(latest, s)).find(|&b| b >= earliest).unwrap_or(earliest),
-            };
+            });
             if out_bar > latest {
                 warnings.push(format!("{}: too short for its whole transition; it ends before the mix does.", t.tune.title));
             }
-            Some(round(t.first_downbeat + out_bar as f64 * bar, 4))
+            Some(out_bar)
         } else {
             None
         };
+        let out_start = out_bar.map(|b| round(t.first_downbeat + b as f64 * bar, 4));
+        out_bars.push(out_bar);
         let gain = t.lufs.map_or(0.0, |l| round((TARGET_LUFS - l).clamp(-12.0, 6.0), 2));
         entries.push(json!({
             "path": t.tune.path, "title": t.tune.title, "artist": t.tune.artist, "bpm": t.tune.bpm,
@@ -524,9 +578,20 @@ pub(crate) fn plan(tracks: Vec<SetTrack>, ask: &PlanAsk) -> Result<Value, String
             "key": key_name(&t.tune.camelot), "camelot": t.tune.camelot, "gain_db": gain,
             "first_downbeat": round(t.first_downbeat, 4), "audio_end": round(t.audio_end, 4),
             "start": if i == 0 { 0.0 } else { round(cue_in, 4) }, "cue_in": round(cue_in, 4), "out_start": out_start,
-            "transition_bars": n, "transition": transitions.get(i), "sections": [], "fx": [], "nudge_ms": 0.0,
+            "transition_bars": n, "transition": transitions.get(i),
+            "sections": t.sections.iter().map(|(b, l)| json!({"bar": b, "label": l, "time": round(t.first_downbeat + *b as f64 * bar, 4)})).collect::<Vec<_>>(),
+            "fx": [], "nudge_ms": 0.0,
             "energy": t.tune.energy,
         }));
+    }
+    // Each transition's notes on what it overlaps (in on each track's first downbeat).
+    for i in 0..usable.len().saturating_sub(1) {
+        let (Some(Some(out_bar)), Some(tr)) = (out_bars.get(i), transitions.get(i)) else { continue };
+        let n = tr["bars"].as_i64().unwrap_or(0);
+        let notes = intensity_notes(&usable[i], *out_bar, n, &usable[i + 1], 0);
+        if let Some(e) = entries.get_mut(i) {
+            e["transition"]["notes"] = json!(notes);
+        }
     }
     warnings.extend(journey_notes(&usable));
     Ok(json!({
@@ -555,7 +620,7 @@ mod tests {
     }
 
     fn track(t: Tune) -> SetTrack {
-        SetTrack { tune: t, first_downbeat: 0.5, audio_end: 400.0, lufs: Some(-8.0) }
+        SetTrack { tune: t, first_downbeat: 0.5, audio_end: 400.0, lufs: Some(-8.0), sections: Vec::new() }
     }
 
     fn ask(order: Order) -> PlanAsk {
@@ -644,6 +709,32 @@ mod tests {
         let parsed = super::super::dj::plan::parse_plan(&kept.to_string()).unwrap();
         assert_eq!(parsed.tracks.len(), 3);
         assert_eq!(parsed.tracks[1].cue_in, 0.5);
+    }
+
+    #[test]
+    fn a_plan_mixes_out_on_a_section_clear_of_breakdowns_and_notes_what_overlaps() {
+        let secs = |v: &[(i64, &str)]| v.iter().map(|(b, l)| (*b, l.to_string())).collect::<Vec<_>>();
+        // 140 bpm, 400 s: 233 bars. The outro starts on bar 200; a breakdown runs 168..200.
+        let a = SetTrack {
+            sections: secs(&[(0, "intro"), (16, "drop"), (48, "groove"), (112, "breakdown"), (144, "drop"), (168, "breakdown"), (200, "outro")]),
+            ..track(tune("A", 140.0, "8A", 7.0))
+        };
+        let b = SetTrack { sections: secs(&[(0, "intro"), (32, "drop")]), ..track(tune("B", 140.0, "9A", 7.0)) };
+        let p = plan(vec![a.clone(), b.clone()], &ask(Order::Keep)).unwrap();
+        let bar = 240.0 / 140.0;
+        let out_bar = ((p["tracks"][0]["out_start"].as_f64().unwrap() - 0.5) / bar).round();
+        assert_eq!(out_bar, 200.0, "on the outro");
+        assert_eq!(p["tracks"][0]["transition"]["notes"], json!([]));
+        assert_eq!(p["tracks"][0]["sections"][1]["label"], "drop");
+        // About 3.5 minutes: out near bar 106; 112 starts a breakdown, so the nearest clear start.
+        let p = plan(vec![a.clone(), b.clone()], &PlanAsk { minutes_per_track: Some(3.5), ..ask(Order::Keep) }).unwrap();
+        let out_bar = ((p["tracks"][0]["out_start"].as_f64().unwrap() - 0.5) / bar).round();
+        assert_eq!(out_bar, 144.0, "the drop after the breakdown, not the breakdown");
+        // Only breakdowns to mix out on: taken, with a note.
+        let c = SetTrack { sections: secs(&[(0, "intro"), (16, "breakdown")]), ..track(tune("C", 140.0, "8A", 7.0)) };
+        let p = plan(vec![c, b], &ask(Order::Keep)).unwrap();
+        let notes = p["tracks"][0]["transition"]["notes"].to_string();
+        assert!(notes.contains("outgoing breakdown"), "{notes}");
     }
 
     #[test]

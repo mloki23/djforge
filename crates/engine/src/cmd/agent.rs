@@ -148,7 +148,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plan DJ Set",
             [],
             None,
-            "{tracks?: [paths], source?: path or [paths] (playlists .m3u/.m3u8, folders, files), out?: path for plan.json (default Music/djforge-plans/<first source's name>.plan.json), order?: keep|harmonic|rising (default keep: the order given), tempo?: ramp|master (default ramp: each track at its own tempo, gliding through transitions), bpm? (one master tempo), bars? (transition length), minutes_per_track? (play about this much of each), style?: auto|blend|quick|long|filter|echo (default auto), keep_variable?: bool, with?: djforge|mixforge (default djforge)} — a background job (returns {job}; see job.status, job.cancel): plans a set as mixforge's planner does, on djforge's own analysis (tracks not analysed yet are analysed first, into djforge's cache; keys and energy from Mixed In Key or mixforge where they have them): the order, a tempo path (half and double time count), a style per transition (key move, tempo jump), mix points on 16-bar phrases from each first downbeat, gains to -10 LUFS, warnings (curveball keys, same songs by title, energy jumps, boosts too close together, tracks too short or not steady). Writes the plan to `out` (load it with dj.import_set) and returns {plan, master_bpm, tempo_mode, tracks: [{path, title, artist, camelot, bpm, play_bpm, mix_in_s, mix_out_s (in the track's file), transition_out: {style, bars, notes}}], warnings, failed (files that couldn't be analysed), left_out (tracks not planned)}. with mixforge: mixforge's own planner (needs DJFORGE_PYTHON, DJFORGE_MIXFORGE), which also uses its sections",
+            "{tracks?: [paths], source?: path or [paths] (playlists .m3u/.m3u8, folders, files), out?: path for plan.json (default Music/djforge-plans/<first source's name>.plan.json), order?: keep|harmonic|rising (default keep: the order given), tempo?: ramp|master (default ramp: each track at its own tempo, gliding through transitions), bpm? (one master tempo), bars? (transition length), minutes_per_track? (play about this much of each), style?: auto|blend|quick|long|filter|echo (default auto), keep_variable?: bool, with?: djforge|mixforge (default djforge)} — a background job (returns {job}; see job.status, job.cancel): plans a set as mixforge's planner does, on djforge's own analysis (tracks not analysed yet are analysed first, into djforge's cache; keys and energy from Mixed In Key or mixforge where they have them): the order, a tempo path (half and double time count), a style per transition (key move, tempo jump), mix points (in on each first downbeat; out on a section's start, its transition clear of breakdowns, else a 16-bar phrase), transition notes on what overlaps (breakdowns, drops into intros), gains to -10 LUFS, warnings (curveball keys, same songs by title, energy jumps, boosts too close together, tracks too short or not steady). Writes the plan to `out` (load it with dj.import_set) and returns {plan, master_bpm, tempo_mode, tracks: [{path, title, artist, camelot, bpm, play_bpm, mix_in_s, mix_out_s (in the track's file), transition_out: {style, bars, notes}}], warnings, failed (files that couldn't be analysed), left_out (tracks not planned)}. with mixforge: mixforge's own planner (needs DJFORGE_PYTHON, DJFORGE_MIXFORGE)",
             always,
             plan_set
         ),
@@ -461,7 +461,13 @@ fn plan_own(
             duration: Some(g.duration),
             steady: g.steady,
         };
-        tracks.push(super::setplan::SetTrack { tune, first_downbeat: g.first_downbeat, audio_end: g.audio_end, lufs: a.energy.map(|e| e.lufs) });
+        tracks.push(super::setplan::SetTrack {
+            tune,
+            first_downbeat: g.first_downbeat,
+            audio_end: g.audio_end,
+            lufs: a.energy.map(|e| e.lufs),
+            sections: a.sections.unwrap_or_default(),
+        });
     }
     if ctx.cancelled() {
         return Err(crate::EngineError::Io("cancelled".into()));
@@ -668,8 +674,29 @@ music/missing.wav
         let text = std::fs::read_to_string(&out).unwrap();
         let plan = super::super::dj::plan::parse_plan(&text).unwrap();
         assert_eq!(plan.tracks.len(), 2);
-        // A second plan reuses the kept analyses; a playlist with nothing in it is refused.
-        assert!(std::fs::read_dir(dir.join("grids")).unwrap().count() >= 2);
+        // The kept analyses hold the sections; one kept before sections were gets them added when
+        // a plan needs them, the rest of it as it was.
+        let kept: Vec<_> = std::fs::read_dir(dir.join("grids")).unwrap().map(|f| f.unwrap().path()).collect();
+        assert_eq!(kept.len(), 2);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&kept[0]).unwrap()).unwrap();
+        assert!(v["sections"].is_array(), "{v}");
+        let before = v.clone();
+        v.as_object_mut().unwrap().remove("sections");
+        std::fs::write(&kept[0], v.to_string()).unwrap();
+        let w = e.execute("dj.plan_set", &json!({"tracks": [&a, &_b], "out": &out})).unwrap();
+        let id = w["job"].as_u64().unwrap();
+        let s = loop {
+            let s = e.execute("job.status", &json!({"job": id})).unwrap();
+            if s["state"] != "running" {
+                break s;
+            }
+            assert!(start.elapsed().as_secs() < 300, "{s}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(s["state"], "done", "{s}");
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&kept[0]).unwrap()).unwrap();
+        assert_eq!(after, before);
+        // A playlist with nothing in it is refused.
         std::fs::write(
             dir.join("empty.m3u"),
             "#EXTM3U

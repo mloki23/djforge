@@ -73,6 +73,20 @@ pub(crate) struct Analysis {
     /// Camelot, and how sure.
     pub(crate) key: Option<(String, f64)>,
     pub(crate) energy: Option<Energy>,
+    /// The sections (intro, buildup, drop, groove, breakdown, outro), each its first bar counted
+    /// from the first downbeat; `None` in an analysis kept before sections were.
+    pub(crate) sections: Option<Vec<(i64, String)>>,
+}
+
+/// The sections of `channels` (at `rate` Hz) on `grid`, each its first bar counted from the
+/// first downbeat ([`soundcraft_dsp::structure`]).
+pub(crate) fn bar_sections(channels: &[&[f32]], rate: f64, grid: &Grid) -> Vec<(i64, String)> {
+    let bar = 240.0 / grid.bpm * rate;
+    let first = grid.first_downbeat * rate;
+    soundcraft_dsp::structure::sections(channels, rate, first, bar)
+        .into_iter()
+        .map(|x| (((x.start - first) / bar).round() as i64, x.label.to_string()))
+        .collect()
 }
 
 /// The analysis kept for `path` when it is of the file as it is now (`stamp`).
@@ -108,7 +122,11 @@ fn kept(cache: &Path, path: &str, stamp: (u64, i64)) -> Option<Analysis> {
             brightness: num(e, "brightness").unwrap_or(0.0),
         })
     });
-    Some(Analysis { grid, key, energy })
+    let sections = v
+        .get("sections")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| Some((x.get(0)?.as_i64()?, x.get(1)?.as_str()?.to_string()))).collect::<Vec<_>>());
+    Some(Analysis { grid, key, energy, sections })
 }
 
 /// Keeps an analysis (a failure only means it is made again next time).
@@ -120,7 +138,8 @@ fn keep(cache: &Path, path: &str, stamp: (u64, i64), a: &Analysis, guided: bool)
     });
     let energy = a.energy.map(|e| json!({"level": e.level, "lufs": e.lufs, "loud_lufs": e.loud_lufs, "brightness": e.brightness}));
     let v = json!({"v": CACHE_VERSION, "path": super::library::path_key(path), "size": stamp.0, "mtime": stamp.1, "guided": guided,
-        "grid": grid, "key": a.key.as_ref().map(|k| &k.0), "key_confidence": a.key.as_ref().map(|k| k.1), "energy": energy});
+        "grid": grid, "key": a.key.as_ref().map(|k| &k.0), "key_confidence": a.key.as_ref().map(|k| k.1), "energy": energy,
+        "sections": a.sections.as_ref().map(|x| x.iter().map(|(b, l)| json!([b, l])).collect::<Vec<_>>())});
     let written = crate::file_access::unconfined(|| {
         if let Some(dir) = file.parent() {
             crate::io::make_dir(dir)?;
@@ -172,7 +191,8 @@ pub(crate) fn analysis_for(
     if stop() || (grid.is_none() && key.is_none() && energy.is_none()) {
         return None;
     }
-    let a = Analysis { grid, key, energy };
+    let sections = grid.as_ref().map(|g| bar_sections(&chans, rate, g));
+    let a = Analysis { grid, key, energy, sections };
     if let Some(s) = stamp {
         keep(&plan.cache, path, s, &a, guided);
     }
@@ -190,14 +210,33 @@ const LONG_S: f64 = soundcraft_dsp::beatgrid::LONG_RECORDING_S;
 /// Files analysed side by side (each runs the beat tracker on threads of its own).
 const WORKERS: usize = 2;
 
+/// Adds `sections` to the analysis kept for `path` (a failure only means they are found again).
+fn add_sections(cache: &Path, path: &str, sections: &[(i64, String)]) {
+    let file = file_of(cache, path);
+    let written = crate::file_access::unconfined(|| {
+        let mut v: Value = serde_json::from_str(&crate::io::read_text(&file)?).map_err(|e| crate::EngineError::Io(e.to_string()))?;
+        if let Some(o) = v.as_object_mut() {
+            o.insert("sections".into(), json!(sections.iter().map(|(b, l)| json!([b, l])).collect::<Vec<_>>()));
+        }
+        crate::io::write_path(&file, v.to_string())
+    });
+    if let Err(why) = written {
+        log::warn!("{path}: its sections couldn't be kept: {why}");
+    }
+}
+
 /// The file's analysis: the kept one (unless the plan says again), else made and kept.
 /// `Ok(None)`: left out (a long recording); `Err` why it couldn't be analysed.
 pub(crate) fn analysis_of_file(plan: &GridPlan, path: &str, cancel: &AtomicBool) -> Result<Option<Analysis>, String> {
     let stamp = crate::io::size_and_mtime(path).ok_or("no such file")?;
+    let mut earlier = None;
     if !plan.again
         && let Some(a) = kept(&plan.cache, path, stamp)
     {
-        return Ok(Some(a));
+        if a.sections.is_some() || a.grid.is_none() {
+            return Ok(Some(a));
+        }
+        earlier = Some(a);
     }
     let bytes = crate::io::read_file(path).map_err(|e| e.to_string())?;
     let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("audio");
@@ -209,6 +248,14 @@ pub(crate) fn analysis_of_file(plan: &GridPlan, path: &str, cancel: &AtomicBool)
     let decoded = crate::io::decode_import_as(name, &bytes, RATE, false).map_err(|e| e.to_string())?;
     drop(bytes);
     let (buf, _) = decoded.into_parts();
+    // Kept before sections were: only its sections are added (to the kept file, as it was).
+    if let Some(mut a) = earlier {
+        let chans: Vec<&[f32]> = buf.channels.iter().map(Vec::as_slice).collect();
+        let found = a.grid.as_ref().map(|g| bar_sections(&chans, f64::from(RATE), g)).unwrap_or_default();
+        add_sections(&plan.cache, path, &found);
+        a.sections = Some(found);
+        return Ok(Some(a));
+    }
     analysis_for(plan, path, Some(stamp), &buf.channels, f64::from(RATE), cancel).map(Some).ok_or_else(|| "nothing to analyse in it".to_string())
 }
 
@@ -292,6 +339,7 @@ mod tests {
             grid: Some(g),
             key: Some(("8A".into(), 0.12)),
             energy: Some(Energy { level: 7, lufs: -12.5, loud_lufs: -10.0, brightness: 0.04 }),
+            sections: Some(vec![(0, "intro".into()), (16, "drop".into())]),
         };
         keep(&dir, "C:\\Music\\a.mp3", (10, 20), &a, true);
         assert_eq!(kept(&dir, "c:/music/A.mp3", (10, 20)), Some(a.clone()), "any spelling of the path");
@@ -300,7 +348,7 @@ mod tests {
         assert_eq!(analysis_for(&plan, "C:\\Music\\a.mp3", Some((10, 20)), &[], 44_100.0, &AtomicBool::new(false)), Some(a));
         assert_eq!(analysis_for(&plan, "C:\\Music\\b.mp3", Some((10, 20)), &[], 44_100.0, &AtomicBool::new(false)), None, "none kept, none made");
         // A beatless file: its key and energy are kept without a grid.
-        let quiet = Analysis { grid: None, key: Some(("5A".into(), 0.2)), energy: None };
+        let quiet = Analysis { grid: None, key: Some(("5A".into(), 0.2)), energy: None, sections: None };
         keep(&dir, "C:\\Music\\pad.wav", (1, 2), &quiet, false);
         assert_eq!(kept(&dir, "C:\\Music\\pad.wav", (1, 2)), Some(quiet));
         let _ = std::fs::remove_dir_all(&dir);
